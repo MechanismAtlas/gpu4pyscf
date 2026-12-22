@@ -24,6 +24,7 @@ set(cupy_helper_src
   add_sparse.cu
   dist_matrix.cu
   cart2sph.cu
+  condense.cu
 )
 
 if(BUILD_CUTLASS)

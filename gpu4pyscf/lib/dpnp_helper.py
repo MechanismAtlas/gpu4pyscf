@@ -1464,44 +1464,32 @@ def condense(opname, a, loc_x, loc_y=None):
         nx, ny = int(a.shape[-2]), int(a.shape[-1])
         a = a.reshape(-1, nx, ny)  # (counts, nx, ny)
 
-    # Work with host-side integer indices; windows stay on device.
-    # Explicit D2H via asnumpy (small index arrays) instead of relying on
-    # the __array__ backstop.
-    a = dpnp.asarray(a, order='C')
-    loc_x = np.asarray(dpnp.asnumpy(loc_x) if isinstance(loc_x, dpnp.ndarray) else loc_x, dtype=np.int32)
-    loc_y = np.asarray(dpnp.asnumpy(loc_y) if isinstance(loc_y, dpnp.ndarray) else loc_y, dtype=np.int32)
-    nloc_x = loc_x.size - 1
-    nloc_y = loc_y.size - 1
+    # Native SYCL GPU kernel in libcupy_helper.so (replaces O(nloc_x * nloc_y)
+    # Python loop that launched millions of device reductions on large molecules).
+    _CONDENSE_OPS = {
+        'sum': 0, 'max': 1, 'min': 2, 'abssum': 3, 'absmax': 4, 'norm': 5,
+    }
+    a = dpnp.ascontiguousarray(a, dtype=dpnp.float64)
+    loc_x_dev = dpnp.asarray(loc_x, dtype=dpnp.int32)
+    loc_y_dev = dpnp.asarray(loc_y, dtype=dpnp.int32)
+    nloc_x = int(loc_x_dev.size) - 1
+    nloc_y = int(loc_y_dev.size) - 1
     counts, nx, ny = a.shape
-    assert loc_x[-1] == nx
-    assert loc_y[-1] == ny
-
-    out = dpnp.zeros((nloc_x, nloc_y), dtype=a.dtype)
-
-    # Helper for a single window reduction
-    def _reduce_window(win):
-        if opname == 'sum':
-            return dpnp.sum(win)
-        elif opname == 'max':
-            return dpnp.max(win)
-        elif opname == 'min':
-            return dpnp.min(win)
-        elif opname == 'abssum':
-            return dpnp.sum(dpnp.abs(win))
-        elif opname == 'absmax':
-            return dpnp.max(dpnp.abs(win))
-        elif opname == 'norm':
-            return dpnp.sqrt(dpnp.sum(win * win))
-        else:
-            raise ValueError(opname)
-
-    # Host loops over blocks; device does heavy reductions per window
-    for i in range(nloc_x):
-        i0, i1 = int(loc_x[i]), int(loc_x[i+1])
-        for j in range(nloc_y):
-            j0, j1 = int(loc_y[j]), int(loc_y[j+1])
-            win = a[:, i0:i1, j0:j1]          # (counts, i1-i0, j1-j0) on device
-            out[i, j] = _reduce_window(win)   # device reduction
+    out = dpnp.empty((nloc_x, nloc_y), dtype=dpnp.float64)
+    stream = cupy.cuda.get_current_stream()
+    err = libdpnp_helper.condense_matrix(
+        ctypes.c_int(_CONDENSE_OPS[opname]),
+        ctypes.cast(out.data.ptr, ctypes.c_void_p),
+        ctypes.cast(a.data.ptr, ctypes.c_void_p),
+        ctypes.cast(loc_x_dev.data.ptr, ctypes.c_void_p),
+        ctypes.cast(loc_y_dev.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(nloc_x),
+        ctypes.c_int(nloc_y),
+        ctypes.c_int(counts),
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
+    )
+    if err != 0:
+        raise RuntimeError(f'condense_matrix failed for op={opname} (err={err})')
 
     if do_transpose:
         out = dpnp.transpose(out)
