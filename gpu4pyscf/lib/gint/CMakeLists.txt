@@ -49,4 +49,10 @@ endif()
 #  set(BUILD_SHARED_LIBS 0)
 #endif()
 gpu4pyscf_configure_gpu_target(gint)
+if (USE_SYCL AND SYCL_ARCHITECTURES STREQUAL "pvc")
+  # Intel PVC XVEs are natively SIMD16; gint kernels have no warp-32
+  # shuffle dependencies.
+  target_compile_options(gint PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:-fsycl-default-sub-group-size=16>")
+endif()
 add_dependencies(gint rys)

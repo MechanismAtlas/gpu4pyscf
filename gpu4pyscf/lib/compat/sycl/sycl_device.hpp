@@ -169,7 +169,7 @@ template <typename T1, typename T2>
 static inline T1
 atomicAdd(T1* addr, const T2 val) {
     sycl::atomic_ref<T1,
-        sycl::memory_order::acq_rel,
+        sycl::memory_order::relaxed,
         sycl::memory_scope::device,
         sycl::access::address_space::generic_space> atom(*(addr));
     return atom.fetch_add(static_cast<T1>((val)));

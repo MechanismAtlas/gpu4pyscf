@@ -24,35 +24,60 @@
 #include "nr_eval_gto.cuh"
 #include "contract_rho.cuh"
 
-#define NG_PER_BLOCK      128
+#define NG_PER_BLOCK         128
+#define VV10_ROWS_PER_THREAD 4
 
 __global__
 static void vv10_fock_eval_UWE_kernel(double* __restrict__ U, double* __restrict__ W, double* __restrict__ E,
                                       const double* __restrict__ grid_coord, const double* __restrict__ rho_weight,
                                       const double* __restrict__ omega, const double* __restrict__ kappa,
-                                      const int ngrids)
+                                      const int ngrids, const int i_begin, const int i_count)
 {
     setup_context();
-    const int i = global_x;
+    const int local_base = blockIdx_x * (NG_PER_BLOCK * VV10_ROWS_PER_THREAD) + threadIdx_x;
     DECLARE_SHARED(double3, shared_omega_kappa_rhow_j, [NG_PER_BLOCK]);
     DECLARE_SHARED(double3, shared_r_j, [NG_PER_BLOCK]);
 
-    const bool active = i < ngrids;
+    const int l0 = local_base;
+    const int l1 = local_base + NG_PER_BLOCK;
+    const int l2 = local_base + NG_PER_BLOCK * 2;
+    const int l3 = local_base + NG_PER_BLOCK * 3;
+    const bool a0 = l0 < i_count;
+    const bool a1 = l1 < i_count;
+    const bool a2 = l2 < i_count;
+    const bool a3 = l3 < i_count;
+    const int i0 = i_begin + l0;
+    const int i1 = i_begin + l1;
+    const int i2 = i_begin + l2;
+    const int i3 = i_begin + l3;
 
-    double omega_i = NAN;
-    double kappa_i = NAN;
-    double3 r_i = { NAN, NAN, NAN };
-    if (active) {
-        omega_i = omega[i];
-        kappa_i = kappa[i];
-        r_i.x = grid_coord[i * 3 + 0];
-        r_i.y = grid_coord[i * 3 + 1];
-        r_i.z = grid_coord[i * 3 + 2];
+    // Inactive lanes use safe finite dummy values (omega=1, kappa=1) so the
+    // 4-way batched reciprocal denominator never sees NaN or zero.
+    double omega0 = 1.0, kappa0 = 1.0, rx0 = 0.0, ry0 = 0.0, rz0 = 0.0;
+    double omega1 = 1.0, kappa1 = 1.0, rx1 = 0.0, ry1 = 0.0, rz1 = 0.0;
+    double omega2 = 1.0, kappa2 = 1.0, rx2 = 0.0, ry2 = 0.0, rz2 = 0.0;
+    double omega3 = 1.0, kappa3 = 1.0, rx3 = 0.0, ry3 = 0.0, rz3 = 0.0;
+    if (a0) {
+        omega0 = omega[i0]; kappa0 = kappa[i0];
+        rx0 = grid_coord[i0 * 3 + 0]; ry0 = grid_coord[i0 * 3 + 1]; rz0 = grid_coord[i0 * 3 + 2];
+    }
+    if (a1) {
+        omega1 = omega[i1]; kappa1 = kappa[i1];
+        rx1 = grid_coord[i1 * 3 + 0]; ry1 = grid_coord[i1 * 3 + 1]; rz1 = grid_coord[i1 * 3 + 2];
+    }
+    if (a2) {
+        omega2 = omega[i2]; kappa2 = kappa[i2];
+        rx2 = grid_coord[i2 * 3 + 0]; ry2 = grid_coord[i2 * 3 + 1]; rz2 = grid_coord[i2 * 3 + 2];
+    }
+    if (a3) {
+        omega3 = omega[i3]; kappa3 = kappa[i3];
+        rx3 = grid_coord[i3 * 3 + 0]; ry3 = grid_coord[i3 * 3 + 1]; rz3 = grid_coord[i3 * 3 + 2];
     }
 
-    double U_i = 0;
-    double W_i = 0;
-    double E_i = 0;
+    double U0 = 0.0, W0 = 0.0, E0 = 0.0;
+    double U1 = 0.0, W1 = 0.0, E1 = 0.0;
+    double U2 = 0.0, W2 = 0.0, E2 = 0.0;
+    double U3 = 0.0, W3 = 0.0, E3 = 0.0;
 
     for (int j_block_offset = 0; j_block_offset < ngrids; j_block_offset += NG_PER_BLOCK) {
         const int j = j_block_offset + threadIdx_x;
@@ -70,32 +95,75 @@ static void vv10_fock_eval_UWE_kernel(double* __restrict__ U, double* __restrict
         for (int j_in_block = 0; j_in_block < block_upper_bound; j_in_block++) {
             const double omega_j = shared_omega_kappa_rhow_j[j_in_block].x;
             const double kappa_j = shared_omega_kappa_rhow_j[j_in_block].y;
-            const double3 r_j = shared_r_j[j_in_block];
             const double rho_weight_j = shared_omega_kappa_rhow_j[j_in_block].z;
+            const double rjx = shared_r_j[j_in_block].x;
+            const double rjy = shared_r_j[j_in_block].y;
+            const double rjz = shared_r_j[j_in_block].z;
 
-            const double r_ij2 = (r_i.x - r_j.x) * (r_i.x - r_j.x) + (r_i.y - r_j.y) * (r_i.y - r_j.y) + (r_i.z - r_j.z) * (r_i.z - r_j.z);
-            const double g_ij = omega_i * r_ij2 + kappa_i;
-            const double g_ji = omega_j * r_ij2 + kappa_j;
-            const double g_sum = g_ij + g_ji;
-            const double g_ij_ji_sum_1 = 1 / (g_ij * g_ji * g_sum);
-            const double Phi_ij = -g_ij_ji_sum_1; // Prefactor of 1.5 is applied later
+            const double dx0 = rx0 - rjx, dy0 = ry0 - rjy, dz0 = rz0 - rjz;
+            const double dx1 = rx1 - rjx, dy1 = ry1 - rjy, dz1 = rz1 - rjz;
+            const double dx2 = rx2 - rjx, dy2 = ry2 - rjy, dz2 = rz2 - rjz;
+            const double dx3 = rx3 - rjx, dy3 = ry3 - rjy, dz3 = rz3 - rjz;
 
-            const double E_ij = rho_weight_j * Phi_ij;
-            const double U_ij = E_ij * (g_sum + g_ij) * g_ji * g_ij_ji_sum_1;
-            const double W_ij = U_ij * r_ij2;
+            const double r2_0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+            const double r2_1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+            const double r2_2 = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
+            const double r2_3 = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
 
-            U_i += U_ij;
-            W_i += W_ij;
-            E_i += E_ij;
+            const double gij0 = omega0 * r2_0 + kappa0, gji0 = omega_j * r2_0 + kappa_j, gsum0 = gij0 + gji0;
+            const double gij1 = omega1 * r2_1 + kappa1, gji1 = omega_j * r2_1 + kappa_j, gsum1 = gij1 + gji1;
+            const double gij2 = omega2 * r2_2 + kappa2, gji2 = omega_j * r2_2 + kappa_j, gsum2 = gij2 + gji2;
+            const double gij3 = omega3 * r2_3 + kappa3, gji3 = omega_j * r2_3 + kappa_j, gsum3 = gij3 + gji3;
+
+            const double d0 = gij0 * gji0 * gsum0;
+            const double d1 = gij1 * gji1 * gsum1;
+            const double d2 = gij2 * gji2 * gsum2;
+            const double d3 = gij3 * gji3 * gsum3;
+
+            // Montgomery 4-way batched reciprocal: 1 FP64 division instead of 4.
+            const double p01 = d0 * d1;
+            const double p23 = d2 * d3;
+            const double p0123 = p01 * p23;
+            double inv0, inv1, inv2, inv3;
+            if (p0123 > 1e-250 && p0123 < 1e250) {
+                const double inv_all = 1.0 / p0123;
+                const double inv01 = inv_all * p23;
+                const double inv23 = inv_all * p01;
+                inv0 = inv01 * d1;
+                inv1 = inv01 * d0;
+                inv2 = inv23 * d3;
+                inv3 = inv23 * d2;
+            } else {
+                inv0 = 1.0 / d0;
+                inv1 = 1.0 / d1;
+                inv2 = 1.0 / d2;
+                inv3 = 1.0 / d3;
+            }
+
+            const double neg_rw = -rho_weight_j;
+            const double E_0 = neg_rw * inv0;
+            const double U_0 = E_0 * (gsum0 + gij0) * gji0 * inv0;
+            E0 += E_0; U0 += U_0; W0 += U_0 * r2_0;
+
+            const double E_1 = neg_rw * inv1;
+            const double U_1 = E_1 * (gsum1 + gij1) * gji1 * inv1;
+            E1 += E_1; U1 += U_1; W1 += U_1 * r2_1;
+
+            const double E_2 = neg_rw * inv2;
+            const double U_2 = E_2 * (gsum2 + gij2) * gji2 * inv2;
+            E2 += E_2; U2 += U_2; W2 += U_2 * r2_2;
+
+            const double E_3 = neg_rw * inv3;
+            const double U_3 = E_3 * (gsum3 + gij3) * gji3 * inv3;
+            E3 += E_3; U3 += U_3; W3 += U_3 * r2_3;
         }
         __syncthreads();
     }
 
-    if (active) {
-        U[i] = -U_i * 1.5;
-        W[i] = -W_i * 1.5;
-        E[i] = E_i * 1.5;
-    }
+    if (a0) { U[l0] = -U0 * 1.5; W[l0] = -W0 * 1.5; E[l0] = E0 * 1.5; }
+    if (a1) { U[l1] = -U1 * 1.5; W[l1] = -W1 * 1.5; E[l1] = E1 * 1.5; }
+    if (a2) { U[l2] = -U2 * 1.5; W[l2] = -W2 * 1.5; E[l2] = E2 * 1.5; }
+    if (a3) { U[l3] = -U3 * 1.5; W[l3] = -W3 * 1.5; E[l3] = E3 * 1.5; }
 }
 
 __global__
@@ -134,60 +202,165 @@ static void vv10_grad_eval_E_grid_response_offdiagonal_kernel(double* __restrict
                                                               const int natoms, const int i_grid_begin, const int ngrids)
 {
     setup_context();
-    const int i_unoffset = global_x;
     const int B_atom = blockIdx_y;
-    if (i_unoffset >= ngrids || B_atom >= natoms)
+    if (B_atom >= natoms)
         return;
-    const int i = i_unoffset + i_grid_begin;
-    const int i_associated_atom = grid_associated_atom[i];
-    if (i_associated_atom < 0) {
-        Egr[B_atom * 3 * ngrids + 0 * ngrids + i_unoffset] = 0;
-        Egr[B_atom * 3 * ngrids + 1 * ngrids + i_unoffset] = 0;
-        Egr[B_atom * 3 * ngrids + 2 * ngrids + i_unoffset] = 0;
-        return;
+
+    DECLARE_SHARED(double3, shared_omega_kappa_rhow_j, [NG_PER_BLOCK]);
+    DECLARE_SHARED(double3, shared_r_j, [NG_PER_BLOCK]);
+    DECLARE_SHARED(int, block_has_active);
+
+    const int u0 = blockIdx_x * (NG_PER_BLOCK * VV10_ROWS_PER_THREAD) + threadIdx_x;
+    const int u1 = u0 + NG_PER_BLOCK;
+    const int u2 = u0 + NG_PER_BLOCK * 2;
+    const int u3 = u0 + NG_PER_BLOCK * 3;
+
+    const bool in0 = u0 < ngrids;
+    const bool in1 = u1 < ngrids;
+    const bool in2 = u2 < ngrids;
+    const bool in3 = u3 < ngrids;
+
+    const int i0 = u0 + i_grid_begin;
+    const int i1 = u1 + i_grid_begin;
+    const int i2 = u2 + i_grid_begin;
+    const int i3 = u3 + i_grid_begin;
+
+    const int atm0 = in0 ? grid_associated_atom[i0] : -1;
+    const int atm1 = in1 ? grid_associated_atom[i1] : -1;
+    const int atm2 = in2 ? grid_associated_atom[i2] : -1;
+    const int atm3 = in3 ? grid_associated_atom[i3] : -1;
+
+    const bool a0 = in0 && (atm0 >= 0) && (atm0 != B_atom);
+    const bool a1 = in1 && (atm1 >= 0) && (atm1 != B_atom);
+    const bool a2 = in2 && (atm2 >= 0) && (atm2 != B_atom);
+    const bool a3 = in3 && (atm3 >= 0) && (atm3 != B_atom);
+
+    if (threadIdx_x == 0) {
+        block_has_active = 0;
     }
-    if (i_associated_atom == B_atom) {
-        Egr[B_atom * 3 * ngrids + 0 * ngrids + i_unoffset] = 0;
-        Egr[B_atom * 3 * ngrids + 1 * ngrids + i_unoffset] = 0;
-        Egr[B_atom * 3 * ngrids + 2 * ngrids + i_unoffset] = 0;
+    __syncthreads();
+    if (a0 || a1 || a2 || a3) {
+        block_has_active = 1;
+    }
+    __syncthreads();
+
+    const size_t base_out = (size_t)B_atom * 3 * ngrids;
+    if (!block_has_active) {
+        if (in0) { Egr[base_out + u0] = 0.0; Egr[base_out + ngrids + u0] = 0.0; Egr[base_out + 2 * ngrids + u0] = 0.0; }
+        if (in1) { Egr[base_out + u1] = 0.0; Egr[base_out + ngrids + u1] = 0.0; Egr[base_out + 2 * ngrids + u1] = 0.0; }
+        if (in2) { Egr[base_out + u2] = 0.0; Egr[base_out + ngrids + u2] = 0.0; Egr[base_out + 2 * ngrids + u2] = 0.0; }
+        if (in3) { Egr[base_out + u3] = 0.0; Egr[base_out + ngrids + u3] = 0.0; Egr[base_out + 2 * ngrids + u3] = 0.0; }
         return;
     }
 
-    const double omega_i = omega[i];
-    const double kappa_i = kappa[i];
-    const double3 r_i = { grid_coord[i * 3 + 0], grid_coord[i * 3 + 1], grid_coord[i * 3 + 2] };
+    double omega0 = 1.0, kappa0 = 1.0, rx0 = 0.0, ry0 = 0.0, rz0 = 0.0;
+    double omega1 = 1.0, kappa1 = 1.0, rx1 = 0.0, ry1 = 0.0, rz1 = 0.0;
+    double omega2 = 1.0, kappa2 = 1.0, rx2 = 0.0, ry2 = 0.0, rz2 = 0.0;
+    double omega3 = 1.0, kappa3 = 1.0, rx3 = 0.0, ry3 = 0.0, rz3 = 0.0;
+    if (a0) { omega0 = omega[i0]; kappa0 = kappa[i0]; rx0 = grid_coord[i0 * 3 + 0]; ry0 = grid_coord[i0 * 3 + 1]; rz0 = grid_coord[i0 * 3 + 2]; }
+    if (a1) { omega1 = omega[i1]; kappa1 = kappa[i1]; rx1 = grid_coord[i1 * 3 + 0]; ry1 = grid_coord[i1 * 3 + 1]; rz1 = grid_coord[i1 * 3 + 2]; }
+    if (a2) { omega2 = omega[i2]; kappa2 = kappa[i2]; rx2 = grid_coord[i2 * 3 + 0]; ry2 = grid_coord[i2 * 3 + 1]; rz2 = grid_coord[i2 * 3 + 2]; }
+    if (a3) { omega3 = omega[i3]; kappa3 = kappa[i3]; rx3 = grid_coord[i3 * 3 + 0]; ry3 = grid_coord[i3 * 3 + 1]; rz3 = grid_coord[i3 * 3 + 2]; }
 
-    double3 Egr_i = { 0, 0, 0 };
+    double ex0 = 0.0, ey0 = 0.0, ez0 = 0.0;
+    double ex1 = 0.0, ey1 = 0.0, ez1 = 0.0;
+    double ex2 = 0.0, ey2 = 0.0, ez2 = 0.0;
+    double ex3 = 0.0, ey3 = 0.0, ez3 = 0.0;
 
     const int j_B_atom_start = grid_offsets_of_atom[B_atom];
     const int j_B_atom_end = grid_offsets_of_atom[B_atom + 1];
 
-    for (int j = j_B_atom_start; j < j_B_atom_end; j++) {
-        const double omega_j = omega[j];
-        const double kappa_j = kappa[j];
-        const double3 r_j = { grid_coord[j * 3 + 0], grid_coord[j * 3 + 1], grid_coord[j * 3 + 2] };
-        const double rho_weight_j = rho_weight[j];
+    for (int j_off = j_B_atom_start; j_off < j_B_atom_end; j_off += NG_PER_BLOCK) {
+        const int j = j_off + threadIdx_x;
+        if (j < j_B_atom_end) {
+            shared_omega_kappa_rhow_j[threadIdx_x].x = omega[j];
+            shared_omega_kappa_rhow_j[threadIdx_x].y = kappa[j];
+            shared_omega_kappa_rhow_j[threadIdx_x].z = rho_weight[j];
+            shared_r_j[threadIdx_x].x = grid_coord[j * 3 + 0];
+            shared_r_j[threadIdx_x].y = grid_coord[j * 3 + 1];
+            shared_r_j[threadIdx_x].z = grid_coord[j * 3 + 2];
+        }
+        __syncthreads();
 
-        const double3 r_ij = { r_i.x - r_j.x, r_i.y - r_j.y, r_i.z - r_j.z };
-        const double r_ij2 = r_ij.x * r_ij.x + r_ij.y * r_ij.y + r_ij.z * r_ij.z;
-        const double g_ij = omega_i * r_ij2 + kappa_i;
-        const double g_ji = omega_j * r_ij2 + kappa_j;
-        const double g_sum = g_ij + g_ji;
-        const double g_ij_ji_sum_1 = 1 / (g_ij * g_ji * g_sum);
-        const double Phi_ij = -g_ij_ji_sum_1; // Prefactor of 1.5 is applied later
+        const int j_bound = min(NG_PER_BLOCK, j_B_atom_end - j_off);
+        for (int jb = 0; jb < j_bound; jb++) {
+            const double omega_j = shared_omega_kappa_rhow_j[jb].x;
+            const double kappa_j = shared_omega_kappa_rhow_j[jb].y;
+            const double neg_rw = -shared_omega_kappa_rhow_j[jb].z;
+            const double rjx = shared_r_j[jb].x;
+            const double rjy = shared_r_j[jb].y;
+            const double rjz = shared_r_j[jb].z;
 
-        const double E_ij = rho_weight_j * Phi_ij;
-        const double dPhi_drj_over_Phi = (omega_i * g_ji * g_sum + omega_j * g_ij * g_sum + (omega_i + omega_j) * g_ij * g_ji) * g_ij_ji_sum_1;
-        const double Egr_ij = E_ij * dPhi_drj_over_Phi;
+            const double dx0 = rx0 - rjx, dy0 = ry0 - rjy, dz0 = rz0 - rjz;
+            const double dx1 = rx1 - rjx, dy1 = ry1 - rjy, dz1 = rz1 - rjz;
+            const double dx2 = rx2 - rjx, dy2 = ry2 - rjy, dz2 = rz2 - rjz;
+            const double dx3 = rx3 - rjx, dy3 = ry3 - rjy, dz3 = rz3 - rjz;
 
-        Egr_i.x += Egr_ij * r_ij.x;
-        Egr_i.y += Egr_ij * r_ij.y;
-        Egr_i.z += Egr_ij * r_ij.z;
+            const double r2_0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+            const double r2_1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+            const double r2_2 = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
+            const double r2_3 = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
+
+            const double gij0 = omega0 * r2_0 + kappa0, gji0 = omega_j * r2_0 + kappa_j, gsum0 = gij0 + gji0;
+            const double gij1 = omega1 * r2_1 + kappa1, gji1 = omega_j * r2_1 + kappa_j, gsum1 = gij1 + gji1;
+            const double gij2 = omega2 * r2_2 + kappa2, gji2 = omega_j * r2_2 + kappa_j, gsum2 = gij2 + gji2;
+            const double gij3 = omega3 * r2_3 + kappa3, gji3 = omega_j * r2_3 + kappa_j, gsum3 = gij3 + gji3;
+
+            const double d0 = gij0 * gji0 * gsum0;
+            const double d1 = gij1 * gji1 * gsum1;
+            const double d2 = gij2 * gji2 * gsum2;
+            const double d3 = gij3 * gji3 * gsum3;
+
+            const double p01 = d0 * d1;
+            const double p23 = d2 * d3;
+            const double p0123 = p01 * p23;
+            double inv0, inv1, inv2, inv3;
+            if (p0123 > 1e-250 && p0123 < 1e250) {
+                const double inv_all = 1.0 / p0123;
+                const double inv01 = inv_all * p23;
+                const double inv23 = inv_all * p01;
+                inv0 = inv01 * d1;
+                inv1 = inv01 * d0;
+                inv2 = inv23 * d3;
+                inv3 = inv23 * d2;
+            } else {
+                inv0 = 1.0 / d0;
+                inv1 = 1.0 / d1;
+                inv2 = 1.0 / d2;
+                inv3 = 1.0 / d3;
+            }
+
+            const double e0 = (neg_rw * inv0) * (omega0 * gji0 * gsum0 + omega_j * gij0 * gsum0 + (omega0 + omega_j) * gij0 * gji0) * inv0;
+            ex0 += e0 * dx0; ey0 += e0 * dy0; ez0 += e0 * dz0;
+
+            const double e1 = (neg_rw * inv1) * (omega1 * gji1 * gsum1 + omega_j * gij1 * gsum1 + (omega1 + omega_j) * gij1 * gji1) * inv1;
+            ex1 += e1 * dx1; ey1 += e1 * dy1; ez1 += e1 * dz1;
+
+            const double e2 = (neg_rw * inv2) * (omega2 * gji2 * gsum2 + omega_j * gij2 * gsum2 + (omega2 + omega_j) * gij2 * gji2) * inv2;
+            ex2 += e2 * dx2; ey2 += e2 * dy2; ez2 += e2 * dz2;
+
+            const double e3 = (neg_rw * inv3) * (omega3 * gji3 * gsum3 + omega_j * gij3 * gsum3 + (omega3 + omega_j) * gij3 * gji3) * inv3;
+            ex3 += e3 * dx3; ey3 += e3 * dy3; ez3 += e3 * dz3;
+        }
+        __syncthreads();
     }
 
-    Egr[B_atom * 3 * ngrids + 0 * ngrids + i_unoffset] = 1.5 * Egr_i.x;
-    Egr[B_atom * 3 * ngrids + 1 * ngrids + i_unoffset] = 1.5 * Egr_i.y;
-    Egr[B_atom * 3 * ngrids + 2 * ngrids + i_unoffset] = 1.5 * Egr_i.z;
+    if (in0) {
+        const double s = a0 ? 1.5 : 0.0;
+        Egr[base_out + u0] = s * ex0; Egr[base_out + ngrids + u0] = s * ey0; Egr[base_out + 2 * ngrids + u0] = s * ez0;
+    }
+    if (in1) {
+        const double s = a1 ? 1.5 : 0.0;
+        Egr[base_out + u1] = s * ex1; Egr[base_out + ngrids + u1] = s * ey1; Egr[base_out + 2 * ngrids + u1] = s * ez1;
+    }
+    if (in2) {
+        const double s = a2 ? 1.5 : 0.0;
+        Egr[base_out + u2] = s * ex2; Egr[base_out + ngrids + u2] = s * ey2; Egr[base_out + 2 * ngrids + u2] = s * ez2;
+    }
+    if (in3) {
+        const double s = a3 ? 1.5 : 0.0;
+        Egr[base_out + u3] = s * ex3; Egr[base_out + ngrids + u3] = s * ey3; Egr[base_out + 2 * ngrids + u3] = s * ez3;
+    }
 }
 
 __global__
@@ -657,21 +830,36 @@ static void vv10_hess_eval_D_B_in_double_grid_response_offdiagonal_kernel(double
 
 extern "C" {
 __host__
+int VXC_vv10nlc_fock_eval_UWE_range(double* U, double* W, double* E,
+                                    const double* grid_coord, const double* rho_weight,
+                                    const double* omega, const double* kappa,
+                                    const int ngrids, const int i_begin, const int i_count,
+                                    const cudaStream_t stream)
+{
+    if (i_count <= 0) {
+        return 0;
+    }
+    auto threads = make_block(NG_PER_BLOCK);
+    constexpr int rows_per_block = NG_PER_BLOCK * VV10_ROWS_PER_THREAD;
+    auto blocks = make_grid((i_count + rows_per_block - 1) / rows_per_block);
+    LAUNCH_KERNEL(vv10_fock_eval_UWE_kernel, blocks, threads, 0, stream,
+                  U, W, E, grid_coord, rho_weight, omega, kappa, ngrids, i_begin, i_count);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error of vv10 fock eval_UWE_range: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+__host__
 int VXC_vv10nlc_fock_eval_UWE(double* U, double* W, double* E,
                               const double* grid_coord, const double* rho_weight,
                               const double* omega, const double* kappa,
                               const int ngrids, const cudaStream_t stream)
 {
-    auto threads = make_block(NG_PER_BLOCK);
-    auto blocks = make_grid((ngrids+NG_PER_BLOCK-1)/NG_PER_BLOCK);
-    LAUNCH_KERNEL(vv10_fock_eval_UWE_kernel, blocks, threads, 0, stream,
-                  U, W, E, grid_coord, rho_weight, omega, kappa, ngrids);
-    const cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error of vv10 fock eval_UWE: %s\n", cudaGetErrorString(err));
-        return 1;
-    }
-    return 0;
+    return VXC_vv10nlc_fock_eval_UWE_range(
+        U, W, E, grid_coord, rho_weight, omega, kappa, ngrids, 0, ngrids, stream);
 }
 
 __host__
@@ -698,9 +886,9 @@ int VXC_vv10nlc_grad_eval_E_grid_response_offdiagonal(double* Egr,
                                                       const int* grid_associated_atom, const int* grid_offsets_of_atom,
                                                       const int natm, const int i_grid_begin, const int ngrids, const cudaStream_t stream)
 {
-    constexpr int n_grids_per_block = 128;
-    auto threads = make_block(n_grids_per_block, 1);
-    auto blocks = make_grid((ngrids + n_grids_per_block - 1) / n_grids_per_block, natm);
+    auto threads = make_block(NG_PER_BLOCK, 1);
+    constexpr int rows_per_block = NG_PER_BLOCK * VV10_ROWS_PER_THREAD;
+    auto blocks = make_grid((ngrids + rows_per_block - 1) / rows_per_block, natm);
     LAUNCH_KERNEL(vv10_grad_eval_E_grid_response_offdiagonal_kernel, blocks, threads, 0, stream,
                   Egr, grid_coord, rho_weight, omega, kappa, grid_associated_atom, grid_offsets_of_atom, natm, i_grid_begin, ngrids);
     const cudaError_t err = cudaGetLastError();
