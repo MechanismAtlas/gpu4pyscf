@@ -209,6 +209,7 @@ def _hess_nuc_without_ecp(mol, dm0):
 
     sorted_mol = SortedMole.from_mol(mol, decontract=True)
     int3c2e_opt = Int3c2eOpt(sorted_mol, fakemol).build()
+    sorted_mol = int3c2e_opt.mol
     dm = sorted_mol.apply_C_mat_CT(dm0)
 
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme_ip2()
