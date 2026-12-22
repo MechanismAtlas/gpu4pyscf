@@ -238,16 +238,24 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     dms = opt.sort_orbitals(dms, axis=[1,2])
     mo_coeff = opt.sort_orbitals(mo_coeff, axis=[1])
 
-    futures = []
     cupy.cuda.get_current_stream().synchronize()
-    with ThreadPoolExecutor(max_workers=num_devices) as executor:
-        for device_id in range(num_devices):
-            future = executor.submit(
-                _get_exc_task,
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
+        vmat_dist = [
+            _get_exc_task(
                 ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 verbose=verbose, device_id=device_id)
-            futures.append(future)
-    vmat_dist = [future.result() for future in futures]
+            for device_id in range(num_devices)
+        ]
+    else:
+        futures = []
+        with ThreadPoolExecutor(max_workers=num_devices) as executor:
+            for device_id in range(num_devices):
+                future = executor.submit(
+                    _get_exc_task,
+                    ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
+                    verbose=verbose, device_id=device_id)
+                futures.append(future)
+        vmat_dist = [future.result() for future in futures]
     vmat = reduce_to_device(vmat_dist)
     exc = None
     # - sign because nabla_X = -nabla_x

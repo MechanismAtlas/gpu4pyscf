@@ -398,17 +398,81 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars, vv10_emulation_mode=VV10Emulat
     W_i = cupy.empty(ngrids)
     E_i = cupy.empty(ngrids)
     if vv10_emulation_mode == VV10EmulationMode.FULL_DOUBLE:
-        err = libgdft.VXC_vv10nlc_fock_eval_UWE(
-            ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(E_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(coords.data.ptr, ctypes.c_void_p),
-            ctypes.cast(rho_weight_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
-            ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(ngrids),
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
-        )
+        if num_devices > 1 and ngrids >= 4096:
+            # Distribute VV10 O(N^2) i-blocks across all available GPU tiles.
+            chunk = (ngrids + num_devices - 1) // num_devices
+            stream.synchronize()
+            coords_h = coords.get()
+            rw_h = rho_weight_i.get()
+            om_h = omega_i.get()
+            kp_h = kappa_i.get()
+
+            # Launch asynchronously across all tiles from the main thread so
+            # every tile executes in parallel in hardware without spawning a
+            # ThreadPoolExecutor (avoids SYCL Scheduler rwlock / GIL deadlock).
+            tile_handles = []
+            for dev_id in range(num_devices):
+                i0 = min(dev_id * chunk, ngrids)
+                i1 = min(i0 + chunk, ngrids)
+                cnt = i1 - i0
+                if cnt <= 0:
+                    continue
+                with cupy.cuda.Device(dev_id):
+                    st = cupy.cuda.get_current_stream()
+                    if dev_id == 0:
+                        c_d, rw_d, om_d, kp_d = coords, rho_weight_i, omega_i, kappa_i
+                        u_d = U_i[i0:i1]
+                        w_d = W_i[i0:i1]
+                        e_d = E_i[i0:i1]
+                    else:
+                        c_d = cupy.asarray(coords_h)
+                        rw_d = cupy.asarray(rw_h)
+                        om_d = cupy.asarray(om_h)
+                        kp_d = cupy.asarray(kp_h)
+                        u_d = cupy.empty(cnt)
+                        w_d = cupy.empty(cnt)
+                        e_d = cupy.empty(cnt)
+                    err_d = libgdft.VXC_vv10nlc_fock_eval_UWE_range(
+                        ctypes.cast(u_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(w_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(e_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(c_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(rw_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(om_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(kp_d.data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(ngrids),
+                        ctypes.c_int(i0),
+                        ctypes.c_int(cnt),
+                        ctypes.cast(st.ptr, ctypes.c_void_p),
+                    )
+                    if err_d != 0:
+                        raise RuntimeError(f'VV10 Fock kernel failed on device {dev_id}')
+                    tile_handles.append((dev_id, i0, i1, c_d, rw_d, om_d, kp_d, u_d, w_d, e_d))
+
+            for dev_id, i0, i1, _c, _rw, _om, _kp, u_d, w_d, e_d in tile_handles:
+                with cupy.cuda.Device(dev_id):
+                    cupy.cuda.get_current_stream().synchronize()
+                    if dev_id != 0:
+                        u_h, w_h, e_h = u_d.get(), w_d.get(), e_d.get()
+                    else:
+                        u_h = w_h = e_h = None
+                if u_h is not None:
+                    U_i[i0:i1] = cupy.asarray(u_h)
+                    W_i[i0:i1] = cupy.asarray(w_h)
+                    E_i[i0:i1] = cupy.asarray(e_h)
+            err = 0
+        else:
+            err = libgdft.VXC_vv10nlc_fock_eval_UWE(
+                ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(E_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(coords.data.ptr, ctypes.c_void_p),
+                ctypes.cast(rho_weight_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
+                ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(ngrids),
+                ctypes.cast(stream.ptr, ctypes.c_void_p),
+            )
     elif vv10_emulation_mode == VV10EmulationMode.FFLOAT_CONSERVATIVE:
         libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes.restype = ctypes.c_size_t
         workspace_nbytes = libgdft.VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes(
@@ -525,16 +589,19 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         t0 = log.timer_debug1(f'eval rho on Device {device_id}', *t0)
         dm_mask_buf = mo_buf = mo_coeff = None
 
-        weights = cupy.asarray(grids.weights[grid_start:grid_end])
+        if device_id != 0 and getattr(grids, '_weights_host_ref', None) is grids.weights:
+            weights = cupy.asarray(grids._weights_host[grid_start:grid_end])
+        else:
+            weights = cupy.asarray(grids.weights[grid_start:grid_end])
         excsum = 0.0
         den = rho_tot[0] * weights
-        nelec = float(den.sum())
+        nelec = den.sum()
         # libxc calls are still running on default stream
         if xctype != 'HF':
             exc, vxc = ni.eval_xc_eff(xc_code, rho_tot, deriv=1, xctype=xctype, spin=0)[:2]
             vxc = cupy.asarray(vxc, order='C')
             exc = cupy.asarray(exc, order='C')
-            excsum = float(cupy.dot(den, exc).get())
+            excsum = cupy.dot(den, exc)
             wv = vxc
             wv *= weights
             if xctype == 'GGA':
@@ -596,23 +663,44 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 
     release_gpu_stack()
     cupy.cuda.get_current_stream().synchronize()
-    futures = []
-    with ThreadPoolExecutor(max_workers=num_devices) as executor:
-        for device_id in range(num_devices):
-            future = executor.submit(
-                _nr_rks_task,
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
+        if num_devices > 1:
+            if mo_coeff is not None and hasattr(mo_coeff, 'get'):
+                mo_coeff = mo_coeff.get()
+            if mo_occ is not None and hasattr(mo_occ, 'get'):
+                mo_occ = mo_occ.get()
+            if dms is not None and hasattr(dms, 'get'):
+                dms = dms.get()
+            if getattr(grids, '_coords_host_ref', None) is not grids.coords:
+                grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else np.asarray(grids.coords)
+                grids._coords_host_ref = grids.coords
+            if getattr(grids, '_weights_host_ref', None) is not grids.weights:
+                grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else np.asarray(grids.weights)
+                grids._weights_host_ref = grids.weights
+        results = [
+            _nr_rks_task(
                 ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 verbose=log.verbose, device_id=device_id, hermi=hermi)
-            futures.append(future)
+            for device_id in range(num_devices)
+        ]
+    else:
+        futures = []
+        with ThreadPoolExecutor(max_workers=num_devices) as executor:
+            for device_id in range(num_devices):
+                future = executor.submit(
+                    _nr_rks_task,
+                    ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
+                    verbose=log.verbose, device_id=device_id, hermi=hermi)
+                futures.append(future)
+        results = [future.result() for future in futures]
     dms = mo_coeff = mo_occ = None
     vmat_dist = []
     nelec_dist = []
     excsum_dist = []
-    for future in futures:
-        v, n, e = future.result()
+    for v, n, e in results:
         vmat_dist.append(v)
-        nelec_dist.append(n)
-        excsum_dist.append(e)
+        nelec_dist.append(float(n.get()) if hasattr(n, 'get') else float(n))
+        excsum_dist.append(float(e.get()) if hasattr(e, 'get') else float(e))
     vmat = reduce_to_device(vmat_dist, inplace=True)
     vmat_dist = None
     vmat = opt.unsort_orbitals(vmat, axis=[0,1])
@@ -953,7 +1041,7 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         t0 = log.timer_debug1(f'eval rho on Device {device_id}', *t0)
         dm_mask_buf = mo_buf = mo_coeff = None
         weights = cupy.asarray(grids.weights[grid_start:grid_end])
-        nelec = rho_tot[:,:,0].dot(weights).get() # 'sng,g->sn'
+        nelec = rho_tot[:,:,0].dot(weights) # 'sng,g->sn'
         exc = cupy.empty((nset, ngrids_local))
         if xctype == 'LDA':
             vxc = cupy.zeros((nset, 2, 1,  ngrids_local))
@@ -965,7 +1053,7 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             for i in range(nset):
                 exc[i], vxc[i] = ni.eval_xc_eff(xc_code, rho_tot[:,i,:,:],
                                                 deriv=1, xctype=xctype, spin=1)[:2]
-            excsum = cupy.einsum('ijg,g,jg->j', rho_tot[:,:,0], weights, exc).get()
+            excsum = cupy.einsum('ijg,g,jg->j', rho_tot[:,:,0], weights, exc)
             wv = vxc * weights
             if xctype == 'GGA':
                 wv[:,:,0] *= .5
@@ -1041,26 +1129,34 @@ def nr_uks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 
     release_gpu_stack()
     cupy.cuda.get_current_stream().synchronize()
-    futures = []
-    with ThreadPoolExecutor(max_workers=num_devices) as executor:
-        for device_id in range(num_devices):
-            future = executor.submit(
-                _nr_uks_task,
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
+        results = [
+            _nr_uks_task(
                 ni, mol, grids, xc_code, (dma,dmb), mo_coeff, mo_occ,
                 verbose=log.verbose, device_id=device_id, hermi=hermi)
-            futures.append(future)
+            for device_id in range(num_devices)
+        ]
+    else:
+        futures = []
+        with ThreadPoolExecutor(max_workers=num_devices) as executor:
+            for device_id in range(num_devices):
+                future = executor.submit(
+                    _nr_uks_task,
+                    ni, mol, grids, xc_code, (dma,dmb), mo_coeff, mo_occ,
+                    verbose=log.verbose, device_id=device_id, hermi=hermi)
+                futures.append(future)
+        results = [future.result() for future in futures]
 
     dma = dmb = mo_coeff = mo_occ = None
     vmata_dist = []
     vmatb_dist = []
     nelec_dist = []
     excsum_dist = []
-    for future in futures:
-        n, e, v = future.result()
+    for n, e, v in results:
         vmata_dist.append(v[0])
         vmatb_dist.append(v[1])
-        nelec_dist.append(n)
-        excsum_dist.append(e)
+        nelec_dist.append(n.get() if hasattr(n, 'get') else n)
+        excsum_dist.append(e.get() if hasattr(e, 'get') else e)
 
     vmata = reduce_to_device(vmata_dist, inplace=True)
     vmatb = reduce_to_device(vmatb_dist, inplace=True)
@@ -1403,18 +1499,24 @@ def nr_rks_fxc(ni, mol, grids, xc_code, dm0=None, dms=None, relativity=0, hermi=
     # AO basis -> gdftopt AO basis
     dms = opt.sort_orbitals(dms.reshape(-1,nao,nao), axis=[1,2])
 
-    futures = []
     cupy.cuda.get_current_stream().synchronize()
-    with ThreadPoolExecutor(max_workers=num_devices) as executor:
-        for device_id in range(num_devices):
-            future = executor.submit(
-                _nr_rks_fxc_task,
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
+        vmat_dist = [
+            _nr_rks_fxc_task(
                 ni, mol, grids, xc_code, fxc, dms, mo1, occ_coeff,
                 verbose=log.verbose, hermi=hermi, device_id=device_id)
-            futures.append(future)
-    vmat_dist = []
-    for future in futures:
-        vmat_dist.append(future.result())
+            for device_id in range(num_devices)
+        ]
+    else:
+        futures = []
+        with ThreadPoolExecutor(max_workers=num_devices) as executor:
+            for device_id in range(num_devices):
+                future = executor.submit(
+                    _nr_rks_fxc_task,
+                    ni, mol, grids, xc_code, fxc, dms, mo1, occ_coeff,
+                    verbose=log.verbose, hermi=hermi, device_id=device_id)
+                futures.append(future)
+        vmat_dist = [future.result() for future in futures]
     vmat = reduce_to_device(vmat_dist, inplace=True)
     vmat = opt.unsort_orbitals(vmat, axis=[1,2])
     if xctype != 'LDA':
@@ -1604,19 +1706,27 @@ def nr_uks_fxc(ni, mol, grids, xc_code, dm0=None, dms=None, relativity=0, hermi=
     dma = opt.sort_orbitals(dma, axis=[1,2])
     dmb = opt.sort_orbitals(dmb, axis=[1,2])
 
-    futures = []
     cupy.cuda.get_current_stream().synchronize()
-    with ThreadPoolExecutor(max_workers=num_devices) as executor:
-        for device_id in range(num_devices):
-            future = executor.submit(
-                _nr_uks_fxc_task,
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
+        results = [
+            _nr_uks_fxc_task(
                 ni, mol, grids, xc_code, fxc, (dma, dmb), mo1, occ_coeff,
                 verbose=log.verbose, hermi=hermi, device_id=device_id)
-            futures.append(future)
+            for device_id in range(num_devices)
+        ]
+    else:
+        futures = []
+        with ThreadPoolExecutor(max_workers=num_devices) as executor:
+            for device_id in range(num_devices):
+                future = executor.submit(
+                    _nr_uks_fxc_task,
+                    ni, mol, grids, xc_code, fxc, (dma, dmb), mo1, occ_coeff,
+                    verbose=log.verbose, hermi=hermi, device_id=device_id)
+                futures.append(future)
+        results = [future.result() for future in futures]
     vmata_dist = []
     vmatb_dist = []
-    for future in futures:
-        vmata, vmatb = future.result()
+    for vmata, vmatb in results:
         vmata_dist.append(vmata)
         vmatb_dist.append(vmatb)
 
@@ -2103,15 +2213,30 @@ def _block_loop(ni, mol, grids, nao=None, deriv=0, max_memory=2000,
     non0ao_idx = grids.get_non0ao_idx(opt)
     nao_max = max(len(x[1]) for x in non0ao_idx[block_start:block_end])
     buf = cupy.empty((comp, nao_max, MIN_BLK_SIZE), order='C')
+    coords_src = grids.coords
+    weights_src = grids.weights
+    if device_id != 0 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
+        # Cache host copies once so Tile d > 0 never syncs against Device 0's queue.
+        if getattr(grids, '_coords_host_ref', None) is not coords_src:
+            grids._coords_host = coords_src.get() if hasattr(coords_src, 'get') else np.asarray(coords_src)
+            grids._coords_host_ref = coords_src
+        if getattr(grids, '_weights_host_ref', None) is not weights_src:
+            grids._weights_host = weights_src.get() if hasattr(weights_src, 'get') else np.asarray(weights_src)
+            grids._weights_host_ref = weights_src
+        coords_src = grids._coords_host
+        weights_src = grids._weights_host
+    coords_local = cupy.asarray(coords_src[grid_start:grid_end])
+    weights_local = cupy.asarray(weights_src[grid_start:grid_end])
+    local_len = grid_end - grid_start
 
     for block_id in range(block_start, block_end):
         pad, idx, non0shl_idx, ctr_offsets_slice, ao_loc_slice = non0ao_idx[block_id]
         nao_sub = len(idx)
 
-        ip0 = block_id * MIN_BLK_SIZE
-        ip1 = min(ip0 + MIN_BLK_SIZE, ngrids)
-        coords = cupy.asarray(grids.coords[ip0:ip1])
-        weight = cupy.asarray(grids.weights[ip0:ip1])
+        ip0 = block_id * MIN_BLK_SIZE - grid_start
+        ip1 = min(ip0 + MIN_BLK_SIZE, local_len)
+        coords = coords_local[ip0:ip1]
+        weight = weights_local[ip0:ip1]
 
         # Note: do NOT skip when nao_sub == 0, it'll mess up the grid order!
 

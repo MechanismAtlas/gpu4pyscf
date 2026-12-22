@@ -436,194 +436,117 @@ _DPNP_CREATION = (
 )
 
 
-def _flush_deferred_frees_locked():
-    """Tag the pending batch with a barrier event and retain it.
-
-    Caller must hold _defer_free_lock.
-
-    NO host task is submitted (intel/llvm#22943 -- an in-order queue plus a
-    host task that takes a lock deadlocks). This previously called
-    SyclQueue._submit_keep_args_alive(), which enqueues dpctl's async_dec_ref
-    host task; that task calls PyGILState_Ensure() when it runs. On the shared
-    in-order master queue that deadlocks: an in-order queue serializes ENQUEUE,
-    so any Python thread that later submits work while holding the GIL blocks
-    inside SYCL's scheduler behind the un-run host task, which can then never
-    acquire the GIL to retire. (Observed as the test_rhf_hessian hang: a worker
-    thread inside oneMKL ddot holding the GIL, a SYCL thread-pool worker stuck
-    in async_dec_ref -> PyGILState_Ensure, and the main thread waiting on the
-    worker's future.)
-
-    Instead we submit a barrier and retain the batch on the Python side.
-    `_reap_completed_locked()` now blocks on a real `.wait()` of the barrier
-    event submitted here (see that function's docstring for why the earlier
-    non-blocking `execution_status` check was replaced, and for the
-    busy-queue/idle-queue event evidence) before releasing any tagged batch.
-    The safety guarantee comes from that wait: the master queue is in-order,
-    so once this barrier completes, every kernel enqueued before it -- i.e.
-    everything that could read the batch's buffers -- is provably done. The
-    GIL is never touched from a SYCL worker thread by anything in this
-    function.
-    """
-    batch = _pending_frees.get("batch")
-    if not batch:
-        return
-    # Never submit to the SYCL scheduler off the owning thread: addCG takes
-    # the scheduler's write lock and deadlocks against a main thread parked
-    # inside waitForEvent with the read lock held. Leave the batch pending;
-    # the next main-thread flush picks it up. See _on_scheduler_safe_thread.
-    if not _on_scheduler_safe_thread():
-        return
-    _pending_frees["batch"] = []
+def _mem_device_id(mem):
+    """Map a dpctl _Memory owner back to its master-queue device_id."""
     try:
-        ev = _master_queue().submit_barrier()
-        _pending_frees.setdefault("tagged", []).append((ev, batch))
+        mq = mem.sycl_queue
+        mptr = _get_sycl_queue_ptr(mq)
+        for did, q in _master_queues.items():
+            if _get_sycl_queue_ptr(q) == mptr:
+                return did
     except Exception:
-        # On failure, dropping `batch` here frees eagerly (still correct
-        # if no kernel is mid-flight; worst case reproduces the original
-        # eager-free behavior only for this batch).
         pass
+    try:
+        return int(libgpu.sycl_get_device_id())
+    except Exception:
+        return 0
 
 
-def _reap_completed_locked():
-    """Release every tagged batch, after a REAL wait for true completion.
+def _dev_free_state(dev_id):
+    devs = _pending_frees.setdefault("by_dev", {})
+    st = devs.get(dev_id)
+    if st is None:
+        st = {"batch": [], "bytes": 0, "tagged": [], "alloc_count": 0}
+        devs[dev_id] = st
+    return st
+
+
+def _flush_deferred_frees_locked(device_id=None):
+    """Tag pending deferred-free batches with per-device barrier events.
 
     Caller must hold _defer_free_lock.
 
-    HISTORY / WHY THIS CHANGED (DEFECT5 hypothesis 24, Finding 4)
-    ---------------------------------------------------------------
-    This previously polled `ev.execution_status == event_status_type.complete`
-    -- a non-blocking status query, never a host wait -- on the theory that a
-    completed barrier event proves every kernel submitted before it has
-    genuinely finished touching device memory, so the real sycl::free is safe.
-
-    That assumption was independently disproved this session on the SAME
-    SYCL/PVC/Level-Zero stack, in a different code path: bisecting a
-    reproducible segfault in `RYS_build_jk`'s task loop showed that a bare
-    `queue.submit_barrier()` event -- checked without a host wait -- is NOT
-    sufficient to guarantee true completion, while the SAME barrier `.wait()`d
-    IS sufficient (3/3 clean runs each way; see
-    hang_analysis_evidence/DEFECT5_free_and_device_global_audit.md, section
-    5e/5f). Since this reaper used the identical primitive
-    (submit_barrier() + a completion check with no host wait) to decide when
-    to run `sycl::free`, it was exposed to the same gap: a status query
-    reporting "complete" before the barrier has actually drained lets this
-    reaper free memory a still-running kernel is reading -- a genuine
-    read-after-free, producing exactly the NotPresent page fault this
-    investigation was chasing. Confirmed present and firing (before this fix)
-    on the exact failing test via reaper instrumentation
-    (section 5h): two batches (64 then ~16 items) reaped via the un-waited
-    status query on every single `get_jk` call, before the task loop that
-    later reports the fault even starts.
-
-    THE FIX: a real, GIL-releasing wait on each tagged barrier event
-    -----------------------------------------------------------------
-    Instead of draining the entire master queue, this reaper now blocks on
-    the barrier event that `_flush_deferred_frees_locked` tagged each batch
-    with. Because the master queue is in-order, completing the barrier
-    proves every kernel enqueued before it has finished touching device
-    memory, so dropping the batch afterwards runs the real `sycl::free`
-    strictly after the last possible reader. Events are waited in
-    submission order (oldest first): the oldest event is the long pole, and
-    later waits are typically already complete.
-
-    Requires DPC++ >= 2026.2.0. On a busy queue the barrier event is a REAL
-    waitable backend event (a probe submitting a ~13 s kernel, then the
-    barrier, then more work, saw `ev.wait()` block ~13 s -- exactly until
-    the pre-barrier work completed, ignoring the post-barrier submissions);
-    on an idle queue `.wait()` returns immediately, which is safe because
-    nothing is in flight. On 2026.1.0 the Level Zero adapter aborts the
-    process (`ur_die: urEventWait must not be called for an internal event`)
-    on back-to-back barrier submit+wait; see ur_event_barrier_bug/REPORT.md.
-
-    `ext_oneapi_get_last_event()` was ALSO probed as a cheaper tag
-    candidate (no barrier submission at all) and REJECTED: on this stack it
-    returns a marker event whose `.wait()` no-ops even while the tracked
-    kernel is still running (0.005 ms wait against a 62 s kernel; status
-    stuck at "submitted"). Root cause in DPC++ `queue_impl::getLastEvent`:
-    the common scheduler-bypass submission path for in-order queues does
-    not track a last event (`LastEvent = nullptr`), so the function falls
-    back to `insertMarkerEvent()`, whose event is not waitable. Do not use
-    `ext_oneapi_get_last_event` for lifetime ordering on this stack.
-
-    Both `SyclEvent.wait()` and `SyclQueue.wait()` release the GIL while
-    blocking (`with nogil: DPCTLEvent_Wait(...)` / `DPCTLQueue_Wait(...)`
-    in dpctl's Cython source) -- this is NOT the
-    `async_dec_ref`/PyGILState_Ensure deadlock this reaper design was
-    originally built to avoid. That deadlock required a SYCL WORKER THREAD
-    to need the GIL back while the main thread held it inside the driver's
-    enqueue path; here, the CALLING Python thread simply releases the GIL
-    itself before blocking, so any other thread (worker or otherwise) that
-    needs the GIL remains free to acquire it throughout the wait.
-
-    Benefit over the whole-queue drain: memory is released as soon as the
-    flush point completes. The old `_master_queue().wait()` also waited
-    for every kernel the application submitted AFTER the barrier, pinning
-    the batch's buffers for work that could never read them.
-
-    Cost: this still only runs where `_flush_deferred_frees_locked` /
-    `_reap_completed_locked` were already being called (throttled to every
-    `_DEFER_FREE_FLUSH_STRIDE` allocations, or when a batch reaches
-    `_DEFER_FREE_BATCH`) -- NOT once per kernel launch. This keeps the fix
-    entirely inside this shim layer; no call site outside this file changes.
+    Tracking deferred frees per device prevents cross-tile serialization in
+    multi-tile SYCL runs: freeing a large temporary on Tile 0 only places a
+    barrier on Tile 0's queue and never blocks Tile 1..N from enqueuing work.
     """
-    tagged = _pending_frees.get("tagged")
-    if not tagged:
-        return
-    # ev.wait() parks inside Scheduler::GraphProcessor::waitForEvent while
-    # holding the scheduler's SHARED lock. Doing that from a worker thread
-    # adds a second reader that can outlive the main thread's own wait and
-    # starve a pending writer (submit_barrier from any thread). Confine the
-    # wait to the owning thread. See _on_scheduler_safe_thread.
     if not _on_scheduler_safe_thread():
+        return
+    devs = _pending_frees.get("by_dev")
+    if not devs:
+        return
+    target_ids = list(devs.keys()) if device_id is None else [device_id]
+    for did in target_ids:
+        ds = devs.get(did)
+        if not ds or not ds["batch"]:
+            continue
+        batch = ds["batch"]
+        ds["batch"] = []
+        ds["bytes"] = 0
+        try:
+            q = _master_queues.get(did)
+            if q is None:
+                q = _master_queue(did)
+            ev = q.submit_barrier()
+            ds["tagged"].append((ev, batch))
+        except Exception:
+            pass
+
+
+def _reap_completed_locked(device_id=None):
+    """Release tagged deferred-free batches after waiting on their device barrier.
+
+    Caller must hold _defer_free_lock. When device_id is specified, ONLY that
+    device's barrier events are waited on so other tiles stay fully asynchronous.
+    """
+    if not _on_scheduler_safe_thread():
+        return
+    devs = _pending_frees.get("by_dev")
+    if not devs:
+        return
+    target_ids = list(devs.keys()) if device_id is None else [device_id]
+    to_wait = []
+    for did in target_ids:
+        ds = devs.get(did)
+        if ds and ds["tagged"]:
+            to_wait.append((did, ds["tagged"]))
+            ds["tagged"] = []
+    if not to_wait:
         return
     _defer_free_lock.release()
     try:
-        for ev, _batch in tagged:
-            ev.wait()
+        for _did, tagged in to_wait:
+            for ev, _batch in tagged:
+                ev.wait()
     finally:
         _defer_free_lock.acquire()
-    # Every tagged event was submitted strictly after the buffers in its
-    # batch were last read (the master queue is in-order and
-    # _flush_deferred_frees_locked always submits its barrier before
-    # returning), so completing those waits proves every tagged batch is
-    # now genuinely safe to release. Nothing stays "still pending".
-    _pending_frees["tagged"] = []
 
 
 def _deferred_release(mem):
-    """Finalizer body: queue the freed USM `_Memory` for batched,
-    queue-ordered release.
-
-    `mem` is a strong reference to the dpctl _Memory owner; holding it
-    here means the eager sycl::free in _Memory.__dealloc__ has NOT run
-    yet. We append it to the pending batch and flush when the batch is
-    large enough.
-    """
-    # During interpreter shutdown, host tasks acquiring the GIL are unsafe
-    # (dpctl warns). Returning drops `mem` -> eager free, which is fine at
-    # exit since no new kernels are being launched.
+    """Finalizer body: queue the freed USM `_Memory` on its owning device."""
     if _state.get("shutting_down"):
         return
+    dev_id = _mem_device_id(mem)
     with _defer_free_lock:
-        batch = _pending_frees.setdefault("batch", [])
+        ds = _dev_free_state(dev_id)
+        batch = ds["batch"]
         batch.append(mem)
-        if len(batch) >= _DEFER_FREE_BATCH:
+        pbytes = ds["bytes"] + int(getattr(mem, "nbytes", 0))
+        ds["bytes"] = pbytes
+        # Flush and reap on THIS device only when object count or 512 MB byte
+        # budget is exceeded, preventing large temporaries from pinning HBM.
+        if len(batch) >= _DEFER_FREE_BATCH or pbytes >= 512 * 1024 * 1024:
             if _on_scheduler_safe_thread():
-                _flush_deferred_frees_locked()
+                _flush_deferred_frees_locked(dev_id)
+                if pbytes >= 512 * 1024 * 1024:
+                    _reap_completed_locked(dev_id)
             elif len(batch) >= _DEFER_FREE_OFFTHREAD_CAP:
                 del batch[:-_DEFER_FREE_BATCH]
+                ds["bytes"] = sum(int(getattr(m, "nbytes", 0)) for m in batch)
 
 
 def _register_deferred_free(arr):
-    """Register a finalizer on a freshly created dpnp array so that, when
-    it is garbage collected, its USM allocation is released in a batched,
-    queue-ordered manner instead of eagerly.
-
-    No-op (returns arr unchanged) if deferral is disabled, the object is
-    not a dpnp array, it is too small, or the underlying USM handles are
-    unavailable.
-    """
-
+    """Register a per-device queue-ordered finalizer on a freshly created dpnp array."""
     try:
         get_array = getattr(arr, "get_array", None)
         if get_array is None:
@@ -633,23 +556,17 @@ def _register_deferred_free(arr):
         nbytes = getattr(mem, "nbytes", 0)
         if nbytes < _DEFER_FREE_MIN_BYTES:
             return arr
-        # Flush a lingering partial batch so buffers freed during a burst
-        # of frees followed by pure compute (no more frees to trigger a
-        # batch flush) do not stay pinned indefinitely. This piggybacks on
-        # allocation activity and is throttled by _flush_stride so it does
-        # not submit a host task on every allocation.
-        cnt = _pending_frees.get("alloc_count", 0) + 1
-        _pending_frees["alloc_count"] = cnt
-        if (cnt % _DEFER_FREE_FLUSH_STRIDE) == 0 and _on_scheduler_safe_thread():
-            with _defer_free_lock:
-                _flush_deferred_frees_locked()
-                _reap_completed_locked()
-        # weakref.finalize on the usm_ndarray fires when it is collected;
-        # `mem` captured in the finalizer keeps _Memory alive past that,
-        # letting us order the real free behind queue work.
+        dev_id = int(libgpu.sycl_get_device_id())
+        if _on_scheduler_safe_thread():
+            ds = _dev_free_state(dev_id)
+            cnt = ds["alloc_count"] + 1
+            ds["alloc_count"] = cnt
+            if (cnt % _DEFER_FREE_FLUSH_STRIDE) == 0:
+                with _defer_free_lock:
+                    _flush_deferred_frees_locked(dev_id)
+                    _reap_completed_locked(dev_id)
         weakref.finalize(usm, _deferred_release, mem)
     except Exception:
-        # Never let lifetime-management bookkeeping break array creation.
         return arr
     return arr
 
@@ -1150,6 +1067,25 @@ def _bootstrap():
         _ewc.DPNPBinaryFunc.at = _ufunc_at
     except Exception:
         pass
+
+    # Pre-warm oneMKL BLAS binary-kernel probe (have_binary_kernels) on every
+    # device's empty master queue before any ThreadPoolExecutor launches work.
+    # Otherwise, the first dpnp BLAS call on device d > 0 calls
+    # oneapi::mkl::gpu::run_check() -> event.wait() while holding the Python GIL,
+    # deadlocking against any earlier dpnp keep_args_alive host_task waiting on
+    # the GIL on that in-order queue (intel/llvm#22943).
+    for _d in range(len(_gpu_devices())):
+        try:
+            _q = _master_queue(_d)
+            _a = dpnp.ones((2, 2), dtype=np.float64, sycl_queue=_q)
+            _q.wait()
+            _ = dpnp.dot(_a, _a)
+            _q.wait()
+            _ = dpnp.dot(_a[0], _a[0])
+            _q.wait()
+        except Exception:
+            pass
+
     _state["bootstrapped"] = True
 
 
@@ -1261,12 +1197,12 @@ def release_deferred_frees():
     if not _on_scheduler_safe_thread():
         return
     try:
+        dev_id = int(libgpu.sycl_get_device_id())
         with _defer_free_lock:
-            _flush_deferred_frees_locked()
-        for q in list(_master_queues.values()):
-            q.wait()
+            _flush_deferred_frees_locked(dev_id)
+        _master_queue(dev_id).wait()
         with _defer_free_lock:
-            _reap_completed_locked()
+            _reap_completed_locked(dev_id)
     except Exception:
         pass
 
@@ -1407,6 +1343,9 @@ def get_device_id() -> int:
 # =====================================================================
 # Device -- singleton per id, backed by the shared _device_cache on _state.
 # =====================================================================
+_device_enter_stack = threading.local()
+
+
 class Device:
     """Singleton-per-id Device wrapper -- CuPy Device(0) semantics."""
 
@@ -1441,11 +1380,20 @@ class Device:
         return self._id
 
     def __enter__(self):
+        prev = int(libgpu.sycl_get_device_id())
+        stack = getattr(_device_enter_stack, "stack", None)
+        if stack is None:
+            stack = []
+            _device_enter_stack.stack = stack
+        stack.append(prev)
         libgpu.sycl_set_device(ctypes.c_int(self._id))
         return self
 
     def __exit__(self, exc_type, exc_value, tb):
-        pass
+        stack = getattr(_device_enter_stack, "stack", None)
+        if stack:
+            prev = stack.pop()
+            libgpu.sycl_set_device(ctypes.c_int(prev))
 
     def synchronize(self):
         """Drain the device's master queue -- superset of cudaDeviceSynchronize."""

@@ -32,7 +32,7 @@
 
 static std::mutex                g_mutex;
 static std::vector<sycl::queue*> g_queues;          // one per GPU, set by Python
-static std::atomic<int>          g_current_device{0};     // process-global
+static thread_local int          t_current_device = 0; // per-thread (CUDA cudaSetDevice semantics)
 
 // =====================================================================
 // Event storage (for sycl_record_event / sycl_wait_event)
@@ -48,11 +48,11 @@ static std::mutex g_event_mutex;
 extern "C" {
 
 GPU4PYSCF_EXPORT int sycl_get_device_id() {
-    return g_current_device.load(std::memory_order_relaxed);
+    return t_current_device;
 }
 
 GPU4PYSCF_EXPORT void* sycl_get_queue_ptr() {
-    int id = g_current_device.load(std::memory_order_relaxed);
+    int id = t_current_device;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (id < 0 || id >= static_cast<int>(g_queues.size()) ||
         g_queues[id] == nullptr) {
@@ -92,7 +92,7 @@ GPU4PYSCF_EXPORT void sycl_set_device(int device_id) {
             "sycl_set_device: no queue registered for device " +
             std::to_string(device_id));
     }
-    g_current_device.store(device_id, std::memory_order_relaxed);
+    t_current_device = device_id;
 }
 
 GPU4PYSCF_EXPORT size_t sycl_get_total_memory() {

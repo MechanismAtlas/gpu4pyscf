@@ -23,6 +23,8 @@ from pyscf.lib import prange
 from gpu4pyscf.lib.memcpy import p2p_transfer
 from gpu4pyscf.__config__ import num_devices, _p2p_access
 
+_IS_SYCL = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+
 __all__ = [
     'run', 'map', 'reduce', 'array_reduce', 'array_broadcast', 'lru_cache'
 ]
@@ -42,7 +44,12 @@ def run(func, args=(), kwargs={}, non_blocking=False):
         with cp.cuda.Device(device_id):
             return func(*args, **kwargs)
 
-    if not non_blocking:
+    if not non_blocking or _IS_SYCL:
+        # On SYCL/dpnp, concurrent Python threads calling dpnp ops (GIL ->
+        # Scheduler::addCG wrlock) and waitForEvent (rdlock -> host_task -> GIL)
+        # form a 3-way deadlock (intel/llvm#22943). Enqueuing per-device async
+        # work from the main thread still overlaps GPU execution across all
+        # tiles on their independent in-order queues without deadlocking.
         return [proc(i) for i in range(num_devices)]
 
     with ThreadPoolExecutor(max_workers=num_devices) as ex:
@@ -59,6 +66,9 @@ def map(func, tasks, args=(), kwargs={}, schedule='dynamic') -> list:
     '''
     if num_devices == 1:
         return [func(t, *args, **kwargs) for t in tasks]
+
+    if _IS_SYCL:
+        schedule = 'static'
 
     tasks = enumerate(tasks)
     if schedule == 'dynamic':
