@@ -1603,6 +1603,10 @@ class _Runtime:
     hostAllocMapped      = 0x02
 
     @staticmethod
+    def getDevice() -> int:
+        return get_device_id()
+
+    @staticmethod
     def getDeviceCount() -> int:
         return get_device_count()
 
