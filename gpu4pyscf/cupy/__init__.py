@@ -149,9 +149,12 @@ else:
     # arrays / dpnp.scipy.sparse matrices, else numpy.
     def _get_array_module(*args):
         import numpy as _np
-        import dpnp.scipy.sparse as _dps
+        try:
+            import dpnp.scipy.sparse as _dps
+        except ModuleNotFoundError:
+            _dps = None
         for a in args:
-            if isinstance(a, dpnp.ndarray) or _dps.issparse(a):
+            if isinstance(a, dpnp.ndarray) or (_dps is not None and _dps.issparse(a)):
                 return dpnp
         return _np
     cupy_fake.get_array_module = _get_array_module
@@ -488,6 +491,46 @@ else:
             return (rebuild_dpnp_array, (host, type(self), state))
 
         dpnp_array.__reduce__ = __reduce__
+
+    # =================================================================
+    # dpnp_array._create_view slice-offset preservation fix
+    #
+    # dpnp 0.21._create_view constructs dpt.usm_ndarray(shape, dtype=...,
+    # buffer=self._array_obj, strides=...) without forwarding the slice
+    # offset, silently resetting non-zero-offset slices (e.g. UHF dm[1],
+    # RKS dm[p0:p1]) viewed as CPArrayWithTag or dpnp.ndarray back to
+    # element 0. Reuse self._array_obj directly for same-layout views and
+    # forward the exact element offset when reinterpreting dtype.
+    # =================================================================
+    if not getattr(dpnp_array._create_view, "__gpu4pyscf_patched__", False):
+        _orig_dpnp_create_view = dpnp_array._create_view
+
+        def _patched_create_view(self, array_class, shape, dtype, strides, _orig=_orig_dpnp_create_view):
+            eff_dtype = self.dtype if dtype is None else dpnp.dtype(dtype)
+            if eff_dtype == self.dtype and shape == self.shape and strides == self.strides:
+                usm_view = self._array_obj
+            else:
+                byte_off = int(self._array_obj._pointer) - int(self._array_obj.usm_data._pointer)
+                if byte_off % eff_dtype.itemsize != 0:
+                    return _orig(self, array_class, shape, dtype, strides)
+                usm_view = dpt.usm_ndarray(
+                    shape,
+                    dtype=eff_dtype,
+                    buffer=self._array_obj.usm_data,
+                    strides=tuple(s // eff_dtype.itemsize for s in strides),
+                    offset=byte_off // eff_dtype.itemsize,
+                )
+            if array_class is dpnp_array:
+                return dpnp_array._create_from_usm_ndarray(usm_view)
+            res = array_class.__new__(array_class)
+            res._array_obj = usm_view
+            res._array_obj._set_namespace(dpnp)
+            if hasattr(res, "__array_finalize__"):
+                res.__array_finalize__(self)
+            return res
+
+        _patched_create_view.__gpu4pyscf_patched__ = True
+        dpnp_array._create_view = _patched_create_view
 
 
     # =================================================================

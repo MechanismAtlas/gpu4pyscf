@@ -23,7 +23,6 @@ set(GPU_SRCS
   gen_grids.cu
   nr_numint_sparse.cu
   vv10.cu
-  vv10_emulated.cu
 )
 
 if(USE_SYCL)
@@ -86,7 +85,7 @@ if(USE_SYCL)
   )
 
 else()
-  list(APPEND GPU_SRCS libxc.cu)
+  list(APPEND GPU_SRCS libxc.cu vv10_emulated.cu)
   add_library(gdft SHARED ${GPU_SRCS})
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --ptxas-options=-v")
 endif()

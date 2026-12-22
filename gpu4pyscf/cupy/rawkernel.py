@@ -62,7 +62,10 @@ import dpctl.memory as dpmem
 # dpctl.program is deprecated (its compat shim does not forward
 # is_sycl_source_compilation_available, so is_available() below always
 # silently returned False on newer dpctl) -- use the replacement module.
-import dpctl.compiler as dpprog
+try:
+    import dpctl.compiler as dpprog
+except ModuleNotFoundError:
+    import dpctl.program as dpprog
 
 
 __all__ = ["RawKernel", "RawModule", "is_available"]

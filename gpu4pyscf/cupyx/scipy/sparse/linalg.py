@@ -4,12 +4,20 @@
 # tol -> rtol translation for minres since cupyx uses `tol` but dpnp
 # (matching modern scipy) uses `rtol`.
 
-from dpnp.scipy.sparse.linalg import (
-    LinearOperator,
-    cg,
-    gmres,
-    minres as _dpnp_minres,
-)
+try:
+    from dpnp.scipy.sparse.linalg import (
+        LinearOperator,
+        cg,
+        gmres,
+        minres as _dpnp_minres,
+    )
+except ModuleNotFoundError:
+    from scipy.sparse.linalg import (
+        LinearOperator,
+        cg,
+        gmres,
+        minres as _dpnp_minres,
+    )
 
 
 
