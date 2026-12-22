@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import numpy as np
 import cupy
 from gpu4pyscf import BACKEND
@@ -54,17 +55,178 @@ def _create_tensor_descriptor(a):
         a = cupy.ndarray(a.shape, a.dtype, a.data, strides)
     return cutensor.create_tensor_descriptor(a)
 
+@functools.lru_cache(maxsize=512)
+def _parse_gemm_pattern(pattern):
+    subs = pattern.replace(' ', '')
+    if subs.count(',') != 1 or '->' not in subs or '.' in subs:
+        return None
+    str_a, rest = subs.split(',')
+    str_b, str_c = rest.split('->')
+    if (len(set(str_a)) != len(str_a) or
+            len(set(str_b)) != len(str_b) or
+            len(set(str_c)) != len(str_c)):
+        return None
+    set_a, set_b, set_c = set(str_a), set(str_b), set(str_c)
+    if set_a & set_b & set_c:
+        return None
+    if (set_a - set_b) - set_c or (set_b - set_a) - set_c:
+        return None
+    if set_c - (set_a | set_b):
+        return None
+    k_in_a = [x for x in str_a if x in set_b]
+    k_in_b = [x for x in str_b if x in set_a]
+    if not k_in_a or k_in_a != k_in_b:
+        return None
+    k_str = ''.join(k_in_a)
+    m_str = ''.join(x for x in str_a if x not in set_b)
+    n_str = ''.join(x for x in str_b if x not in set_a)
+    if str_a == m_str + k_str:
+        a_trans = False
+    elif str_a == k_str + m_str:
+        a_trans = True
+    else:
+        return None
+    if str_b == k_str + n_str:
+        b_trans = False
+    elif str_b == n_str + k_str:
+        b_trans = True
+    else:
+        return None
+    if str_c == m_str + n_str:
+        swap = False
+    elif str_c == n_str + m_str:
+        swap = True
+    else:
+        return None
+    m_idx_a = tuple(str_a.index(x) for x in m_str)
+    k_idx_a = tuple(str_a.index(x) for x in k_str)
+    k_idx_b = tuple(str_b.index(x) for x in k_str)
+    n_idx_b = tuple(str_b.index(x) for x in n_str)
+    return (swap, a_trans, b_trans, m_idx_a, k_idx_a, k_idx_b, n_idx_b)
+
+
+def _canonicalize_contiguous(arr, subs):
+    '''If `arr` is C-contiguous or a pure axis-permutation of a C-contiguous buffer,
+    return (canonical_shape, canonical_subs) matching its physical memory order;
+    otherwise return None.'''
+    if arr.flags.c_contiguous:
+        return arr.shape, subs
+    shape = arr.shape
+    strides = arr.strides
+    itemsize = arr.dtype.itemsize
+    ndim = len(shape)
+    if ndim != len(subs):
+        return None
+    # Sort non-unit axes by descending stride; unit axes keep relative order
+    non_unit = [i for i in range(ndim) if shape[i] > 1]
+    non_unit.sort(key=lambda i: strides[i], reverse=True)
+    expected = itemsize
+    for ax in reversed(non_unit):
+        if strides[ax] != expected:
+            return None
+        expected *= shape[ax]
+    unit = [i for i in range(ndim) if shape[i] == 1]
+    perm = unit + non_unit
+    return tuple(shape[i] for i in perm), ''.join(subs[i] for i in perm)
+
+
+def _try_onemkl_dgemm(pattern, a, b, alpha, beta, out):
+    if (a.dtype != np.float64 or b.dtype != np.float64 or
+            a.size == 0 or b.size == 0 or
+            not isinstance(a, cupy.ndarray) or not isinstance(b, cupy.ndarray)):
+        return None
+    subs = pattern.replace(' ', '')
+    if subs.count(',') != 1 or '->' not in subs or '.' in subs:
+        return None
+    str_a, rest = subs.split(',')
+    str_b, str_c = rest.split('->')
+    ca = _canonicalize_contiguous(a, str_a)
+    cb = _canonicalize_contiguous(b, str_b)
+    if ca is None or cb is None:
+        return None
+    a_shape, str_a = ca
+    b_shape, str_b = cb
+    if len(str_a) != len(a_shape) or len(str_b) != len(b_shape):
+        return None
+    # Build dimension map and verify shared indices match
+    dim_map = {}
+    for ch, d in zip(str_a, a_shape):
+        if ch in dim_map and dim_map[ch] != d:
+            return None
+        dim_map[ch] = d
+    for ch, d in zip(str_b, b_shape):
+        if ch in dim_map and dim_map[ch] != d:
+            return None
+        dim_map[ch] = d
+    if any(ch not in dim_map for ch in str_c):
+        return None
+    out_shape = tuple(dim_map[ch] for ch in str_c)
+    if out is None:
+        out = cupy.empty(out_shape, dtype=np.float64, order='C')
+        beta = 0.0
+    else:
+        if (not isinstance(out, cupy.ndarray) or out.dtype != np.float64 or
+                out.shape != out_shape or not out.flags.c_contiguous):
+            return None
+        if out.data.ptr == a.data.ptr or out.data.ptr == b.data.ptr:
+            return None
+    # Strip size-1 axes (identical memory layout; unlocks GEMM for n_dm=1 batches)
+    s_a = ''.join(ch for ch in str_a if dim_map[ch] > 1)
+    s_b = ''.join(ch for ch in str_b if dim_map[ch] > 1)
+    s_c = ''.join(ch for ch in str_c if dim_map[ch] > 1)
+    parsed = _parse_gemm_pattern(f'{s_a},{s_b}->{s_c}')
+    if parsed is None:
+        return None
+    swap, a_trans, b_trans, m_idx_a, k_idx_a, k_idx_b, n_idx_b = parsed
+    sa_eff = tuple(dim_map[ch] for ch in s_a)
+    sb_eff = tuple(dim_map[ch] for ch in s_b)
+    K = 1
+    for ia in k_idx_a:
+        K *= sa_eff[ia]
+    M = 1
+    for ia in m_idx_a:
+        M *= sa_eff[ia]
+    N = 1
+    for ib in n_idx_b:
+        N *= sb_eff[ib]
+    if swap:
+        a, b = b, a
+        a_trans, b_trans = (not b_trans), (not a_trans)
+        M, N = N, M
+    if M == 1:
+        a_trans = False
+    if N == 1:
+        b_trans = False
+    lda = M if a_trans else K
+    ldb = K if b_trans else N
+    cupy.cuda.cublas._onemkl().onemkl_dgemm(
+        int(b_trans), int(a_trans), int(N), int(M), int(K),
+        float(alpha), int(b.data.ptr), int(ldb),
+        int(a.data.ptr), int(lda),
+        float(beta), int(out.data.ptr), int(N),
+    )
+    return out
+
+
 def _contract_einsum(pattern, a, b, alpha, beta, out=None, einsum=cupy.einsum):
+    if BACKEND == 'sycl' and einsum is cupy.einsum:
+        res = _try_onemkl_dgemm(pattern, a, b, alpha, beta, out)
+        if res is not None:
+            return res
     if out is None:
         out = cupy.asarray(einsum(pattern, a, b), order='C')
-        out *= alpha
+        if alpha != 1.0:
+            out *= alpha
     elif beta == 0.:
         out[...] = einsum(pattern, a, b)
-        out *= alpha
+        if alpha != 1.0:
+            out *= alpha
     else:
         tmp = einsum(pattern, a, b)
-        tmp *= alpha
-        out *= beta
+        if alpha != 1.0:
+            tmp *= alpha
+        if beta != 1.0:
+            out *= beta
         out += tmp
     return out
 

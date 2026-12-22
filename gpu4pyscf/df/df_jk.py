@@ -101,9 +101,11 @@ class _DFHF:
     def __init__(self, mf, dfobj, only_dfj):
         self.__dict__.update(mf.__dict__)
         self._eri = None
-        self.direct_scf = False
+        self.direct_scf = bool(only_dfj)
         self.with_df = dfobj
         self.only_dfj = only_dfj
+        if only_dfj:
+            self.range_separated_mode = 'mix_inside_kernel'
 
     def undo_df(self):
         '''Remove the DFHF Mixin'''
@@ -303,16 +305,28 @@ class _DFHF:
         '''
         if mol is None: mol = self.mol
         if dm is None: dm = self.make_rdm1()
-        assert not self.direct_scf
+        assert self.only_dfj or not self.direct_scf
         log = logger.new_logger(self)
 
         if isinstance(self, rohf.ROHF):
             dm = rohf._to_uhf_dm(dm)
 
+        use_inc = bool(
+            self.only_dfj and self.direct_scf and
+            not isinstance(self, (rohf.ROHF, ghf.GHF)) and
+            dm_last is not None and
+            getattr(vhf_last, 'vj', None) is not None
+        )
+        store_inc = bool(
+            self.only_dfj and self.direct_scf and
+            not isinstance(self, (rohf.ROHF, ghf.GHF))
+        )
+
         # for DFT
         if isinstance(self, rks.KohnShamDFT):
             t0 = log.init_timer()
             ni = self._numint
+            vj_tag = None
             if isinstance(self, (uhf.UHF, rohf.ROHF)): # UKS
                 if self.grids.coords is None:
                     rks.initialize_grids(self, mol, dm[0]+dm[1])
@@ -331,34 +345,53 @@ class _DFHF:
                     log.debug('nelec with nlc grids = %s', n)
                 t0 = log.timer('vxc', *t0)
 
+                dm_orig = dm = cupy.asarray(dm)
+                if use_inc:
+                    dm_last_arr = asarray(dm_last)
+                    dm_eval = dm - dm_last_arr
+                else:
+                    dm_last_arr = None
+                    dm_eval = dm
+
                 if not ni.libxc.is_hybrid_xc(self.xc):
-                    vj = self.get_j(mol, dm[0]+dm[1], hermi)
-                    vxc += vj
+                    vj = self.get_j(mol, dm_eval[0]+dm_eval[1], hermi)
+                    vhf = vj
+                    ecoul = uhf._trace_ecoul(vj, dm_eval, dm_last_arr, vhf_last) if use_inc else float(cupy.einsum('sij,ji->', dm_orig, vj).real.get()) * .5
+                    if use_inc:
+                        vhf = vhf + asarray(vhf_last.vj)
+                    vxc += vhf
+                    if store_inc:
+                        vj_tag = vhf
                 else:
                     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(self.xc, spin=mol.spin)
 
                     if omega != 0:
                         range_separated_mode = getattr(self, 'range_separated_mode', 'mix_outside_kernel')
                         if range_separated_mode == 'mix_outside_kernel':
-                            vj, vk = self.get_jk(mol, dm, hermi)
+                            vj, vk = self.get_jk(mol, dm_eval, hermi)
                             vk *= hyb
-                            vklr = self.get_k(mol, dm, hermi, omega=omega)
+                            vklr = self.get_k(mol, dm_eval, hermi, omega=omega)
                             vklr *= (alpha - hyb)
                             vk += vklr
                         elif range_separated_mode == 'mix_inside_kernel':
-                            vj = self.get_j(mol, dm, hermi)
-                            vk = self.get_k(mol, dm, hermi, omega=omega, lr_factor=alpha, sr_factor=hyb)
+                            vj = self.get_j(mol, dm_eval[0]+dm_eval[1], hermi)
+                            vk = self.get_k(mol, dm_eval, hermi, omega=omega, lr_factor=alpha, sr_factor=hyb)
                         else:
                             raise ValueError(f'range_separated_mode = {range_separated_mode} is not supported')
                     else: # omega == 0
-                        vj, vk = self.get_jk(mol, dm, hermi)
+                        vj, vk = self.get_jk(mol, dm_eval, hermi)
                         vk *= hyb
-                    vj = vj[0] + vj[1]
-                    vxc += vj
-                    vxc -= vk
-                    exx = -float(cupy.einsum('sij,sji->', dm, vk).real.get()) * .5
+                    if vj.ndim == 3:
+                        vj = vj[0] + vj[1]
+                    ecoul = uhf._trace_ecoul(vj, dm_eval, dm_last_arr, vhf_last) if use_inc else float(cupy.einsum('sij,ji->', dm_orig, vj).real.get()) * .5
+                    vhf = vj - vk
+                    if use_inc:
+                        vhf += asarray(vhf_last.vj)
+                    vxc += vhf
+                    exx = float(cupy.einsum('sij,sji->', dm_orig, vhf).real.get()) * .5 - ecoul
                     exc += exx
-                ecoul = float(cupy.einsum('sij,ji->', dm, vj).real.get()) * .5
+                    if store_inc:
+                        vj_tag = vhf
 
             elif isinstance(self, hf.RHF):
                 rks.initialize_grids(self, mol, dm)
@@ -377,33 +410,51 @@ class _DFHF:
                     log.debug('nelec with nlc grids = %s', n)
                 t0 = log.timer('vxc', *t0)
 
+                dm_orig = dm = cupy.asarray(dm)
+                if use_inc:
+                    dm_last_arr = asarray(dm_last)
+                    dm_eval = dm - dm_last_arr
+                else:
+                    dm_last_arr = None
+                    dm_eval = dm
+
                 if not ni.libxc.is_hybrid_xc(self.xc):
-                    vj = self.get_j(mol, dm, hermi)
-                    vxc += vj
+                    vj = self.get_j(mol, dm_eval, hermi)
+                    vhf = vj
+                    ecoul = hf._trace_ecoul(vj, dm_eval, dm_last_arr, vhf_last) if use_inc else float(cupy.einsum('ij,ji->', dm_orig, vj).real.get()) * .5
+                    if use_inc:
+                        vhf = vhf + asarray(vhf_last.vj)
+                    vxc += vhf
+                    if store_inc:
+                        vj_tag = vhf
                 else:
                     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(self.xc, spin=mol.spin)
 
                     if omega != 0:
                         range_separated_mode = getattr(self, 'range_separated_mode', 'mix_outside_kernel')
                         if range_separated_mode == 'mix_outside_kernel':
-                            vj, vk = self.get_jk(mol, dm, hermi)
+                            vj, vk = self.get_jk(mol, dm_eval, hermi)
                             vk *= hyb
-                            vklr = self.get_k(mol, dm, hermi, omega=abs(omega))
+                            vklr = self.get_k(mol, dm_eval, hermi, omega=abs(omega))
                             vklr *= (alpha - hyb)
                             vk += vklr
                         elif range_separated_mode == 'mix_inside_kernel':
-                            vj = self.get_j(mol, dm, hermi)
-                            vk = self.get_k(mol, dm, hermi, omega=omega, lr_factor=alpha, sr_factor=hyb)
+                            vj = self.get_j(mol, dm_eval, hermi)
+                            vk = self.get_k(mol, dm_eval, hermi, omega=omega, lr_factor=alpha, sr_factor=hyb)
                         else:
                             raise ValueError(f'range_separated_mode = {range_separated_mode} is not supported')
                     else: # omega == 0
-                        vj, vk = self.get_jk(mol, dm, hermi)
+                        vj, vk = self.get_jk(mol, dm_eval, hermi)
                         vk *= hyb
-                    vxc += vj
-                    vxc -= vk * .5
-                    exx = -float(cupy.einsum('ij,ji->', dm, vk).real.get()) * .25
+                    ecoul = hf._trace_ecoul(vj, dm_eval, dm_last_arr, vhf_last) if use_inc else float(cupy.einsum('ij,ji->', dm_orig, vj).real.get()) * .5
+                    vhf = vj - vk * .5
+                    if use_inc:
+                        vhf += asarray(vhf_last.vj)
+                    vxc += vhf
+                    exx = float(cupy.einsum('ij,ji->', dm_orig, vhf).real.get()) * .5 - ecoul
                     exc += exx
-                ecoul = float(cupy.einsum('ij,ji->', dm, vj).real.get()) * .5
+                    if store_inc:
+                        vj_tag = vhf
             elif isinstance(self, ghf.GHF):
                 exx = enlc = 0
                 if hermi == 2:  # because rho = 0
@@ -468,18 +519,38 @@ class _DFHF:
             else:
                 raise NotImplementedError("DF only supports R/U/RO KS.")
             t0 = log.timer('veff', *t0)
+            if vj_tag is not None:
+                return tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc, vj=vj_tag)
             return tag_array(vxc, ecoul=ecoul, exc=exc, exx=exx, enlc=enlc)
 
         if isinstance(self, (uhf.UHF, rohf.ROHF)):
-            vj, vk = self.get_jk(mol, dm, hermi=hermi)
+            dm_eval = cupy.asarray(dm)
+            dm_last_arr = None
+            if use_inc:
+                dm_last_arr = asarray(dm_last)
+                dm_eval = dm_eval - dm_last_arr
+            vj, vk = self.get_jk(mol, dm_eval, hermi=hermi)
             vj = vj[0] + vj[1]
             vhf = vj - vk
-            ecoul = float(cp.einsum('sij,ji->', dm, vj).real.get()) * .5
+            ecoul = uhf._trace_ecoul(vj, dm_eval, dm_last_arr, vhf_last) if use_inc else float(cp.einsum('sij,ji->', dm, vj).real.get()) * .5
+            if use_inc:
+                vhf += asarray(vhf_last.vj)
+            if store_inc:
+                return tag_array(vhf, ecoul=ecoul, vj=vhf)
             return tag_array(vhf, ecoul=ecoul)
         elif isinstance(self, hf.RHF):
-            vj, vk = self.get_jk(mol, dm, hermi=hermi)
+            dm_eval = cupy.asarray(dm)
+            dm_last_arr = None
+            if use_inc:
+                dm_last_arr = asarray(dm_last)
+                dm_eval = dm_eval - dm_last_arr
+            vj, vk = self.get_jk(mol, dm_eval, hermi=hermi)
             vhf = vj - vk * .5
-            ecoul = float(cp.einsum('ij,ji->', dm, vj).real.get()) * .5
+            ecoul = hf._trace_ecoul(vj, dm_eval, dm_last_arr, vhf_last) if use_inc else float(cp.einsum('ij,ji->', dm, vj).real.get()) * .5
+            if use_inc:
+                vhf += asarray(vhf_last.vj)
+            if store_inc:
+                return tag_array(vhf, ecoul=ecoul, vj=vhf)
             return tag_array(vhf, ecoul=ecoul)
         elif isinstance(self, ghf.GHF): # GHF branch
             vj, vk = self.get_jk(mol, dm, hermi=hermi)
@@ -546,17 +617,33 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             dm_sparse *= 2
         dm_sparse[:,diags] *= .5
 
+    _is_sycl_multi = (
+        getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+        multi_gpu.num_devices > 1
+    )
+    dm_factor_l_host = dm_factor_l.get() if _is_sycl_multi else None
+    dm_factor_r_host = (
+        dm_factor_r.get() if (_is_sycl_multi and dm_factor_r is not None) else None
+    )
+    dm_sparse_host = dm_sparse.get() if (_is_sycl_multi and with_j) else None
+
     def proc():
-        # Cross-device copies require C- or F-contiguous factors.
-        factor_l = cp.asarray(dm_factor_l, order='A').reshape(nspin,-1,nao,nocc)
+        # Cross-device copies require C- or F-contiguous factors; staging once
+        # on host for SYCL multi-tile prevents Device d from syncing Device 0.
+        factor_l = cp.asarray(
+            dm_factor_l_host if dm_factor_l_host is not None else dm_factor_l,
+            order='A').reshape(nspin,-1,nao,nocc)
         factor_r = dm_factor_r
         if factor_r is not None:
-            factor_r = cp.asarray(factor_r, order='A').reshape(nspin,-1,nao,nocc)
+            factor_r = cp.asarray(
+                dm_factor_r_host if dm_factor_r_host is not None else factor_r,
+                order='A').reshape(nspin,-1,nao,nocc)
 
         vj = vk = None
         if with_j:
-            _dm_sparse = cp.asarray(dm_sparse)
-            vj = cp.zeros_like(dm_sparse)
+            _dm_sparse = cp.asarray(
+                dm_sparse_host if dm_sparse_host is not None else dm_sparse)
+            vj = cp.zeros_like(_dm_sparse)
 
         blksize = dfobj.get_blksize(mem_fraction=0.4)
         if with_k:
@@ -584,33 +671,72 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
             if with_k:
                 nL = len(cderi)
-                for s in range(nspin):
-                    if dm_factor_mode == 0:
-                        for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                            rhok = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
-                            contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
-                            contract('nikL,njkL->nij', rhok, rhok, beta=1, out=vk[s,i0:i1])
-                    elif dm_factor_mode == 1:
-                        for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                            rhok, rhok1 = ndarray((2,i1-i0,nao,nocc,nL), buffer=buf)
-                            contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
-                            contract('Lij,njk->nikL', cderi, factor_r[s,i0:i1], out=rhok1)
-                            contract('nikL,njkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
-                    elif dm_factor_mode == 2:
-                        rhok = ndarray((nao,nocc,nL), buffer=buf1)
-                        contract('Lij,jk->ikL', cderi, factor_l[s,0], out=rhok)
-                        for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                            rhok1 = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
-                            contract('Lij,njk->nikL', cderi, factor_r[s,i0:i1], out=rhok1)
-                            contract('ikL,njkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
-                    else:
-                        rhok1 = ndarray((nao,nocc,nL), buffer=buf1)
-                        contract('Lij,jk->ikL', cderi, factor_r[s,0], out=rhok1)
-                        for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                            rhok = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
-                            contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
-                            contract('nikL,jkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
-                rhok1 = rhok = None
+                from gpu4pyscf.lib import cutensor as _ct_mod
+                use_phys_dgemm = (
+                    _ct_mod.cutensor is None and
+                    not cderi.flags.c_contiguous and
+                    cderi.transpose(1, 2, 0).flags.c_contiguous
+                )
+                if use_phys_dgemm:
+                    # cderi was yielded as work[:, :, :nL].transpose(2, 0, 1) and is
+                    # symmetric in (i, j); contracting in physical (nao, nao, nL) order
+                    # avoids a 3D transpose+copy and maps both steps to direct BLAS DGEMM.
+                    cderi_jiL = cderi.transpose(1, 2, 0)
+                    for s in range(nspin):
+                        if dm_factor_mode == 0:
+                            for i0 in range(n_dm):
+                                rhok = ndarray((nao, nL, nocc), buffer=buf)
+                                contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
+                                contract('iLk,jLk->ij', rhok, rhok, beta=1, out=vk[s, i0])
+                        elif dm_factor_mode == 1:
+                            for i0 in range(n_dm):
+                                rhok, rhok1 = ndarray((2, nao, nL, nocc), buffer=buf)
+                                contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
+                                contract('jiL,jk->iLk', cderi_jiL, factor_r[s, i0], out=rhok1)
+                                contract('iLk,jLk->ij', rhok, rhok1, beta=1, out=vk[s, i0])
+                        elif dm_factor_mode == 2:
+                            rhok = ndarray((nao, nL, nocc), buffer=buf1)
+                            contract('jiL,jk->iLk', cderi_jiL, factor_l[s, 0], out=rhok)
+                            for i0 in range(n_dm):
+                                rhok1 = ndarray((nao, nL, nocc), buffer=buf)
+                                contract('jiL,jk->iLk', cderi_jiL, factor_r[s, i0], out=rhok1)
+                                contract('iLk,jLk->ij', rhok, rhok1, beta=1, out=vk[s, i0])
+                        else:
+                            rhok1 = ndarray((nao, nL, nocc), buffer=buf1)
+                            contract('jiL,jk->iLk', cderi_jiL, factor_r[s, 0], out=rhok1)
+                            for i0 in range(n_dm):
+                                rhok = ndarray((nao, nL, nocc), buffer=buf)
+                                contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
+                                contract('iLk,jLk->ij', rhok, rhok1, beta=1, out=vk[s, i0])
+                    rhok1 = rhok = None
+                else:
+                    for s in range(nspin):
+                        if dm_factor_mode == 0:
+                            for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
+                                rhok = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
+                                contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
+                                contract('nikL,njkL->nij', rhok, rhok, beta=1, out=vk[s,i0:i1])
+                        elif dm_factor_mode == 1:
+                            for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
+                                rhok, rhok1 = ndarray((2,i1-i0,nao,nocc,nL), buffer=buf)
+                                contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
+                                contract('Lij,njk->nikL', cderi, factor_r[s,i0:i1], out=rhok1)
+                                contract('nikL,njkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
+                        elif dm_factor_mode == 2:
+                            rhok = ndarray((nao,nocc,nL), buffer=buf1)
+                            contract('Lij,jk->ikL', cderi, factor_l[s,0], out=rhok)
+                            for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
+                                rhok1 = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
+                                contract('Lij,njk->nikL', cderi, factor_r[s,i0:i1], out=rhok1)
+                                contract('ikL,njkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
+                        else:
+                            rhok1 = ndarray((nao,nocc,nL), buffer=buf1)
+                            contract('Lij,jk->ikL', cderi, factor_r[s,0], out=rhok1)
+                            for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
+                                rhok = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
+                                contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
+                                contract('nikL,jkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
+                    rhok1 = rhok = None
         return vj, vk
 
     results = multi_gpu.run(proc, non_blocking=True)

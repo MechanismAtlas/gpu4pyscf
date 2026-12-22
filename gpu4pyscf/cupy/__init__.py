@@ -216,6 +216,56 @@ else:
         _original_ndarray_dot = dpnp.ndarray.dot
 
         def _ndarray_dot_method(self, b, out=None, _orig=_original_ndarray_dot):
+            # Fast zero-allocation / GIL-releasing async oneMKL DGEMM path for
+            # 2D float64 dot (both out=None and out=...). Avoids dpnp's
+            # _blas_impl GIL-holding oneMKL dispatch, keep_args_alive host tasks,
+            # and full-size temporary allocation when out is supplied.
+            if (isinstance(b, dpnp.ndarray) and
+                    self.ndim == 2 and b.ndim == 2 and
+                    self.dtype == np.float64 and b.dtype == np.float64 and
+                    self.size > 0 and b.size > 0 and
+                    self.shape[1] == b.shape[0] and
+                    (self.flags.c_contiguous or self.flags.f_contiguous) and
+                    (b.flags.c_contiguous or b.flags.f_contiguous)):
+                _cuda = getattr(cupy_fake, "cuda", None)
+                if _cuda is not None:
+                    _mq = _cuda._master_queue()
+                    if (_cuda._same_queue(self.sycl_queue, _mq) and
+                            _cuda._same_queue(b.sycl_queue, _mq)):
+                        M, K = self.shape
+                        N = b.shape[1]
+                        if out is None:
+                            _out = dpnp.empty((M, N), dtype=np.float64)
+                            _can_fast = True
+                        else:
+                            _out = out
+                            _can_fast = (
+                                isinstance(_out, dpnp.ndarray) and
+                                _out.ndim == 2 and
+                                _out.dtype == np.float64 and
+                                _out.shape == (M, N) and
+                                _out.flags.c_contiguous and
+                                _cuda._same_queue(_out.sycl_queue, _mq) and
+                                _out.data.ptr != self.data.ptr and
+                                _out.data.ptr != b.data.ptr
+                            )
+                        if _can_fast:
+                            a_trans = (not self.flags.c_contiguous) and self.flags.f_contiguous
+                            b_trans = (not b.flags.c_contiguous) and b.flags.f_contiguous
+                            if M == 1:
+                                a_trans = False
+                            if N == 1:
+                                b_trans = False
+                            lda = M if a_trans else K
+                            ldb = K if b_trans else N
+                            _cuda.cublas._onemkl().onemkl_dgemm(
+                                int(b_trans), int(a_trans), int(N), int(M), int(K),
+                                1.0, int(b.data.ptr), int(ldb),
+                                int(self.data.ptr), int(lda),
+                                0.0, int(_out.data.ptr), int(N),
+                            )
+                            return _out
+
             if out is None:
                 return _orig(self, b, out=None)
 
@@ -235,7 +285,12 @@ else:
         _ndarray_dot_method.__gpu4pyscf_patched__ = True
         dpnp.ndarray.dot = _ndarray_dot_method
 
-    cupy_fake.dot = dpnp.dot
+    def _cupy_dot(a, b, out=None):
+        if isinstance(a, dpnp.ndarray):
+            return a.dot(b, out=out)
+        return dpnp.dot(a, b, out=out)
+
+    cupy_fake.dot = _cupy_dot
 
 
     # -----------------------------------------------------------------

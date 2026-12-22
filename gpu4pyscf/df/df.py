@@ -241,7 +241,21 @@ class DF(lib.StreamObject):
         if unpack:
             work = cp.zeros((nao, nao, blksize))
 
-        pair_idx = cp.asarray(self._cderi_idx[0], dtype=np.int32)
+        src_idx = self._cderi_idx[0]
+        if device_id == 0:
+            pair_idx = cp.asarray(src_idx, dtype=np.int32)
+        else:
+            src_id = id(src_idx)
+            if getattr(self, '_pair_idx_src_id', None) != src_id:
+                self._pair_idx_by_dev = {}
+                self._pair_idx_src_id = src_id
+                self._pair_idx_host = np.asarray(
+                    src_idx.get() if hasattr(src_idx, 'get') else src_idx,
+                    dtype=np.int32)
+            pair_idx = self._pair_idx_by_dev.get(device_id)
+            if pair_idx is None:
+                pair_idx = cp.asarray(self._pair_idx_host, dtype=np.int32)
+                self._pair_idx_by_dev[device_id] = pair_idx
         npairs = len(pair_idx)
         if on_gpu:
             for p0, p1 in lib.prange(0, naux_slice, blksize):
@@ -663,11 +677,21 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                mem_avail, on_gpu, cderi_npairs, naux_per_device, batch_size, num_batches)
 
     if not on_gpu:
-        cderi_cpu = empty_mapped((naux, cderi_npairs))
+        mapped_cpu = True
+        try:
+            cderi_cpu = empty_mapped((naux, cderi_npairs))
+        except Exception:
+            # Large host-USM allocations can exceed driver single-buffer limits
+            # (e.g. >64 GB on Intel PVC); fall back to pageable host NumPy.
+            mapped_cpu = False
+            cderi_cpu = np.empty((naux, cderi_npairs), dtype=np.float64)
+
+        _is_sycl = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+        aux_coef_host = aux_coef.get() if (_is_sycl and num_devices > 1) else None
 
         def proc(batch_iter):
             device_id = cp.cuda.device.get_device_id()
-            c = cp.asarray(aux_coef)
+            c = cp.asarray(aux_coef_host if aux_coef_host is not None else aux_coef)
             _eval_j3c = eval_j3c
             if device_id != current_device:
                 _eval_j3c = intopt.int3c2e_evaluator(
@@ -679,7 +703,8 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
             if needs_recontraction:
                 work1 = cp.empty(naux * cderi_batch_size)
 
-            for batch_id in batch_iter:
+            my_batches = range(device_id, num_batches, num_devices) if _is_sycl else batch_iter
+            for batch_id in my_batches:
                 log.debug1('processing cderi batch %d', batch_id)
                 j3c = _eval_j3c(shl_pair_batch_id=batch_id, out=work)
                 cderi_gpu = ndarray((j3c.shape[0], naux), buffer=work2)
@@ -688,15 +713,18 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     cderi_gpu = recontract(batch_id, cderi_gpu, out=work1)
 
                 p0, p1 = cderi_offsets[batch_id:batch_id+2]
-                # TODO: async-write to host memory in another stream
-                err = libvhf_rys.transpose_write(
-                    cderi_cpu.ctypes,
-                    ctypes.cast(cderi_gpu.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(naux), ctypes.c_int(cderi_npairs),
-                    ctypes.c_int(p0), ctypes.c_int(p1),
-                    ctypes.cast(cp.cuda.get_current_stream().ptr, ctypes.c_void_p))
-                if err != 0:
-                    raise RuntimeError('transpose_write cderi_cpu failed')
+                if mapped_cpu:
+                    # TODO: async-write to host memory in another stream
+                    err = libvhf_rys.transpose_write(
+                        cderi_cpu.ctypes,
+                        ctypes.cast(cderi_gpu.data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(naux), ctypes.c_int(cderi_npairs),
+                        ctypes.c_int(p0), ctypes.c_int(p1),
+                        ctypes.cast(cp.cuda.get_current_stream().ptr, ctypes.c_void_p))
+                    if err != 0:
+                        raise RuntimeError('transpose_write cderi_cpu failed')
+                else:
+                    cderi_cpu[:, p0:p1] = cderi_gpu.get().T
 
         batch_iter = iter(range(num_batches))
         multi_gpu.run(proc, args=(batch_iter,), non_blocking=True)
@@ -707,11 +735,17 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                  for i in range(num_devices)]
 
     else:
+        _is_sycl = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+        aux_coef_host = aux_coef.get() if (_is_sycl and num_devices > 1) else None
+
         def proc():
             device_id = cp.cuda.device.get_device_id()
             aux0 = naux_per_device * device_id
             aux1 = min(naux, aux0 + naux_per_device)
-            c = cp.asarray(aux_coef[:,aux0:aux1])
+            if aux_coef_host is not None:
+                c = cp.asarray(aux_coef_host[:,aux0:aux1], order='F')
+            else:
+                c = cp.asarray(aux_coef[:,aux0:aux1])
 
             _eval_j3c = eval_j3c
             if device_id != current_device:
