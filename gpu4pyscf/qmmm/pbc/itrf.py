@@ -240,31 +240,44 @@ class QMMMSCF(QMMM):
         logger.timer(self, 'get_hcore', *cput0)
         return h1e
 
+    def _get_ao_atom_map(self):
+        mol = self.mol
+        cache_key = (id(mol), mol.natm, mol.nao)
+        if getattr(self, '_ao_atom_cache_key', None) != cache_key:
+            aoslices = mol.aoslice_by_atom()
+            M_cpu = np.zeros((mol.natm, mol.nao), dtype=np.float64)
+            atom_idx = np.empty(mol.nao, dtype=np.int32)
+            for iatm in range(mol.natm):
+                p0, p1 = aoslices[iatm, 2:]
+                M_cpu[iatm, p0:p1] = 1.0
+                atom_idx[p0:p1] = iatm
+            self._ao_atom_M = cp.asarray(M_cpu)
+            self._ao_atom_coords = cp.asarray(mol.atom_coords()[atom_idx])
+            self._ao_atom_cache_key = cache_key
+        return self._ao_atom_M, self._ao_atom_coords
+
     def get_qm_charges(self, dm):
         if dm.ndim == 3:
             dm = dm[0] + dm[1]
         dm = cp.asarray(dm)
-        aoslices = self.mol.aoslice_by_atom()
-        chg = self.mol.atom_charges()
-        dmS = cp.dot(dm, cp.asarray(self.get_ovlp()))
-        qm_charges = list()
-        for iatm in range(self.mol.natm):
-            p0, p1 = aoslices[iatm, 2:]
-            qm_charges.append(chg[iatm] - np.trace(dmS[p0:p1, p0:p1]))
-        return cp.asarray(qm_charges)
+        ovlp = cp.asarray(self.get_ovlp())
+        M, _ = self._get_ao_atom_map()
+        pop_ao = cp.sum(dm * ovlp, axis=1)
+        return cp.asarray(self.mol.atom_charges(), dtype=np.float64) - M @ pop_ao
 
     def get_s1r(self):
         if self.s1r is None:
             cput0 = (logger.process_clock(), logger.perf_counter())
-            self.s1r = list()
             mol = self.mol
-            bas_atom = mol._bas[:,gto.ATOM_OF]
-            for i in range(self.mol.natm):
-                b0, b1 = np.where(bas_atom == i)[0][[0,-1]]
-                shls_slice = (0, mol.nbas, b0, b1+1)
-                with mol.with_common_orig(mol.atom_coord(i)):
-                    self.s1r.append(
-                        cp.asarray(mol.intor('int1e_r', shls_slice=shls_slice)))
+            aoslices = mol.aoslice_by_atom()
+            ovlp = cp.asarray(self.get_ovlp())
+            _, R_ao = self._get_ao_atom_map()
+            with mol.with_common_orig((0., 0., 0.)):
+                s1r0 = cp.asarray(mol.intor('int1e_r'))
+            self._s1r0 = s1r0
+            s1r_full = s1r0 - R_ao.T[:, None, :] * ovlp[None, :, :]
+            self._s1r_full = s1r_full
+            self.s1r = [s1r_full[:, :, p0:p1] for p0, p1 in aoslices[:, 2:]]
             logger.timer(self, 'get_s1r', *cput0)
         return self.s1r
 
@@ -274,6 +287,10 @@ class QMMMSCF(QMMM):
         dm = cp.asarray(dm)
         if s1r is None:
             s1r = self.get_s1r()
+        if getattr(self, '_s1r_full', None) is not None and s1r is self.s1r:
+            M, _ = self._get_ao_atom_map()
+            dip_ao = -cp.sum(dm.T[None, :, :] * self._s1r_full, axis=1)
+            return M @ dip_ao.T
         aoslices = self.mol.aoslice_by_atom()
         qm_dipoles = list()
         for iatm in range(self.mol.natm):
@@ -288,21 +305,28 @@ class QMMMSCF(QMMM):
         '''
         if self.s1rr is None:
             cput0 = (logger.process_clock(), logger.perf_counter())
-            self.s1rr = list()
             mol = self.mol
             nao = mol.nao
-            bas_atom = mol._bas[:,gto.ATOM_OF]
-            for i in range(self.mol.natm):
-                b0, b1 = np.where(bas_atom == i)[0][[0,-1]]
-                shls_slice = (0, mol.nbas, b0, b1+1)
-                with mol.with_common_orig(mol.atom_coord(i)):
-                    s1rr_ = mol.intor('int1e_rr', shls_slice=shls_slice)
-                    s1rr_ = s1rr_.reshape((3,3,nao,-1))
-                    s1rr_trace = lib.einsum('xxuv->uv', s1rr_)
-                    s1rr_ = 3/2 * s1rr_
-                    for k in range(3):
-                        s1rr_[k,k] -= 0.5 * s1rr_trace
-                    self.s1rr.append(cp.asarray(s1rr_))
+            aoslices = mol.aoslice_by_atom()
+            ovlp = cp.asarray(self.get_ovlp())
+            _, R_ao = self._get_ao_atom_map()
+            if getattr(self, '_s1r0', None) is None:
+                with mol.with_common_orig((0., 0., 0.)):
+                    self._s1r0 = cp.asarray(mol.intor('int1e_r'))
+            s1r0 = self._s1r0
+            with mol.with_common_orig((0., 0., 0.)):
+                s1rr_full = cp.asarray(mol.intor('int1e_rr').reshape(3, 3, nao, nao))
+            for a in range(3):
+                Ra = R_ao[:, a][None, :]
+                for b in range(3):
+                    Rb = R_ao[:, b][None, :]
+                    s1rr_full[a, b] -= Ra * s1r0[b] + Rb * s1r0[a] - (Ra * Rb) * ovlp
+            s1rr_trace = s1rr_full[0, 0] + s1rr_full[1, 1] + s1rr_full[2, 2]
+            s1rr_full *= 1.5
+            for k in range(3):
+                s1rr_full[k, k] -= 0.5 * s1rr_trace
+            self._s1rr_full = s1rr_full
+            self.s1rr = [s1rr_full[:, :, :, p0:p1] for p0, p1 in aoslices[:, 2:]]
             logger.timer(self, 'get_s1rr', *cput0)
         return self.s1rr
 
@@ -312,6 +336,11 @@ class QMMMSCF(QMMM):
         dm = cp.asarray(dm)
         if s1rr is None:
             s1rr = self.get_s1rr()
+        if getattr(self, '_s1rr_full', None) is not None and s1rr is self.s1rr:
+            M, _ = self._get_ao_atom_map()
+            nao = self.mol.nao
+            quad_ao = -cp.sum(dm.T[None, None, :, :] * self._s1rr_full, axis=2)
+            return (M @ quad_ao.reshape(9, nao).T).reshape(self.mol.natm, 3, 3)
         aoslices = self.mol.aoslice_by_atom()
         qm_quadrupoles = list()
         for iatm in range(self.mol.natm):
@@ -326,10 +355,24 @@ class QMMMSCF(QMMM):
                  + d D_Ix / d dm_uv ewald_pot[1]_Ix
                  + d O_Ixy / d dm_uv ewald_pot[2]_Ixy
         '''
-        vdiff = cp.zeros((mol.nao, mol.nao))
-        ovlp = self.get_ovlp()
+        ovlp = cp.asarray(self.get_ovlp())
         s1r  = self.get_s1r()
         s1rr = self.get_s1rr()
+        if (getattr(self, '_s1r_full', None) is not None and
+                getattr(self, '_s1rr_full', None) is not None and
+                s1r is self.s1r and s1rr is self.s1rr):
+            M, _ = self._get_ao_atom_map()
+            v0_ao = cp.asarray(ewald_pot[0], dtype=np.float64) @ M
+            v1_ao = cp.asarray(ewald_pot[1], dtype=np.float64).T @ M
+            v2_ao = (cp.asarray(ewald_pot[2], dtype=np.float64).reshape(mol.natm, 9).T @ M).reshape(3, 3, mol.nao)
+            vdiff = -(ovlp * v0_ao[None, :])
+            for a in range(3):
+                vdiff -= self._s1r_full[a] * v1_ao[a][None, :]
+                for b in range(3):
+                    vdiff -= self._s1rr_full[a, b] * v2_ao[a, b][None, :]
+            vdiff = (vdiff + vdiff.T) * 0.5
+            return vdiff
+        vdiff = cp.zeros((mol.nao, mol.nao))
         aoslices = mol.aoslice_by_atom()
         for iatm in range(mol.natm):
             v0 = cp.asarray(ewald_pot[0][iatm])
@@ -628,68 +671,48 @@ class QMMMGrad:
             mm_ewald_pot[1] + qm_ewald_pot[1], \
             mm_ewald_pot[2] + qm_ewald_pot[2]
 
-        dEds = cp.zeros((mol.nao, mol.nao))
-        dEdsr = cp.zeros((3, mol.nao, mol.nao))
-        dEdsrr = cp.zeros((3, 3, mol.nao, mol.nao))
+        M, R_ao = self.base._get_ao_atom_map()
+        v0_ao = cp.asarray(ewald_pot[0], dtype=np.float64) @ M
+        v1_ao = cp.asarray(ewald_pot[1], dtype=np.float64).T @ M
+        v2_raw = cp.asarray(ewald_pot[2], dtype=np.float64)
+        v2_tr = v2_raw[:, 0, 0] + v2_raw[:, 1, 1] + v2_raw[:, 2, 2]
+        v2_tl = 1.5 * v2_raw
+        for k in range(3):
+            v2_tl[:, k, k] -= 0.5 * v2_tr
+        v2_ao = (v2_tl.reshape(mol.natm, 9).T @ M).reshape(3, 3, mol.nao)
+
         s1 = cp.asarray(self.get_ovlp(mol)) # = -mol.intor('int1e_ipovlp')
-        s1r = list()
-        s1rr = list()
-        bas_atom = mol._bas[:,gto.ATOM_OF]
-        for iatm in range(mol.natm):
-            v0 = cp.asarray(ewald_pot[0][iatm])
-            v1 = cp.asarray(ewald_pot[1][iatm])
-            v2 = cp.asarray(ewald_pot[2][iatm])
-            p0, p1 = aoslices[iatm, 2:]
+        dEds = -v0_ao[:, None] * dm
+        pc_u = cp.sum(dEds[None, :, :] * s1, axis=2)
+        pc_v = cp.sum(dEds[None, :, :] * s1, axis=1)
+        qm_multipole_grad += M @ (pc_u - pc_v).T
 
-            dEds[p0:p1] -= v0 * dm[p0:p1]
-            dEdsr[:,p0:p1] -= contract('x,uv->xuv', v1, dm[p0:p1])
-            dEdsrr[:,:,p0:p1] -= contract('xy,uv->xyuv', v2, dm[p0:p1])
-
-            b0, b1 = np.where(bas_atom == iatm)[0][[0,-1]]
-            shlslc = (b0, b1+1, 0, mol.nbas)
-            with mol.with_common_orig(qm_coords[iatm].get()):
-                # s1r[a,x,u,v] = \int phi_u (r_a-Ri_a) (-\nabla_x phi_v) dr
-                s1r.append(
-                    cp.asarray(-mol.intor('int1e_irp', shls_slice=shlslc).
-                               reshape(3, 3, -1, mol.nao)))
-                # s1rr[a,b,x,u,v] =
-                # \int phi_u [3/2*(r_a-Ri_a)(r_b-Ri_b)-1/2*(r-Ri)^2 delta_ab] (-\nable_x phi_v) dr
-                s1rr_ = cp.asarray(-mol.intor('int1e_irrp', shls_slice=shlslc).
-                            reshape(3, 3, 3, -1, mol.nao))
-                s1rr_trace = cp.einsum('aaxuv->xuv', s1rr_)
-                s1rr_ *= 3 / 2
-                for k in range(3):
-                    s1rr_[k,k] -= 0.5 * s1rr_trace
-                s1rr.append(s1rr_)
-
-        for jatm in range(mol.natm):
-            p0, p1 = aoslices[jatm, 2:]
-
-            # d E_qm_pc / d Ri with fixed ewald_pot
-            qm_multipole_grad[jatm] += \
-                contract('uv,xuv->x', dEds[p0:p1], s1[:,p0:p1]) \
-              - contract('uv,xuv->x', dEds[:,p0:p1], s1[:,:,p0:p1])
-
-            # d E_qm_dip / d Ri
-            qm_multipole_grad[jatm] -= \
-                 contract('auv,axuv->x', dEdsr[:,p0:p1], s1r[jatm])
-            s1r_ = list()
-            for iatm in range(mol.natm):
-                s1r_.append(s1r[iatm][...,p0:p1])
-            s1r_ = cp.concatenate(s1r_, axis=-2)
-            qm_multipole_grad[jatm] += contract('auv,axuv->x', dEdsr[...,p0:p1], s1r_)
-
-            # d E_qm_quad / d Ri
-            qm_multipole_grad[jatm] -= \
-                    contract('abuv,abxuv->x', dEdsrr[:,:,p0:p1], s1rr[jatm])
-            s1rr_ = list()
-            for iatm in range(mol.natm):
-                s1rr_.append(s1rr[iatm][...,p0:p1])
-            s1rr_ = cp.concatenate(s1rr_, axis=-2)
-            qm_multipole_grad[jatm] += contract('abuv,abxuv->x', dEdsrr[...,p0:p1], s1rr_)
+        # One origin-0 integral evaluation each + exact GPU origin shift (r - R_I)
+        # collapses O(natm) CPU libcint calls and O(natm^2) concat loops into O(1).
+        nao = mol.nao
+        with mol.with_common_orig((0., 0., 0.)):
+            irp0 = cp.asarray(-mol.intor('int1e_irp').reshape(3, 3, nao, nao))
+            irrp0 = cp.asarray(-mol.intor('int1e_irrp').reshape(3, 3, 3, nao, nao))
+        s1_ket = s1.transpose(0, 2, 1)
+        neg_dm = -dm
+        for x in range(3):
+            s1k_x = s1_ket[x]
+            W = cp.zeros((nao, nao), dtype=np.float64)
+            for a in range(3):
+                Ra = R_ao[:, a:a+1]
+                W += v1_ao[a, :, None] * (irp0[a, x] - Ra * s1k_x)
+                for b in range(3):
+                    Rb = R_ao[:, b:b+1]
+                    s_abx = (irrp0[a, b, x]
+                             - Ra * irp0[b, x]
+                             - Rb * irp0[a, x]
+                             + (Ra * Rb) * s1k_x)
+                    W += v2_ao[a, b, :, None] * s_abx
+            M_uv = neg_dm * W
+            qm_multipole_grad[:, x] += M @ (cp.sum(M_uv, axis=0) - cp.sum(M_uv, axis=1))
 
         cput1 = logger.timer(self, 'grad_ewald pulay', *cput0)
-        s1 = s1r = s1rr = dEds = dEdsr = dEdsrr = None
+        s1 = s1_ket = irp0 = irrp0 = dEds = W = M_uv = None
 
         ew_eta, ew_cut = cell.get_ewald_params()
 
