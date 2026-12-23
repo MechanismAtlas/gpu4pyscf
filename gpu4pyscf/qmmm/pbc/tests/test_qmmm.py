@@ -121,6 +121,63 @@ class KnownValues(unittest.TestCase):
         assert abs(g_mm - np.array([[-0.00914559,  0.08992359,  0.02114633],
                                     [ 0.00196155,  0.00136132, 0.00179565]])).max() < 1e-6
 
+    def test_rhombic_dodecahedron_triclinic_fd(self):
+        print('-------- Rhombic Dodecahedron Triclinic FD -------------')
+        L = 16.0
+        a = np.array([
+            [L, 0.0, 0.0],
+            [0.0, L, 0.0],
+            [0.5 * L, 0.5 * L, L / np.sqrt(2.0)],
+        ], dtype=np.float64)
+        mm_coords = np.array([[1.2, 2.1, -1.3], [3.4, 4.2, 5.1]], dtype=np.float64)
+        mm_charges = np.array([-0.8, 0.8], dtype=np.float64)
+        mm_radii = np.array([0.66, 0.37], dtype=np.float64)
+
+        def eval_e(qm_coords_ang, mm_c):
+            m = pyscf.M(
+                atom=[[mol.atom_symbol(i), qm_coords_ang[i]] for i in range(mol.natm)],
+                basis=bas, max_memory=32000, verbose=0,
+            )
+            mf = rks.RKS(m, xc='PBE0').density_fit(auxbasis=auxbasis)
+            mf = itrf.add_mm_charges(
+                mf, mm_c, a, mm_charges, mm_radii, rcut_ewald=5.5, rcut_hcore=5.0, unit='Ang',
+            )
+            mf.conv_tol = 1e-11
+            mf.max_cycle = max_scf_cycles
+            mf.direct_scf_tol = screen_tol
+            mf.grids.level = grids_level
+            e = float(mf.kernel())
+            return mf, e
+
+        bohr = 0.529177210903
+        qm0 = mol.atom_coords(unit='Ang')
+        mf, e0 = eval_e(qm0, mm_coords)
+        g = mf.nuc_grad_method()
+        g.auxbasis_response = True
+        g_qm = np.asarray(g.kernel(), dtype=np.float64)
+        g_mm = (
+            np.asarray(g.grad_nuc_mm(), dtype=np.float64)
+            + np.asarray(g.grad_hcore_mm(mf.make_rdm1()), dtype=np.float64)
+            + np.asarray(g.de_ewald_mm, dtype=np.float64)
+        )
+        # Finite-difference check on one QM atom and one MM atom (in Bohr)
+        h_bohr = 1e-3
+        h_ang = h_bohr * bohr
+        for ax in range(3):
+            qm_p = qm0.copy(); qm_p[0, ax] += h_ang
+            qm_m = qm0.copy(); qm_m[0, ax] -= h_ang
+            _, ep = eval_e(qm_p, mm_coords)
+            _, em = eval_e(qm_m, mm_coords)
+            fd_qm = (ep - em) / (2.0 * h_bohr)
+            assert abs(g_qm[0, ax] - fd_qm) < 2e-5, f"triclinic g_qm[{ax}]={g_qm[0,ax]} vs fd={fd_qm}"
+
+            mm_p = mm_coords.copy(); mm_p[0, ax] += h_ang
+            mm_m = mm_coords.copy(); mm_m[0, ax] -= h_ang
+            _, ep = eval_e(qm0, mm_p)
+            _, em = eval_e(qm0, mm_m)
+            fd_mm = (ep - em) / (2.0 * h_bohr)
+            assert abs(g_mm[0, ax] - fd_mm) < 2e-5, f"triclinic g_mm[{ax}]={g_mm[0,ax]} vs fd={fd_mm}"
+
 if __name__ == "__main__":
     print("Full Tests for QMMM PBC")
     unittest.main()

@@ -67,16 +67,26 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         self.atom = self._atom = atoms
         self.unit = 'Bohr'
         self.charge_model = 'point'
-        assert numpy.linalg.norm(a - numpy.diag(numpy.diag(a))) < 1e-12
+        a = numpy.asarray(a, dtype=numpy.float64)
+        assert a.shape == (3, 3) and abs(numpy.linalg.det(a)) > 1e-12, (
+            "Lattice matrix a must be nonsingular (3, 3)"
+        )
         self.a = a
+        vol = abs(float(numpy.linalg.det(a)))
+        heights = numpy.array([
+            vol / numpy.linalg.norm(numpy.cross(a[1], a[2])),
+            vol / numpy.linalg.norm(numpy.cross(a[2], a[0])),
+            vol / numpy.linalg.norm(numpy.cross(a[0], a[1])),
+        ], dtype=numpy.float64)
+        min_height = float(numpy.min(heights))
         if rcut_ewald is None:
-            rcut_ewald = min(numpy.diag(a)) * 0.5
-            logger.warn(self, "Setting rcut_ewald to be half box size")
+            rcut_ewald = min_height * 0.5
+            logger.warn(self, "Setting rcut_ewald to be half minimum cell height")
         if rcut_hcore is None:
-            rcut_hcore = numpy.linalg.norm(numpy.diag(a)) / 2
+            rcut_hcore = float(numpy.linalg.norm(numpy.sum(a, axis=0))) / 2.0
             logger.warn(self, "Setting rcut_hcore to be half box diagonal")
-        # rcut_ewald has to be < box size cuz my get_lattice_Ls only considers nearest cell
-        assert rcut_ewald < min(numpy.diag(a)), "Only rcut_ewald < box size implemented"
+        # rcut_ewald has to be < min cell height cuz my get_lattice_Ls only considers nearest cell
+        assert rcut_ewald < min_height, "Only rcut_ewald < min cell height implemented"
         self.rcut_ewald = rcut_ewald
         self.rcut_hcore = rcut_hcore
 
@@ -111,7 +121,8 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         Q = numpy.sum(self.atom_charges()**2)
         L = self.vol**(1/3)
         kmax = numpy.sqrt(3)*eta/2/numpy.pi * numpy.sqrt(lambertw( 4*Q**(2/3)/3/numpy.pi**(2/3)/L**2/eta**(2/3) / e**(4/3) ).real)
-        self.mesh = numpy.ceil(numpy.diag(self.lattice_vectors()) * kmax).astype(int) * 2 + 1
+        a_norms = numpy.linalg.norm(self.lattice_vectors(), axis=1)
+        self.mesh = numpy.ceil(a_norms * kmax).astype(int) * 2 + 1
 
         self._built = True
 

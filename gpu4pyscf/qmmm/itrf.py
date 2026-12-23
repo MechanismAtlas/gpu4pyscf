@@ -100,13 +100,22 @@ class QMMMSCF(QMMM):
 
         e_nuc_ext = getattr(self, '_e_nuc_ext', None)
         if e_nuc_ext is None:
-            assert self.mm_mol.charge_model == 'point' # TODO: support Gaussian charge, same as the one in PCM
             coords = self.mm_mol.atom_coords()
             charges = self.mm_mol.atom_charges()
             nuclear_charges = self.mol.atom_charges()
             nuclear_coords = self.mol.atom_coords()
             r_nuc_ext = np.linalg.norm(nuclear_coords[None, :, :] - coords[:, None, :], axis = 2)
-            e_nuc_ext = np.einsum("qA->", (nuclear_charges[None, :] * charges[:, None]) / r_nuc_ext)
+            if self.mm_mol.charge_model == 'gaussian':
+                from scipy.special import erf
+                expnts = np.sqrt(self.mm_mol.get_zetas())[:, None]
+                e_nuc_ext = np.einsum(
+                    "qA->",
+                    (nuclear_charges[None, :] * charges[:, None]) * erf(expnts * r_nuc_ext) / r_nuc_ext,
+                )
+            elif self.mm_mol.charge_model == 'point':
+                e_nuc_ext = np.einsum("qA->", (nuclear_charges[None, :] * charges[:, None]) / r_nuc_ext)
+            else:
+                raise NotImplementedError(f"Unsupported MM charge_model={self.mm_mol.charge_model!r}")
             self._e_nuc_ext = e_nuc_ext
         nuc += e_nuc_ext
         return nuc
@@ -370,21 +379,32 @@ class QMMMGrad:
         if mol is None: mol = self.mol
         g_qm = super().grad_nuc(mol, atmlst)
 
-        assert self.base.mm_mol.charge_model == 'point' # TODO: support Gaussian charge, same as the one in PCM
         coords = self.base.mm_mol.atom_coords()
         charges = self.base.mm_mol.atom_charges()
 
         nuclear_charges = mol.atom_charges()
         nuclear_coords = mol.atom_coords()
-        r_nuc_ext = np.linalg.norm(nuclear_coords[None, :, :] - coords[:, None, :], axis = 2)
+        diff = nuclear_coords[None, :, :] - coords[:, None, :]
+        r_nuc_ext = np.linalg.norm(diff, axis = 2)
+        if self.base.mm_mol.charge_model == 'gaussian':
+            from scipy.special import erf
+            expnts = np.sqrt(self.base.mm_mol.get_zetas())[:, None]
+            factor = (
+                erf(expnts * r_nuc_ext) / r_nuc_ext**3
+                - (2.0 * expnts / np.sqrt(np.pi)) * np.exp(-(expnts * r_nuc_ext)**2) / r_nuc_ext**2
+            )
+        elif self.base.mm_mol.charge_model == 'point':
+            factor = 1.0 / r_nuc_ext**3
+        else:
+            raise NotImplementedError(f"Unsupported MM charge_model={self.base.mm_mol.charge_model!r}")
         g_qm -= np.einsum("qA,qAd->Ad",
-                          (nuclear_charges[None, :] * charges[:, None]) / r_nuc_ext**3,
-                          nuclear_coords[None, :, :] - coords[:, None, :])
+                          (nuclear_charges[None, :] * charges[:, None]) * factor,
+                          diff)
         return g_qm
 
     def grad_nuc_mm(self, mol=None):
         '''Nuclear gradients of the QM-MM nuclear energy
-        (in the form of point charge Coulomb interactions)
+        (point or Gaussian charge Coulomb interactions)
         with respect to MM atoms.
         '''
         if mol is None:
@@ -395,10 +415,22 @@ class QMMMGrad:
 
         nuclear_charges = mol.atom_charges()
         nuclear_coords = mol.atom_coords()
-        r_nuc_ext = np.linalg.norm(nuclear_coords[None, :, :] - coords[:, None, :], axis = 2)
+        diff = nuclear_coords[None, :, :] - coords[:, None, :]
+        r_nuc_ext = np.linalg.norm(diff, axis = 2)
+        if mm_mol.charge_model == 'gaussian':
+            from scipy.special import erf
+            expnts = np.sqrt(mm_mol.get_zetas())[:, None]
+            factor = (
+                erf(expnts * r_nuc_ext) / r_nuc_ext**3
+                - (2.0 * expnts / np.sqrt(np.pi)) * np.exp(-(expnts * r_nuc_ext)**2) / r_nuc_ext**2
+            )
+        elif mm_mol.charge_model == 'point':
+            factor = 1.0 / r_nuc_ext**3
+        else:
+            raise NotImplementedError(f"Unsupported MM charge_model={mm_mol.charge_model!r}")
         g_mm = np.einsum("qA,qAd->qd",
-                         (nuclear_charges[None, :] * charges[:, None]) / r_nuc_ext**3,
-                         nuclear_coords[None, :, :] - coords[:, None, :])
+                         (nuclear_charges[None, :] * charges[:, None]) * factor,
+                         diff)
         return g_mm
 
     to_gpu = utils.to_gpu

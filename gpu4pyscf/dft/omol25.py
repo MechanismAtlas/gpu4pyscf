@@ -37,6 +37,46 @@ import numpy as np
 import cupy as cp
 from gpu4pyscf.dft import rks as gpu_rks, uks as gpu_uks, gen_grid
 from gpu4pyscf.qmmm import itrf as gpu_qmmm
+from gpu4pyscf.qmmm.pbc import itrf as gpu_qmmm_pbc
+
+
+def get_ri_rho_coeff(mf, dm=None):
+    '''Extract the exact Coulomb-metric DF auxiliary density vector c_rho
+    in PySCF's standard spherical `mf.with_df.auxmol` ordering.
+    '''
+    from cupyx.scipy.linalg import solve_triangular
+
+    if dm is None:
+        dm = mf.make_rdm1()
+    dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm
+    dm_tot = cp.asarray(dm_tot, dtype=cp.float64)
+    dfobj = mf.with_df
+    if getattr(dfobj, 'auxmol', None) is None:
+        dfobj.build()
+
+    # Use j_engine when built (exact path in df_jk.py), else fall back to cderi
+    intopt = getattr(dfobj, '_j_engine', None)
+    if intopt is not None and getattr(dfobj, '_cd_j2c', None) is not None:
+        dm_s = intopt.mol.apply_C_mat_CT(dm_tot)
+        rhoj = intopt.contract_dm(dm_s, hermi=1)
+        rhoj = intopt.auxmol.apply_CT_dot(rhoj, axis=-1)
+        j2c, tag = dfobj._cd_j2c
+        if tag == 'cd':
+            rhoj = solve_triangular(j2c, rhoj, lower=True)
+            rhoj = solve_triangular(j2c.T, rhoj, lower=False)
+        else:
+            rhoj = rhoj.dot(j2c).dot(j2c.T)
+        return rhoj.get() if hasattr(rhoj, 'get') else np.asarray(rhoj)
+
+    # Fallback via 3c2e / 2c2e integrals on CPU/GPU when j_engine not initialized
+    from pyscf import df as cpu_df
+    mol = mf.mol
+    auxmol = dfobj.auxmol
+    dm_np = dm_tot.get() if hasattr(dm_tot, 'get') else np.asarray(dm_tot)
+    int3c = cpu_df.incore.aux_e2(mol, auxmol, intor='int3c2e')
+    int2c = auxmol.intor('int2c2e')
+    rhs = np.einsum('ijP,ij->P', int3c, dm_np)
+    return np.linalg.solve(int2c, rhs)
 
 
 def evaluate_omol25(
@@ -45,6 +85,10 @@ def evaluate_omol25(
     mm_charges=None,
     mm_unit='Ang',
     *,
+    mm_radii=None,
+    mm_lattice=None,
+    rcut_ewald=None,
+    rcut_hcore=None,
     xc='wb97m-v',
     auxbasis='def2-universal-jkfit',
     coarse_j_auxbasis=None,
@@ -66,6 +110,9 @@ def evaluate_omol25(
     compute_forces=True,
     fused_polish=True,
     return_dm=False,
+    return_observables=False,
+    return_mbis=False,
+    return_ri_rho=False,
     verbose=0,
 ):
     '''Evaluate OMol25-parity ωB97M-V energy and analytical QM (+ optional MM) gradients.
@@ -118,18 +165,42 @@ def evaluate_omol25(
     eff_conv_tol_grad = (1e-3 if (mol.natm < 40 or is_uks) else 2e-3) if conv_tol_grad is None else conv_tol_grad
 
     has_mm = (mm_coords is not None and mm_charges is not None and len(mm_charges) > 0)
+    is_pbc = (mm_lattice is not None)
     mm_mask = None
     n_mm_orig = 0
     if has_mm:
         mm_coords_arr = np.asarray(mm_coords, dtype=np.float64).reshape(-1, 3)
         mm_charges_arr = np.asarray(mm_charges, dtype=np.float64).reshape(-1)
+        mm_radii_arr = (
+            None if mm_radii is None
+            else np.asarray(mm_radii, dtype=np.float64).reshape(-1)
+        )
         n_mm_orig = len(mm_charges_arr)
         mm_mask = (mm_charges_arr != 0.0)
         if np.any(mm_mask):
-            mf = gpu_qmmm.add_mm_charges(
-                mf, mm_coords_arr[mm_mask], mm_charges_arr[mm_mask], unit=mm_unit)
+            rad_sub = None if mm_radii_arr is None else mm_radii_arr[mm_mask]
+            if is_pbc:
+                mf = gpu_qmmm_pbc.add_mm_charges(
+                    mf,
+                    mm_coords_arr[mm_mask],
+                    np.asarray(mm_lattice, dtype=np.float64),
+                    mm_charges_arr[mm_mask],
+                    radii=rad_sub,
+                    rcut_ewald=rcut_ewald,
+                    rcut_hcore=rcut_hcore,
+                    unit=mm_unit,
+                )
+            else:
+                mf = gpu_qmmm.add_mm_charges(
+                    mf,
+                    mm_coords_arr[mm_mask],
+                    mm_charges_arr[mm_mask],
+                    radii=rad_sub,
+                    unit=mm_unit,
+                )
         else:
             has_mm = False
+            is_pbc = False
 
     grids_fine = gen_grid.Grids(mol)
     grids_fine.level = fine_grid_level
@@ -218,7 +289,7 @@ def evaluate_omol25(
             return st['cached_nlc']
         mf._numint.nr_nlc_vxc = _cached_nlc_vxc
 
-    def _adapt_veff(mol_=None, dm_=None, dm_last=0, vhf_last=0, hermi=1):
+    def _adapt_veff(mol_=None, dm_=None, dm_last=0, vhf_last=0, hermi=1, **kwargs):
         st['cyc'] += 1
         ddm_max = 1e9
         if st['dm_prev'] is not None:
@@ -234,7 +305,7 @@ def evaluate_omol25(
         else:
             _set_fast_flags(not st['exact_prec'])
         st['dm_prev'] = dm_.copy()
-        return orig_get_veff(mol_, dm_, dm_last, vhf_last, hermi)
+        return orig_get_veff(mol_, dm_, dm_last, vhf_last, hermi, **kwargs)
 
     mf.get_veff = _adapt_veff
     mf.conv_tol = eff_conv_tol
@@ -293,7 +364,12 @@ def evaluate_omol25(
         if has_mm:
             t0 = time.perf_counter()
             dm_mm = (dm[0] + dm[1]) if dm.ndim == 3 else dm
-            g_mm_nz = np.asarray(g.grad_nuc_mm(), dtype=np.float64) + np.asarray(g.grad_hcore_mm(dm_mm), dtype=np.float64)
+            g_mm_nz = (
+                np.asarray(g.grad_nuc_mm(), dtype=np.float64)
+                + np.asarray(g.grad_hcore_mm(dm_mm), dtype=np.float64)
+            )
+            if is_pbc and getattr(g, 'de_ewald_mm', None) is not None:
+                g_mm_nz = g_mm_nz + np.asarray(g.de_ewald_mm, dtype=np.float64)
             if np.all(mm_mask):
                 g_mm = g_mm_nz
             else:
@@ -301,14 +377,70 @@ def evaluate_omol25(
                 g_mm[mm_mask] = g_mm_nz
             t_gmm = time.perf_counter() - t0
 
+        ek_final = ek_scf
+        enlc_final = enlc_scf
         if fused_polish:
             ek_grad = getattr(rsh_df, '_last_grad_ek', None)
             if ek_grad is not None and ek_scf != 0.0:
                 e_final = e_final - ek_scf + float(ek_grad)
+                ek_final = float(ek_grad)
             if do_nlc:
                 enlc_grad = getattr(mf._numint, '_last_nlc_energy', None)
                 if enlc_grad is not None:
                     e_final = e_final - enlc_scf + float(enlc_grad)
+                    enlc_final = float(enlc_grad)
+    else:
+        ek_final = ek_scf
+        enlc_final = enlc_scf
+
+    want_ri = bool(return_observables or return_ri_rho)
+    want_mbis = bool(return_observables or return_mbis)
+    observables = {}
+    if return_observables or want_ri or want_mbis:
+        t_obs0 = time.perf_counter()
+        observables['e_vv10'] = float(enlc_final)
+        observables['e_hfk'] = float(ek_final)
+        observables['e_nuc'] = float(mf.scf_summary.get('nuc', 0.0))
+        if is_pbc:
+            dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm
+            qm_ewald_pot = mf.get_qm_ewald_pot(mol, dm_tot, mf.qm_ewald_hess)
+            q_qm = mf.get_qm_charges(dm_tot)
+            d_qm = mf.get_qm_dipoles(dm_tot)
+            Q_qm = mf.get_qm_quadrupoles(dm_tot)
+            e_qm_img = float(
+                0.5 * (
+                    cp.sum(cp.asarray(qm_ewald_pot[0]) * q_qm)
+                    + cp.sum(cp.asarray(qm_ewald_pot[1]) * d_qm)
+                    + cp.sum(cp.asarray(qm_ewald_pot[2]) * Q_qm)
+                )
+            )
+            observables['e_qm_img'] = e_qm_img
+            observables['e_emb'] = float(e_final - e_qm_img)
+            if mf.mm_ewald_pot is not None:
+                observables['mm_ewald_pot'] = tuple(
+                    p.get() if hasattr(p, 'get') else np.asarray(p)
+                    for p in mf.mm_ewald_pot
+                )
+        else:
+            observables['e_qm_img'] = 0.0
+            observables['e_emb'] = float(e_final)
+        if want_ri:
+            observables['ri_rho_coeff'] = np.asarray(get_ri_rho_coeff(mf, dm), dtype=np.float32)
+        if want_mbis:
+            from gpu4pyscf.qmmm import mbis as gpu_mbis
+            dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm
+            q_m, d_m, Q_m, _, r2_m, r3_m, r4_m = gpu_mbis.mbis(
+                mol, grids_fine, dm_tot, compute_properties=True
+            )
+            z_eff = np.asarray(mol.atom_charges(), dtype=np.float64)
+            observables['mbis_charges'] = np.asarray(q_m, dtype=np.float32)
+            observables['mbis_pop_e'] = np.asarray(z_eff - np.asarray(q_m, dtype=np.float64), dtype=np.float32)
+            observables['mbis_dipoles'] = np.asarray(d_m, dtype=np.float32)
+            observables['mbis_quadrupoles'] = np.asarray(Q_m, dtype=np.float32)
+            observables['mbis_r2_bohr2'] = np.asarray(r2_m, dtype=np.float32)
+            observables['mbis_m3_bohr3'] = np.asarray(r3_m, dtype=np.float32)
+            observables['mbis_r4_bohr4'] = np.asarray(r4_m, dtype=np.float32)
+        observables['obs_time_s'] = time.perf_counter() - t_obs0
 
     t_tot = time.perf_counter() - t_tot0
     res = {
@@ -325,6 +457,8 @@ def evaluate_omol25(
             'total': t_tot,
         },
     }
+    if observables:
+        res['observables'] = observables
     if return_dm:
         res['dm'] = dm.get() if hasattr(dm, 'get') else np.asarray(dm)
     return res

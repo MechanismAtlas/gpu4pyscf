@@ -313,6 +313,58 @@ class MolecularEmbedding(unittest.TestCase):
                 numerical[atom, axis] = np.einsum('ij,ji', dm, dv)
         np.testing.assert_allclose(analytic, numerical, atol=2e-9, rtol=0)
 
+    def test_gaussian_nuclear_mm_energy_and_grad_fd(self):
+        radii = np.array([1.1, 1.5], dtype=np.float64)
+        mol = self.tiny_mm_molecule
+        mf = molecular_itrf.add_mm_charges(
+            gpu_dft.RKS(mol, xc='pbe').density_fit(),
+            _MOL_MM_COORDS,
+            _MOL_MM_CHARGES,
+            radii=radii,
+            unit='Bohr',
+        )
+        mf.conv_tol = 1e-12
+        mf.grids.level = 3
+        e0 = float(mf.kernel())
+        assert mf.converged
+        g = mf.nuc_grad_method()
+        g.auxbasis_response = True
+        g_qm = np.asarray(g.kernel(), dtype=np.float64)
+        g_mm = np.asarray(g.grad_nuc_mm(), dtype=np.float64) + np.asarray(
+            g.grad_hcore_mm(mf.make_rdm1()), dtype=np.float64
+        )
+
+        step = 1e-3
+        xyz0 = mol.atom_coords(unit='Bohr')
+        for ax in range(3):
+            p = xyz0.copy(); p[0, ax] += step
+            m = xyz0.copy(); m[0, ax] -= step
+            mp = mol.set_geom_(p, unit='Bohr', inplace=False)
+            mm = mol.set_geom_(m, unit='Bohr', inplace=False)
+            mfp = molecular_itrf.add_mm_charges(
+                gpu_dft.RKS(mp, xc='pbe').density_fit(), _MOL_MM_COORDS, _MOL_MM_CHARGES, radii=radii, unit='Bohr'
+            )
+            mfp.conv_tol = 1e-12; mfp.grids.level = 3
+            mfm = molecular_itrf.add_mm_charges(
+                gpu_dft.RKS(mm, xc='pbe').density_fit(), _MOL_MM_COORDS, _MOL_MM_CHARGES, radii=radii, unit='Bohr'
+            )
+            mfm.conv_tol = 1e-12; mfm.grids.level = 3
+            fd_qm = (float(mfp.kernel()) - float(mfm.kernel())) / (2.0 * step)
+            np.testing.assert_allclose(g_qm[0, ax], fd_qm, atol=2e-5, rtol=0)
+
+            cp_ = _MOL_MM_COORDS.copy(); cp_[0, ax] += step
+            cm_ = _MOL_MM_COORDS.copy(); cm_[0, ax] -= step
+            mfp2 = molecular_itrf.add_mm_charges(
+                gpu_dft.RKS(mol, xc='pbe').density_fit(), cp_, _MOL_MM_CHARGES, radii=radii, unit='Bohr'
+            )
+            mfp2.conv_tol = 1e-12; mfp2.grids.level = 3
+            mfm2 = molecular_itrf.add_mm_charges(
+                gpu_dft.RKS(mol, xc='pbe').density_fit(), cm_, _MOL_MM_CHARGES, radii=radii, unit='Bohr'
+            )
+            mfm2.conv_tol = 1e-12; mfm2.grids.level = 3
+            fd_mm = (float(mfp2.kernel()) - float(mfm2.kernel())) / (2.0 * step)
+            np.testing.assert_allclose(g_mm[0, ax], fd_mm, atol=2e-5, rtol=0)
+
 
 if __name__ == "__main__":
     print("Full Tests for QMMM MM charges")
