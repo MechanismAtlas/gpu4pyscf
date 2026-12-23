@@ -241,7 +241,7 @@ class DF(lib.StreamObject):
         return blksize
 
     def loop(self, blksize=None, unpack=True, unpack_tf32_pair=False,
-             unpack_fp16_pair=False, unpack_bf16_pair=False):
+             unpack_fp16_pair=False, unpack_bf16_pair=False, fp16_scale=1.0):
         ''' loop over cderi for the current device
             and unpack the CDERI in (Lij) format
         '''
@@ -364,7 +364,8 @@ class DF(lib.StreamObject):
                     w_hi = work_full if (p1 - p0) == blksize else work_rem
                     w_lo = lo_full if (p1 - p0) == blksize else lo_rem
                     fill_symmetric_fp16_pair(cderi_sparse.T, pair_idx, nao, p0, p1,
-                                             w_hi, w_lo, scales=dev_scales)
+                                             w_hi, w_lo, scales=dev_scales,
+                                             pre_scale=fp16_scale)
                     yield (w_hi, w_lo), cderi_blk
                 elif _fused_tf32:
                     w_hi = work_full if (p1 - p0) == blksize else work_rem

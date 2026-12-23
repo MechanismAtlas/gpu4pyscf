@@ -699,7 +699,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             nocc <= max(64, nao // 3) and
             not _use_occ_ri_k and
             getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
-            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '0') == '1'
+            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '1') == '1'
         )
         _use_split_tf32 = (
             not _use_split_bf16 and
@@ -778,11 +778,18 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         sfp16_hi_buf = None
         sfp16_lo_buf = None
         fl_hi_lo = None
+        _fp16_sc_c = 1.0
+        _fp16_sc_fl = {}
         if _use_u16_pair:
             if _use_split_bf16:
                 from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_u16
             else:
-                from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_u16
+                from gpu4pyscf.lib.dpnp_helper import (
+                    split_to_fp16_pair as _split_u16,
+                    fp16_pow2_scale as _fp16_pow2_scale,
+                    cderi_fp16_scale as _cderi_fp16_scale,
+                )
+                _fp16_sc_c = _cderi_fp16_scale(dfobj, dev_id)
             vk_cross = cupy.zeros((nspin, n_dm, nao, nao), dtype=numpy.float32)
             sfp16_cache = getattr(dfobj, '_sfp16_rhok_by_dev', None)
             if sfp16_cache is None:
@@ -800,7 +807,13 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     fl_c = cp.ascontiguousarray(factor_l[s, i0], dtype=numpy.float32)
                     fl_hi = cp.empty(fl_c.shape, dtype=numpy.uint16)
                     fl_lo = cp.empty(fl_c.shape, dtype=numpy.uint16)
-                    _split_u16(fl_c, fl_hi, fl_lo)
+                    if _use_split_bf16:
+                        _split_u16(fl_c, fl_hi, fl_lo)
+                        _fp16_sc_fl[(s, i0)] = 1.0
+                    else:
+                        _sf = _fp16_pow2_scale(float(cp.max(cp.abs(fl_c))))
+                        _split_u16(fl_c, fl_hi, fl_lo, pre_scale=_sf)
+                        _fp16_sc_fl[(s, i0)] = _sf
                     fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
         elif _use_split_tf32:
             from gpu4pyscf.lib.dpnp_helper import split_to_tf32_pair as _split_tf32
@@ -826,7 +839,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         for cderi, cderi_tril in dfobj.loop(blksize=blksize, unpack=with_k,
                                             unpack_tf32_pair=_use_split_tf32,
                                             unpack_fp16_pair=_use_split_fp16,
-                                            unpack_bf16_pair=_use_split_bf16):
+                                            unpack_bf16_pair=_use_split_bf16,
+                                            fp16_scale=_fp16_sc_c):
             if with_j:
                 auxvec = contract('np,Lp->nL', _dm_sparse, cderi_tril)
                 contract('nL,Lp->np', auxvec, cderi_tril, beta=1, out=vj)
@@ -837,7 +851,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     nL = c_hi.shape[2]
                     mkl = cp.cuda.cublas._onemkl()
                     gemm_u16 = mkl.onemkl_bfgemm_f32 if _use_split_bf16 else mkl.onemkl_hgemm_f32
-                    inv_s = 1.0 if _use_split_bf16 else (1.0 / 2048.0)
+                    inv_lo = 1.0 if _use_split_bf16 else (1.0 / 1024.0)
                     c_hi_p = int(c_hi.data.ptr)
                     c_lo_p = int(c_lo.data.ptr)
                     n_iL = nao * nL
@@ -847,20 +861,27 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             fl_hi, fl_lo = fl_hi_lo[(s, i0)]
                             fl_hi_p = int(fl_hi.data.ptr)
                             fl_lo_p = int(fl_lo.data.ptr)
+                            a1 = 1.0 / (_fp16_sc_c * _fp16_sc_fl[(s, i0)])
                             rhok = ndarray((nao, nL, nocc), dtype=numpy.float32, buffer=buf)
                             r_p = int(rhok.data.ptr)
-                            gemm_u16(0, 1, nocc, n_iL, nao, 1.0, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
-                            gemm_u16(0, 1, nocc, n_iL, nao, inv_s, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
-                            gemm_u16(0, 1, nocc, n_iL, nao, inv_s, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc)
+                            gemm_u16(0, 1, nocc, n_iL, nao, a1, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
+                            gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
+                            gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc)
                             r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
                             r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
-                            _split_u16(rhok, r_hi, r_lo)
+                            if _use_split_bf16:
+                                _split_u16(rhok, r_hi, r_lo)
+                                a2 = 1.0
+                            else:
+                                _sr = _fp16_pow2_scale(float(cp.max(cp.abs(rhok))))
+                                _split_u16(rhok, r_hi, r_lo, pre_scale=_sr)
+                                a2 = 1.0 / (_sr * _sr)
                             r_hi_p = int(r_hi.data.ptr)
                             r_lo_p = int(r_lo.data.ptr)
                             vk_p = int(vk[s, i0].data.ptr)
                             vkc_p = int(vk_cross[s, i0].data.ptr)
-                            gemm_u16(1, 0, nao, nao, k_dim, 1.0, r_hi_p, k_dim, r_hi_p, k_dim, 1.0, vk_p, nao)
-                            gemm_u16(1, 0, nao, nao, k_dim, inv_s, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
+                            gemm_u16(1, 0, nao, nao, k_dim, a2, r_hi_p, k_dim, r_hi_p, k_dim, 1.0, vk_p, nao)
+                            gemm_u16(1, 0, nao, nao, k_dim, a2 * inv_lo, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
                     rhok = None
                     continue
                 if _use_split_tf32 and isinstance(cderi, tuple):

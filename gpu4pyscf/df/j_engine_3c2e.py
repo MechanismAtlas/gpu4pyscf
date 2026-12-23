@@ -139,6 +139,7 @@ class Int3c2eOpt:
             return tbl
         nsp_dm, shm_dm = _int3c2e_dm_scheme()
         nsp_aux, shm_aux = _int3c2e_auxvec_scheme()
+        nsp_aux_p1, shm_aux_p1 = _int3c2e_auxvec_scheme(shm_kb=_md_shm_kb('GPU4PYSCF_MD_P1_SHM_KB', 48))
         envs = self.int3c2e_envs if dev_id == self.int3c2e_envs.device.id else self.int3c2e_envs.copy()
         tbl = {
             'envs': envs,
@@ -152,6 +153,8 @@ class Int3c2eOpt:
             'shm_dm': shm_dm,
             'nsp_aux': nsp_aux,
             'shm_aux': shm_aux,
+            'nsp_aux_p1': nsp_aux_p1,
+            'shm_aux_p1': shm_aux_p1,
         }
         self._gpu_cache[dev_id] = tbl
         return tbl
@@ -518,7 +521,7 @@ class Int3c2eOpt:
         if 'pair_loc_p1' not in tbl:
             tbl['pair_loc_p1'] = cp.asarray(self.pair_loc_p1, dtype=np.int32)
 
-        nsp_lookup, shm_size = tbl['nsp_aux'], tbl['shm_aux']
+        nsp_lookup, shm_size = tbl['nsp_aux_p1'], tbl['shm_aux_p1']
         shl_pair_idx = tbl['shl_pair_idx']
         pair_ij_offsets = tbl['pair_ij_offsets']
         ksh_offsets = tbl['ksh_offsets']
@@ -584,7 +587,7 @@ class Int3c2eOpt:
                         ctypes.cast(ej_aux_d.data.ptr, ctypes.c_void_p) if ej_aux_d is not None else ctypes.c_void_p(0),
                         ctypes.cast(dm_xyz_d.data.ptr, ctypes.c_void_p) if dm_xyz_d is not None else ctypes.c_void_p(0),
                         ctypes.cast(aux_xyz_d.data.ptr, ctypes.c_void_p),
-                        ctypes.byref(td['envs']), ctypes.c_int(td['shm_aux']),
+                        ctypes.byref(td['envs']), ctypes.c_int(td['shm_aux_p1']),
                         ctypes.c_int(sb1 - sb0), ctypes.c_int(ksh_blocks),
                         ctypes.cast(off_d.data.ptr, ctypes.c_void_p),
                         ctypes.cast(td['ksh_offsets'].data.ptr, ctypes.c_void_p),
@@ -592,7 +595,7 @@ class Int3c2eOpt:
                         ctypes.cast(td['pair_loc'].data.ptr, ctypes.c_void_p),
                         ctypes.cast(td['pair_loc_p1'].data.ptr, ctypes.c_void_p),
                         ctypes.cast(td['aux_xyz_loc'].data.ptr, ctypes.c_void_p),
-                        ctypes.cast(td['nsp_aux'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['nsp_aux_p1'].data.ptr, ctypes.c_void_p),
                         ctypes.c_double(omega),
                         ctypes.c_void_p(st.ptr))
                     if err != 0:
@@ -649,9 +652,14 @@ class Int3c2eOpt:
             raise RuntimeError('vj_xyz_to_ej failed')
         return ej, ej_aux
 
-def _md_shm_size():
+def _md_shm_kb(env_name, default_kb):
+    if 'GPU4PYSCF_MD_SHM_KB' in os.environ:
+        return int(os.environ['GPU4PYSCF_MD_SHM_KB'])
+    return int(os.environ.get(env_name, str(default_kb)))
+
+def _md_shm_size(shm_kb=None):
     if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
-        kb = int(os.environ.get('GPU4PYSCF_MD_SHM_KB', '96'))
+        kb = int(shm_kb) if shm_kb is not None else _md_shm_kb('GPU4PYSCF_MD_DM_SHM_KB', 48)
         return kb * 1024
     return SHM_SIZE
 
@@ -665,7 +673,9 @@ def _int3c2e_dm_scheme():
     nsp_max = THREADS // Rt_stride
 
     unit = order+1 + nf3ijkl
-    nsp_per_block = _md_shm_size() // (unit*8)
+    # On PVC (128 KB SLM/Xe-core), contract_int3c2e uses 8.7 KB static SLM, so
+    # 48 KB dynamic SLM keeps total < 64 KB for 2 WGs/Xe-core (1.67x faster than 96 KB).
+    nsp_per_block = _md_shm_size(_md_shm_kb('GPU4PYSCF_MD_DM_SHM_KB', 48)) // (unit*8)
     nsp_per_block = np.where(nsp_per_block < nsp_max, nsp_per_block, nsp_max)
     nsp_per_block = _nearest_power2(nsp_per_block)
     nsp_per_block[nsp_per_block>THREADS] = THREADS
@@ -674,7 +684,7 @@ def _int3c2e_dm_scheme():
     nsp_lookup = cp.asarray(nsp_per_block, dtype=np.int32)
     return nsp_lookup, shm_size
 
-def _int3c2e_auxvec_scheme():
+def _int3c2e_auxvec_scheme(shm_kb=None):
     li = np.arange(LMAX*2+1)
     lk = np.arange(L_AUX_MAX+1)
     nf3k = (L_AUX_MAX+1)*(L_AUX_MAX+2)*(L_AUX_MAX+3)//6
@@ -689,7 +699,10 @@ def _int3c2e_auxvec_scheme():
 
     nsp_max = THREADS // Rt_stride
     unit = order+1 + nf3ijkl #+ order * (order + 1) * (order + 2) // 6
-    shm_size = _md_shm_size() - nf3k * 8
+    # contract_auxvec uses only 256 B static SLM, so 62 KB fits 2 WGs/Xe-core (< 64 KB)
+    # on PVC (1.81x faster than 96 KB); ej_ip1 uses 8.4 KB static SLM so passes shm_kb=48.
+    kb = shm_kb if shm_kb is not None else _md_shm_kb('GPU4PYSCF_MD_AUX_SHM_KB', 62)
+    shm_size = _md_shm_size(kb) - nf3k * 8
     nsp_per_block = shm_size // (unit*8)
     nsp_per_block = np.where(nsp_per_block < nsp_max, nsp_per_block, nsp_max)
     nsp_per_block = _nearest_power2(nsp_per_block)

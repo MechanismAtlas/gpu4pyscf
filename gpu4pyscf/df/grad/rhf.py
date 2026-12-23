@@ -113,7 +113,7 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
             _raw_dt in (np.float32, np.int16) and
             isinstance(cderi_sparse, cp.ndarray) and
             getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
-            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '0') == '1'
+            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '1') == '1'
         )
         _use_bmo_stf32 = (
             not _use_bmo_sbf16 and
@@ -135,19 +135,33 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
         if _use_bmo_u16:
             if _use_bmo_sbf16:
                 from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_u16
+                _sc_c = 1.0
+                _sc_fr = 1.0
+                inv_lo = 1.0
             else:
-                from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_u16
+                from gpu4pyscf.lib.dpnp_helper import (
+                    split_to_fp16_pair as _split_u16,
+                    fp16_pow2_scale as _fp16_pow2_scale,
+                    cderi_fp16_scale as _cderi_fp16_scale,
+                )
+                _sc_c = _cderi_fp16_scale(dfobj, dev_id)
+                _sc_fr = _fp16_pow2_scale(float(cp.max(cp.abs(fr))))
+                inv_lo = 1.0 / 1024.0
             fr_hi = cp.empty(fr.shape, dtype=np.uint16)
             fr_lo = cp.empty(fr.shape, dtype=np.uint16)
-            _split_u16(fr, fr_hi, fr_lo)
+            if _use_bmo_sbf16:
+                _split_u16(fr, fr_hi, fr_lo)
+            else:
+                _split_u16(fr, fr_hi, fr_lo, pre_scale=_sc_fr)
             fr_hi_p = int(fr_hi.data.ptr)
             fr_lo_p = int(fr_lo.data.ptr)
             mkl = cp.cuda.cublas._onemkl()
             gemm_u16 = mkl.onemkl_bfgemm_f32 if _use_bmo_sbf16 else mkl.onemkl_hgemm_f32
-            inv_s = 1.0 if _use_bmo_sbf16 else (1.0 / 2048.0)
+            a1 = 1.0 / (_sc_c * _sc_fr)
             for (c_hi, c_lo), _ in dfobj.loop(blksize=blksize, unpack=True,
                                               unpack_fp16_pair=_use_bmo_sfp16,
-                                              unpack_bf16_pair=_use_bmo_sbf16):
+                                              unpack_bf16_pair=_use_bmo_sbf16,
+                                              fp16_scale=_sc_c):
                 nL = c_hi.shape[2]
                 p1 = p0 + nL
                 n_iL = nao * nL
@@ -155,9 +169,9 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
                 c_hi_p = int(c_hi.data.ptr)
                 c_lo_p = int(c_lo.data.ptr)
                 t_p = int(tmp.data.ptr)
-                gemm_u16(0, 1, nocc, n_iL, nao, 1.0, fr_hi_p, nocc, c_hi_p, n_iL, 0.0, t_p, nocc)
-                gemm_u16(0, 1, nocc, n_iL, nao, inv_s, fr_lo_p, nocc, c_hi_p, n_iL, 1.0, t_p, nocc)
-                gemm_u16(0, 1, nocc, n_iL, nao, inv_s, fr_hi_p, nocc, c_lo_p, n_iL, 1.0, t_p, nocc)
+                gemm_u16(0, 1, nocc, n_iL, nao, a1, fr_hi_p, nocc, c_hi_p, n_iL, 0.0, t_p, nocc)
+                gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fr_lo_p, nocc, c_hi_p, n_iL, 1.0, t_p, nocc)
+                gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fr_hi_p, nocc, c_lo_p, n_iL, 1.0, t_p, nocc)
                 contract('iLk,il->Lkl', tmp, fl, out=b_mo[p0:p1])
                 p0 = p1
         elif _use_bmo_stf32:
@@ -574,7 +588,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         tmp_riq = ndarray((dk, nocc, nao), dtype=_kgrad_dt, buffer=st['buf3'])
                         if _use_kgrad_sfp16:
                             gemm_u16 = mkl_k.onemkl_bfgemm_f32 if _use_kgrad_sbf16 else mkl_k.onemkl_hgemm_f32
-                            inv_s = 1.0 if _use_kgrad_sbf16 else (1.0 / 2048.0)
+                            inv_s = 1.0 if _use_kgrad_sbf16 else (1.0 / 1024.0)
                             sl_k = dm_oo_slice[k0:k1]
                             s_hi = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=st['dmoo_hi'])
                             s_lo = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=st['dmoo_lo'])
@@ -733,7 +747,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                 tmp_riq = ndarray((dk, nocc, nao), dtype=_kgrad_dt, buffer=buf3)
                 if _use_kgrad_sfp16:
                     gemm_u16 = mkl_k.onemkl_bfgemm_f32 if _use_kgrad_sbf16 else mkl_k.onemkl_hgemm_f32
-                    inv_s = 1.0 if _use_kgrad_sbf16 else (1.0 / 2048.0)
+                    inv_s = 1.0 if _use_kgrad_sbf16 else (1.0 / 1024.0)
                     sl_k = dm_oo_rij[aux0:aux1]
                     s_hi = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=dmoo_hi_buf)
                     s_lo = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=dmoo_lo_buf)

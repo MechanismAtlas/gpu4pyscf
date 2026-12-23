@@ -70,7 +70,7 @@ def _dm_oo_from_cderi_uhf(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
             _raw_dt in (np.float32, np.int16) and
             isinstance(cderi_sparse, cp.ndarray) and
             getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
-            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '0') == '1'
+            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '1') == '1'
         )
         _use_bmo_stf32 = (
             not _use_bmo_sfp16 and
@@ -88,17 +88,22 @@ def _dm_oo_from_cderi_uhf(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
         b_mo = cp.empty((2, naux_slice, nocc, nocc), dtype=cderi_dt)
         p0 = 0
         if _use_bmo_sfp16:
-            from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_fp16
+            from gpu4pyscf.lib.dpnp_helper import (
+                split_to_fp16_pair as _split_fp16,
+                fp16_pow2_scale as _fp16_scale,
+                cderi_fp16_scale as _cderi_fp16_scale,
+            )
+            s_c = _cderi_fp16_scale(dfobj, dev_id)
             fr_hi_lo = []
             for s in range(2):
                 fr_s = cp.ascontiguousarray(fr[s], dtype=np.float32)
+                s_fr = _fp16_scale(float(cp.max(cp.abs(fr_s))))
                 fh = cp.empty(fr_s.shape, dtype=np.uint16)
                 fl_s = cp.empty(fr_s.shape, dtype=np.uint16)
-                _split_fp16(fr_s, fh, fl_s)
-                fr_hi_lo.append((fh, fl_s))
+                _split_fp16(fr_s, fh, fl_s, pre_scale=s_fr)
+                fr_hi_lo.append((fh, fl_s, s_fr))
             mkl = cp.cuda.cublas._onemkl()
-            inv_s = 1.0 / 2048.0
-            for (c_hi, c_lo), _ in dfobj.loop(blksize=blksize, unpack=True, unpack_fp16_pair=True):
+            for (c_hi, c_lo), _ in dfobj.loop(blksize=blksize, unpack=True, unpack_fp16_pair=True, fp16_scale=s_c):
                 nL = c_hi.shape[2]
                 p1 = p0 + nL
                 n_iL = nao * nL
@@ -107,12 +112,14 @@ def _dm_oo_from_cderi_uhf(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
                 c_lo_p = int(c_lo.data.ptr)
                 t_p = int(tmp.data.ptr)
                 for s in range(2):
-                    fh, fl_s = fr_hi_lo[s]
+                    fh, fl_s, s_fr = fr_hi_lo[s]
                     fh_p = int(fh.data.ptr)
                     fl_p = int(fl_s.data.ptr)
-                    mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, 1.0, fh_p, nocc, c_hi_p, n_iL, 0.0, t_p, nocc)
-                    mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fl_p, nocc, c_hi_p, n_iL, 1.0, t_p, nocc)
-                    mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fh_p, nocc, c_lo_p, n_iL, 1.0, t_p, nocc)
+                    a0 = 1.0 / (s_c * s_fr)
+                    a1 = a0 / 1024.0
+                    mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, a0, fh_p, nocc, c_hi_p, n_iL, 0.0, t_p, nocc)
+                    mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, a1, fl_p, nocc, c_hi_p, n_iL, 1.0, t_p, nocc)
+                    mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, a1, fh_p, nocc, c_lo_p, n_iL, 1.0, t_p, nocc)
                     contract('iLk,il->Lkl', tmp, fl[s], out=b_mo[s, p0:p1])
                 p0 = p1
         elif _use_bmo_stf32:

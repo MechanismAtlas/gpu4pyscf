@@ -719,8 +719,44 @@ def split_to_bf16_pair(src, hi, lo, stream=None):
     return hi, lo
 
 
-def fill_symmetric_fp16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, stream=None, scales=None):
-    '''Fused unpack + symmetric fill + 22-bit Split-FP16 (hi, 2048*lo) pair into uint16 buffers.'''
+def fp16_pow2_scale(max_abs):
+    '''Exact power-of-2 pre-scale placing max_abs*s in [1024, 2048) (well below FP16 max
+    65504 while lifting small entries down to ~5e-8 above the FP16 subnormal cliff).'''
+    import math as _math
+    v = float(max_abs)
+    if not (v > 0.0) or not _math.isfinite(v):
+        return 1.0
+    exp = int(_math.floor(_math.log2(2048.0 / v)))
+    exp = max(-8, min(14, exp))
+    return _math.ldexp(1.0, exp)
+
+
+def cderi_fp16_scale(dfobj, dev_id):
+    '''Cached power-of-2 pre-scale for dfobj._cderi[dev_id], ignoring the 1.0f
+    empty-block sentinel stored in int16 _cderi_scales.'''
+    cache = getattr(dfobj, '_cderi_fp16_scale_by_dev', None)
+    if cache is None:
+        cache = dfobj._cderi_fp16_scale_by_dev = {}
+    sc = cache.get(dev_id)
+    if sc is not None:
+        return sc
+    c_sp = dfobj._cderi[dev_id]
+    c_sc = getattr(dfobj, '_cderi_scales', None)
+    if c_sp.dtype == np.int16 and c_sc is not None:
+        sc_arr = c_sc[dev_id]
+        # Empty 64-pair blocks store scale=1.0f (with q=0) to avoid div-by-zero;
+        # mask those sentinels out before computing the true max amplitude.
+        cmax = float(cupy.max(cupy.where(sc_arr == 1.0, 0.0, sc_arr))) * 32767.0
+    else:
+        cmax = float(cupy.max(cupy.abs(c_sp)))
+    sc = fp16_pow2_scale(cmax)
+    cache[dev_id] = sc
+    return sc
+
+
+def fill_symmetric_fp16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo,
+                             stream=None, scales=None, pre_scale=1.0):
+    '''Fused unpack + symmetric fill + 22-bit Split-FP16 (hi, 1024*lo) pair into uint16 buffers.'''
     assert a.ndim == 2 and out_hi.ndim == 3 and out_lo.ndim == 3
     assert out_hi.dtype == np.uint16 and out_lo.dtype == np.uint16
     if stream is None:
@@ -741,6 +777,7 @@ def fill_symmetric_fp16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, str
             ctypes.c_int(nao),
             ctypes.c_int(p0), ctypes.c_int(p1),
             ctypes.c_int(1),
+            ctypes.c_float(float(pre_scale)),
             ctypes.cast(stream.ptr, ctypes.c_void_p))
     elif a.dtype == np.float32:
         err = libdpnp_helper.decompress_and_transpose_f32_to_fp16_pair(
@@ -753,6 +790,7 @@ def fill_symmetric_fp16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, str
             ctypes.c_int(nao),
             ctypes.c_int(p0), ctypes.c_int(p1),
             ctypes.c_int(1),
+            ctypes.c_float(float(pre_scale)),
             ctypes.cast(stream.ptr, ctypes.c_void_p))
     else:
         raise ValueError(f'fill_symmetric_fp16_pair unsupported dtype {a.dtype}')
@@ -761,8 +799,8 @@ def fill_symmetric_fp16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, str
     return out_hi, out_lo
 
 
-def split_to_fp16_pair(src, hi, lo, stream=None):
-    '''Split contiguous float32 or float64 tensor into 22-bit Split-FP16 (hi, 2048*lo) uint16 pair.'''
+def split_to_fp16_pair(src, hi, lo, stream=None, pre_scale=1.0):
+    '''Split contiguous float32 or float64 tensor into 22-bit Split-FP16 (hi, 1024*lo) uint16 pair.'''
     assert src.flags.c_contiguous and hi.flags.c_contiguous and lo.flags.c_contiguous
     assert hi.dtype == np.uint16 and lo.dtype == np.uint16
     n = int(src.size)
@@ -778,6 +816,7 @@ def split_to_fp16_pair(src, hi, lo, stream=None):
         ctypes.cast(lo.data.ptr, ctypes.c_void_p),
         ctypes.cast(src.data.ptr, ctypes.c_void_p),
         ctypes.c_longlong(n),
+        ctypes.c_float(float(pre_scale)),
         ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('split_to_fp16_pair failed')
