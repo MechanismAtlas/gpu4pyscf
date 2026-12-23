@@ -429,17 +429,28 @@ def evaluate_omol25(
         if want_mbis:
             from gpu4pyscf.qmmm import mbis as gpu_mbis
             dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm
-            q_m, d_m, Q_m, _, r2_m, r3_m, r4_m = gpu_mbis.mbis(
-                mol, grids_fine, dm_tot, compute_properties=True
-            )
-            z_eff = np.asarray(mol.atom_charges(), dtype=np.float64)
-            observables['mbis_charges'] = np.asarray(q_m, dtype=np.float32)
-            observables['mbis_pop_e'] = np.asarray(z_eff - np.asarray(q_m, dtype=np.float64), dtype=np.float32)
-            observables['mbis_dipoles'] = np.asarray(d_m, dtype=np.float32)
-            observables['mbis_quadrupoles'] = np.asarray(Q_m, dtype=np.float32)
-            observables['mbis_r2_bohr2'] = np.asarray(r2_m, dtype=np.float32)
-            observables['mbis_m3_bohr3'] = np.asarray(r3_m, dtype=np.float32)
-            observables['mbis_r4_bohr4'] = np.asarray(r4_m, dtype=np.float32)
+            try:
+                q_m, d_m, Q_m, _, r2_m, r3_m, r4_m = gpu_mbis.mbis(
+                    mol, grids_fine, dm_tot, conv_tol=1e-6, max_cycle=1000, compute_properties=True
+                )
+                z_eff = np.asarray(mol.atom_charges(), dtype=np.float64)
+                observables['mbis_converged'] = True
+                observables['mbis_charges'] = np.asarray(q_m, dtype=np.float32)
+                observables['mbis_pop_e'] = np.asarray(z_eff - np.asarray(q_m, dtype=np.float64), dtype=np.float32)
+                observables['mbis_dipoles'] = np.asarray(d_m, dtype=np.float32)
+                observables['mbis_quadrupoles'] = np.asarray(Q_m, dtype=np.float32)
+                observables['mbis_r2_bohr2'] = np.asarray(r2_m, dtype=np.float32)
+                observables['mbis_m3_bohr3'] = np.asarray(r3_m, dtype=np.float32)
+                observables['mbis_r4_bohr4'] = np.asarray(r4_m, dtype=np.float32)
+            except AssertionError:
+                observables['mbis_converged'] = False
+                observables['mbis_charges'] = None
+                observables['mbis_pop_e'] = None
+                observables['mbis_dipoles'] = None
+                observables['mbis_quadrupoles'] = None
+                observables['mbis_r2_bohr2'] = None
+                observables['mbis_m3_bohr3'] = None
+                observables['mbis_r4_bohr4'] = None
         observables['obs_time_s'] = time.perf_counter() - t_obs0
 
     t_tot = time.perf_counter() - t_tot0
