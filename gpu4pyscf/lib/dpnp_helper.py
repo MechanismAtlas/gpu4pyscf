@@ -654,6 +654,71 @@ def split_to_tf32_pair(src, hi, lo, stream=None):
     return hi, lo
 
 
+def fill_symmetric_bf16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, stream=None, scales=None):
+    '''Fused unpack + symmetric fill + 16-bit-mantissa Split-BF16 (hi, lo) pair into uint16 buffers.'''
+    assert a.ndim == 2 and out_hi.ndim == 3 and out_lo.ndim == 3
+    assert out_hi.dtype == np.uint16 and out_lo.dtype == np.uint16
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    pair_addresses = dpnp.asarray(pair_addresses, dtype=np.int32)
+    out_stride = out_hi.strides[-2] // out_hi.itemsize
+    if a.dtype == np.int16:
+        assert scales is not None
+        err = libdpnp_helper.decompress_and_transpose_i16_blk_to_bf16_pair(
+            ctypes.cast(out_hi.data.ptr, ctypes.c_void_p),
+            ctypes.cast(out_lo.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(out_stride),
+            ctypes.cast(a.data.ptr, ctypes.c_void_p),
+            ctypes.cast(scales.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(len(pair_addresses)),
+            ctypes.c_int(scales.shape[1]),
+            ctypes.c_int(nao),
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.c_int(1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
+    elif a.dtype == np.float32:
+        err = libdpnp_helper.decompress_and_transpose_f32_to_bf16_pair(
+            ctypes.cast(out_hi.data.ptr, ctypes.c_void_p),
+            ctypes.cast(out_lo.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(out_stride),
+            ctypes.cast(a.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(len(pair_addresses)),
+            ctypes.c_int(nao),
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.c_int(1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
+    else:
+        raise ValueError(f'fill_symmetric_bf16_pair unsupported dtype {a.dtype}')
+    if err != 0:
+        raise RuntimeError('fill_symmetric_bf16_pair failed')
+    return out_hi, out_lo
+
+
+def split_to_bf16_pair(src, hi, lo, stream=None):
+    '''Split contiguous float32 or float64 tensor into 16-bit-mantissa Split-BF16 (hi, lo) uint16 pair.'''
+    assert src.flags.c_contiguous and hi.flags.c_contiguous and lo.flags.c_contiguous
+    assert hi.dtype == np.uint16 and lo.dtype == np.uint16
+    n = int(src.size)
+    if n <= 0:
+        return hi, lo
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    fn = (libdpnp_helper.split_f32_to_bf16_pair
+          if src.dtype == np.float32
+          else libdpnp_helper.split_f64_to_bf16_pair)
+    err = fn(
+        ctypes.cast(hi.data.ptr, ctypes.c_void_p),
+        ctypes.cast(lo.data.ptr, ctypes.c_void_p),
+        ctypes.cast(src.data.ptr, ctypes.c_void_p),
+        ctypes.c_longlong(n),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
+    if err != 0:
+        raise RuntimeError('split_to_bf16_pair failed')
+    return hi, lo
+
+
 def fill_symmetric_fp16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, stream=None, scales=None):
     '''Fused unpack + symmetric fill + 22-bit Split-FP16 (hi, 2048*lo) pair into uint16 buffers.'''
     assert a.ndim == 2 and out_hi.ndim == 3 and out_lo.ndim == 3

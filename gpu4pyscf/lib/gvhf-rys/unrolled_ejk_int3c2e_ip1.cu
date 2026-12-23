@@ -65,10 +65,10 @@ void int3c2e_ip1_000(KERNEL_ARGS)
         }
         __syncthreads();
         for (int kidx = ksh0+aux_id; kidx < ksh1+aux_id; kidx += BLOCK_SIZE) {
-            int ksh = kidx;
-            if (kidx >= ksh1) {
-                ksh = ksh0;
+            if (pair_ij >= shl_pair1 || kidx >= ksh1 || ish < jsh) {
+                continue;
             }
+            int ksh = kidx;
             double dm_tensor[1];
             if (pair_ij < shl_pair1 && kidx < ksh1) {
                 if (density_auxvec == NULL) {
@@ -98,6 +98,12 @@ void int3c2e_ip1_000(KERNEL_ARGS)
                         }
                     }
                 }
+            }
+            double dm_max = 0.0;
+#pragma unroll
+            for (int n = 0; n < 1; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
+            if (dm_max <= 1e-12) {
+                continue;
             }
             double v_ix = 0;
             double v_iy = 0;
@@ -137,6 +143,7 @@ void int3c2e_ip1_000(KERNEL_ARGS)
                 double zjzi = rjri[2*BLOCK_SIZE];
                 double rr_ij = rjri[3*BLOCK_SIZE];
                 double Kab = theta_ij * rr_ij;
+                if (Kab > 48.0) continue;
                 double cijk = PI_FAC * ci[ip] * cj[jp] * ck[kp];
                 if (ish == jsh) {
                     cijk *= .5;
@@ -157,7 +164,6 @@ void int3c2e_ip1_000(KERNEL_ARGS)
                 double theta = aij * ak / (aij + ak);
                 rys_roots(rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
                 for (int irys = 0; irys < nroots; ++irys) {
-                    __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
                         double xjxi = rjri[0*BLOCK_SIZE];
                         double yjyi = rjri[1*BLOCK_SIZE];
@@ -270,10 +276,10 @@ void int3c2e_ip1_100(KERNEL_ARGS)
         }
         __syncthreads();
         for (int kidx = ksh0+aux_id; kidx < ksh1+aux_id; kidx += BLOCK_SIZE) {
-            int ksh = kidx;
-            if (kidx >= ksh1) {
-                ksh = ksh0;
+            if (pair_ij >= shl_pair1 || kidx >= ksh1 || ish < jsh) {
+                continue;
             }
+            int ksh = kidx;
             double dm_tensor[3];
             if (pair_ij < shl_pair1 && kidx < ksh1) {
                 if (density_auxvec == NULL) {
@@ -303,6 +309,12 @@ void int3c2e_ip1_100(KERNEL_ARGS)
                         }
                     }
                 }
+            }
+            double dm_max = 0.0;
+#pragma unroll
+            for (int n = 0; n < 3; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
+            if (dm_max <= 1e-12) {
+                continue;
             }
             double v_ix = 0;
             double v_iy = 0;
@@ -342,6 +354,7 @@ void int3c2e_ip1_100(KERNEL_ARGS)
                 double zjzi = rjri[2*BLOCK_SIZE];
                 double rr_ij = rjri[3*BLOCK_SIZE];
                 double Kab = theta_ij * rr_ij;
+                if (Kab > 48.0) continue;
                 double cijk = PI_FAC * ci[ip] * cj[jp] * ck[kp];
                 if (ish == jsh) {
                     cijk *= .5;
@@ -362,7 +375,6 @@ void int3c2e_ip1_100(KERNEL_ARGS)
                 double theta = aij * ak / (aij + ak);
                 rys_roots(rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
                 for (int irys = 0; irys < nroots; ++irys) {
-                    __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
                         double xjxi = rjri[0*BLOCK_SIZE];
                         double yjyi = rjri[1*BLOCK_SIZE];
@@ -521,10 +533,10 @@ void int3c2e_ip1_110(KERNEL_ARGS)
         }
         __syncthreads();
         for (int kidx = ksh0+aux_id; kidx < ksh1+aux_id; kidx += BLOCK_SIZE) {
-            int ksh = kidx;
-            if (kidx >= ksh1) {
-                ksh = ksh0;
+            if (pair_ij >= shl_pair1 || kidx >= ksh1 || ish < jsh) {
+                continue;
             }
+            int ksh = kidx;
             double dm_tensor[9];
             if (pair_ij < shl_pair1 && kidx < ksh1) {
                 if (density_auxvec == NULL) {
@@ -554,6 +566,12 @@ void int3c2e_ip1_110(KERNEL_ARGS)
                         }
                     }
                 }
+            }
+            double dm_max = 0.0;
+#pragma unroll
+            for (int n = 0; n < 9; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
+            if (dm_max <= 1e-12) {
+                continue;
             }
             double v_ix = 0;
             double v_iy = 0;
@@ -593,6 +611,7 @@ void int3c2e_ip1_110(KERNEL_ARGS)
                 double zjzi = rjri[2*BLOCK_SIZE];
                 double rr_ij = rjri[3*BLOCK_SIZE];
                 double Kab = theta_ij * rr_ij;
+                if (Kab > 48.0) continue;
                 double cijk = PI_FAC * ci[ip] * cj[jp] * ck[kp];
                 if (ish == jsh) {
                     cijk *= .5;
@@ -613,7 +632,6 @@ void int3c2e_ip1_110(KERNEL_ARGS)
                 double theta = aij * ak / (aij + ak);
                 rys_roots(rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
                 for (int irys = 0; irys < nroots; ++irys) {
-                    __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
                         double xjxi = rjri[0*BLOCK_SIZE];
                         double yjyi = rjri[1*BLOCK_SIZE];
@@ -907,10 +925,10 @@ void int3c2e_ip1_200(KERNEL_ARGS)
         }
         __syncthreads();
         for (int kidx = ksh0+aux_id; kidx < ksh1+aux_id; kidx += BLOCK_SIZE) {
-            int ksh = kidx;
-            if (kidx >= ksh1) {
-                ksh = ksh0;
+            if (pair_ij >= shl_pair1 || kidx >= ksh1 || ish < jsh) {
+                continue;
             }
+            int ksh = kidx;
             double dm_tensor[6];
             if (pair_ij < shl_pair1 && kidx < ksh1) {
                 if (density_auxvec == NULL) {
@@ -940,6 +958,12 @@ void int3c2e_ip1_200(KERNEL_ARGS)
                         }
                     }
                 }
+            }
+            double dm_max = 0.0;
+#pragma unroll
+            for (int n = 0; n < 6; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
+            if (dm_max <= 1e-12) {
+                continue;
             }
             double v_ix = 0;
             double v_iy = 0;
@@ -979,6 +1003,7 @@ void int3c2e_ip1_200(KERNEL_ARGS)
                 double zjzi = rjri[2*BLOCK_SIZE];
                 double rr_ij = rjri[3*BLOCK_SIZE];
                 double Kab = theta_ij * rr_ij;
+                if (Kab > 48.0) continue;
                 double cijk = PI_FAC * ci[ip] * cj[jp] * ck[kp];
                 if (ish == jsh) {
                     cijk *= .5;
@@ -999,7 +1024,6 @@ void int3c2e_ip1_200(KERNEL_ARGS)
                 double theta = aij * ak / (aij + ak);
                 rys_roots(rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
                 for (int irys = 0; irys < nroots; ++irys) {
-                    __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
                         double xjxi = rjri[0*BLOCK_SIZE];
                         double yjyi = rjri[1*BLOCK_SIZE];
@@ -1224,10 +1248,10 @@ void int3c2e_ip1_001(KERNEL_ARGS)
         }
         __syncthreads();
         for (int kidx = ksh0+aux_id; kidx < ksh1+aux_id; kidx += BLOCK_SIZE) {
-            int ksh = kidx;
-            if (kidx >= ksh1) {
-                ksh = ksh0;
+            if (pair_ij >= shl_pair1 || kidx >= ksh1 || ish < jsh) {
+                continue;
             }
+            int ksh = kidx;
             double dm_tensor[3];
             if (pair_ij < shl_pair1 && kidx < ksh1) {
                 if (density_auxvec == NULL) {
@@ -1257,6 +1281,12 @@ void int3c2e_ip1_001(KERNEL_ARGS)
                         }
                     }
                 }
+            }
+            double dm_max = 0.0;
+#pragma unroll
+            for (int n = 0; n < 3; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
+            if (dm_max <= 1e-12) {
+                continue;
             }
             double v_ix = 0;
             double v_iy = 0;
@@ -1296,6 +1326,7 @@ void int3c2e_ip1_001(KERNEL_ARGS)
                 double zjzi = rjri[2*BLOCK_SIZE];
                 double rr_ij = rjri[3*BLOCK_SIZE];
                 double Kab = theta_ij * rr_ij;
+                if (Kab > 48.0) continue;
                 double cijk = PI_FAC * ci[ip] * cj[jp] * ck[kp];
                 if (ish == jsh) {
                     cijk *= .5;
@@ -1316,7 +1347,6 @@ void int3c2e_ip1_001(KERNEL_ARGS)
                 double theta = aij * ak / (aij + ak);
                 rys_roots(rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
                 for (int irys = 0; irys < nroots; ++irys) {
-                    __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
                         double xjxi = rjri[0*BLOCK_SIZE];
                         double yjyi = rjri[1*BLOCK_SIZE];
@@ -1479,10 +1509,10 @@ void int3c2e_ip1_101(KERNEL_ARGS)
         }
         __syncthreads();
         for (int kidx = ksh0+aux_id; kidx < ksh1+aux_id; kidx += BLOCK_SIZE) {
-            int ksh = kidx;
-            if (kidx >= ksh1) {
-                ksh = ksh0;
+            if (pair_ij >= shl_pair1 || kidx >= ksh1 || ish < jsh) {
+                continue;
             }
+            int ksh = kidx;
             double dm_tensor[9];
             if (pair_ij < shl_pair1 && kidx < ksh1) {
                 if (density_auxvec == NULL) {
@@ -1512,6 +1542,12 @@ void int3c2e_ip1_101(KERNEL_ARGS)
                         }
                     }
                 }
+            }
+            double dm_max = 0.0;
+#pragma unroll
+            for (int n = 0; n < 9; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
+            if (dm_max <= 1e-12) {
+                continue;
             }
             double v_ix = 0;
             double v_iy = 0;
@@ -1551,6 +1587,7 @@ void int3c2e_ip1_101(KERNEL_ARGS)
                 double zjzi = rjri[2*BLOCK_SIZE];
                 double rr_ij = rjri[3*BLOCK_SIZE];
                 double Kab = theta_ij * rr_ij;
+                if (Kab > 48.0) continue;
                 double cijk = PI_FAC * ci[ip] * cj[jp] * ck[kp];
                 if (ish == jsh) {
                     cijk *= .5;
@@ -1571,7 +1608,6 @@ void int3c2e_ip1_101(KERNEL_ARGS)
                 double theta = aij * ak / (aij + ak);
                 rys_roots(rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
                 for (int irys = 0; irys < nroots; ++irys) {
-                    __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
                         double xjxi = rjri[0*BLOCK_SIZE];
                         double yjyi = rjri[1*BLOCK_SIZE];
@@ -1864,10 +1900,10 @@ void int3c2e_ip1_002(KERNEL_ARGS)
         }
         __syncthreads();
         for (int kidx = ksh0+aux_id; kidx < ksh1+aux_id; kidx += BLOCK_SIZE) {
-            int ksh = kidx;
-            if (kidx >= ksh1) {
-                ksh = ksh0;
+            if (pair_ij >= shl_pair1 || kidx >= ksh1 || ish < jsh) {
+                continue;
             }
+            int ksh = kidx;
             double dm_tensor[6];
             if (pair_ij < shl_pair1 && kidx < ksh1) {
                 if (density_auxvec == NULL) {
@@ -1897,6 +1933,12 @@ void int3c2e_ip1_002(KERNEL_ARGS)
                         }
                     }
                 }
+            }
+            double dm_max = 0.0;
+#pragma unroll
+            for (int n = 0; n < 6; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
+            if (dm_max <= 1e-12) {
+                continue;
             }
             double v_ix = 0;
             double v_iy = 0;
@@ -1936,6 +1978,7 @@ void int3c2e_ip1_002(KERNEL_ARGS)
                 double zjzi = rjri[2*BLOCK_SIZE];
                 double rr_ij = rjri[3*BLOCK_SIZE];
                 double Kab = theta_ij * rr_ij;
+                if (Kab > 48.0) continue;
                 double cijk = PI_FAC * ci[ip] * cj[jp] * ck[kp];
                 if (ish == jsh) {
                     cijk *= .5;
@@ -1956,7 +1999,6 @@ void int3c2e_ip1_002(KERNEL_ARGS)
                 double theta = aij * ak / (aij + ak);
                 rys_roots(rys, nroots, theta, rr, rw, nst_per_block, 0, 1);
                 for (int irys = 0; irys < nroots; ++irys) {
-                    __syncthreads();
                     if (pair_ij < shl_pair1 && kidx < ksh1) {
                         double xjxi = rjri[0*BLOCK_SIZE];
                         double yjyi = rjri[1*BLOCK_SIZE];

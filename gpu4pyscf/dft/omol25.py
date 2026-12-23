@@ -17,17 +17,21 @@
 Combines the exact-fixed-point optimizations verified for ωB97M-V / def2-TZVPD on
 Intel Ponte Vecchio (Aurora XPU) and CUDA GPUs:
   1. Single-pass `mix_inside_kernel` range-separated exchange with block-scaled
-     int16 (or float32) CDERI storage + Split-TF32 XMX GEMM.
-  2. Coarse-to-fine single-loop SCF: coarse SG0 grid + `def2-universal-jfit`
-     Coulomb metric on early SCF cycles, switching cleanly in-place (with DIIS
-     reset) to exact `fine_grid_level` + `def2-universal-jkfit` + single-eval
-     VV10 NLC potential on late cycles.
-  3. Zero-cost fused energy polish: harvests exact `E_K = -c ||b_mo||_F^2` and
-     `E_nlc` already computed during the analytical nuclear gradient evaluation
-     so the returned total energy matches FP64 reference to < 0.05 meV/atom
-     with zero extra post-SCF cycles.
+     int16 (or float32) CDERI storage + adaptive Split-BF16 (early SCF) to
+     exact Split-TF32 XMX GEMM (converged cycles), paired with exact FP64
+     McMurchie-Davidson Coulomb (96 KB SLM, asymptotic Boys `t > 37`).
+  2. Coarse-to-fine single-loop SCF: coarse SG0 grid + adaptive Split-BF16
+     exchange/Vxc on early SCF cycles, switching cleanly in-place (with DIIS
+     reset) to exact `fine_grid_level` + exact Split-TF32 K / FP64 Vxc +
+     single-eval VV10 NLC potential on late cycles.
+  3. Zero-cost fused energy polish + single-pass fused MD Coulomb nuclear
+     gradient (`ej_ip1`) and Split-BF16 K-gradient `dm_tensor`: harvests exact
+     `E_K = -c ||b_mo||_F^2` and `E_nlc` already computed during the analytical
+     nuclear gradient evaluation so the returned total energy matches FP64
+     reference to < 0.05 meV/atom with zero extra post-SCF cycles.
 '''
 
+import os
 import time
 import numpy as np
 import cupy as cp
@@ -161,9 +165,20 @@ def evaluate_omol25(
     st = {
         'cyc': 0,
         'fine': not use_coarse,
+        'exact_prec': not use_coarse,
         'dm_prev': None,
         'cached_nlc': None,
     }
+    _adapt_sbf16_k = (os.environ.get('GPU4PYSCF_ADAPTIVE_SBF16', '1') == '1')
+    _adapt_sbf16_vxc = (os.environ.get('GPU4PYSCF_ADAPTIVE_VXC_SBF16', '1') == '1')
+
+    def _set_fast_flags(fast_on):
+        mf.with_df._prefer_sbf16_k = bool(fast_on and _adapt_sbf16_k)
+        for _rdf in getattr(mf.with_df, '_rsh_df', {}).values():
+            _rdf._prefer_sbf16_k = bool(fast_on and _adapt_sbf16_k)
+        mf._numint._prefer_sbf16_vxc = bool(fast_on and _adapt_sbf16_vxc)
+
+    _set_fast_flags(use_coarse)
 
     def _activate_fine(dm_cur):
         st['fine'] = True
@@ -199,10 +214,19 @@ def evaluate_omol25(
 
     def _adapt_veff(mol_=None, dm_=None, dm_last=0, vhf_last=0, hermi=1):
         st['cyc'] += 1
-        if not st['fine'] and st['dm_prev'] is not None:
+        ddm_max = 1e9
+        if st['dm_prev'] is not None:
             ddm_max = float(cp.max(cp.abs(dm_ - st['dm_prev'])))
+        if not st['fine'] and st['dm_prev'] is not None:
             if (st['cyc'] >= min(4, max(2, switch_cycle - 1)) and ddm_max < switch_ddm) or st['cyc'] >= switch_cycle:
                 _activate_fine(dm_)
+        if st['fine'] and not st['exact_prec']:
+            _exact_ddm = float(os.environ.get('GPU4PYSCF_EXACT_DDM', '0.03'))
+            if ddm_max <= _exact_ddm or st['cyc'] >= switch_cycle + 3:
+                st['exact_prec'] = True
+                _set_fast_flags(False)
+        else:
+            _set_fast_flags(not st['exact_prec'])
         st['dm_prev'] = dm_.copy()
         return orig_get_veff(mol_, dm_, dm_last, vhf_last, hermi)
 
@@ -228,6 +252,7 @@ def evaluate_omol25(
     enlc_scf = float(st['cached_nlc'][1]) if st['cached_nlc'] is not None else float(mf.scf_summary.get('enlc', 0.0))
 
     # Restore clean methods before gradients
+    _set_fast_flags(False)
     mf.get_veff = orig_get_veff
     mf._numint.nr_nlc_vxc = orig_nlc
     mf.grids = grids_fine

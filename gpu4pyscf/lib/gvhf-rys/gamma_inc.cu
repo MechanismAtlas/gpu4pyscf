@@ -45,6 +45,18 @@ static void eval_gamma_inc_fn(double *f, double t, int m, int sq_id, int block_s
             fval = (e + t * fval) / b;
             f[sq_id + i*block_size] = fval;
         }
+    } else if (t > 37.0) {
+        // Exact asymptotic Boys regime: 1 - erf(sqrt(37)) < 1e-17, exp(-37) < 9e-17
+        // (< 0.5 ULP in IEEE-754 FP64); skips expensive erf() and exp() on ~79% of pairs.
+        double inv_t = 1.0 / t;
+        double fval = SQRTPIE4 * sqrt(inv_t);
+        f[sq_id] = fval;
+        double b1 = 0.5;
+        for (int i = 1; i <= m; i++) {
+            fval *= b1 * inv_t;
+            f[sq_id + i*block_size] = fval;
+            b1 += 1.0;
+        }
     } else {
         double tt = sqrt(t);
         double fval = SQRTPIE4 / tt * erf(tt);

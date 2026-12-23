@@ -677,7 +677,20 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         _raw_dt = dfobj._cderi[dev_id].dtype
         cderi_dt = numpy.dtype(getattr(dfobj, 'cderi_compute_dtype', None) or (
             numpy.float64 if _raw_dt == numpy.int16 else _raw_dt))
+        _use_split_bf16 = (
+            with_k and
+            cderi_dt == numpy.float32 and
+            _raw_dt in (numpy.float32, numpy.int16) and
+            isinstance(dfobj._cderi[dev_id], cp.ndarray) and
+            dm_factor_mode == 0 and
+            nocc <= max(64, nao // 3) and
+            not _use_occ_ri_k and
+            getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+            (os.environ.get('GPU4PYSCF_K_SPLIT_BF16', '0') == '1' or
+             getattr(dfobj, '_prefer_sbf16_k', False))
+        )
         _use_split_fp16 = (
+            not _use_split_bf16 and
             with_k and
             cderi_dt == numpy.float32 and
             _raw_dt in (numpy.float32, numpy.int16) and
@@ -689,6 +702,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '0') == '1'
         )
         _use_split_tf32 = (
+            not _use_split_bf16 and
             not _use_split_fp16 and
             with_k and
             cderi_dt == numpy.float32 and
@@ -702,12 +716,13 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         )
         # Reuse cached DF.loop unpack blksize on this device so work_full is
         # never reallocated when cached buffers lower reported free HBM.
-        _max_blk = 64 if (_use_split_fp16 or _use_split_tf32) else 128
-        _loop_entry = getattr(dfobj, '_loop_work_fp16_by_dev' if _use_split_fp16 else '_loop_work_by_dev', None)
-        if _loop_entry is not None and dev_id in _loop_entry and (_use_split_fp16 or _loop_entry[dev_id][0].dtype == cderi_dt):
+        _use_u16_pair = (_use_split_bf16 or _use_split_fp16)
+        _max_blk = 64 if (_use_u16_pair or _use_split_tf32) else 128
+        _loop_entry = getattr(dfobj, '_loop_work_fp16_by_dev' if _use_u16_pair else '_loop_work_by_dev', None)
+        if _loop_entry is not None and dev_id in _loop_entry and (_use_u16_pair or _loop_entry[dev_id][0].dtype == cderi_dt):
             blksize = min(_loop_entry[dev_id][0].shape[2], _max_blk)
         else:
-            blksize = min(dfobj.get_blksize(mem_fraction=0.30 if (_use_split_fp16 or _use_split_tf32) else 0.35), _max_blk)
+            blksize = min(dfobj.get_blksize(mem_fraction=0.30 if (_use_u16_pair or _use_split_tf32) else 0.35), _max_blk)
         if with_k:
             if cderi_dt == numpy.float32 and factor_l.dtype != numpy.float32:
                 factor_l = factor_l.astype(numpy.float32)
@@ -763,8 +778,11 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         sfp16_hi_buf = None
         sfp16_lo_buf = None
         fl_hi_lo = None
-        if _use_split_fp16:
-            from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_fp16
+        if _use_u16_pair:
+            if _use_split_bf16:
+                from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_u16
+            else:
+                from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_u16
             vk_cross = cupy.zeros((nspin, n_dm, nao, nao), dtype=numpy.float32)
             sfp16_cache = getattr(dfobj, '_sfp16_rhok_by_dev', None)
             if sfp16_cache is None:
@@ -782,7 +800,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     fl_c = cp.ascontiguousarray(factor_l[s, i0], dtype=numpy.float32)
                     fl_hi = cp.empty(fl_c.shape, dtype=numpy.uint16)
                     fl_lo = cp.empty(fl_c.shape, dtype=numpy.uint16)
-                    _split_fp16(fl_c, fl_hi, fl_lo)
+                    _split_u16(fl_c, fl_hi, fl_lo)
                     fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
         elif _use_split_tf32:
             from gpu4pyscf.lib.dpnp_helper import split_to_tf32_pair as _split_tf32
@@ -807,21 +825,23 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
         for cderi, cderi_tril in dfobj.loop(blksize=blksize, unpack=with_k,
                                             unpack_tf32_pair=_use_split_tf32,
-                                            unpack_fp16_pair=_use_split_fp16):
+                                            unpack_fp16_pair=_use_split_fp16,
+                                            unpack_bf16_pair=_use_split_bf16):
             if with_j:
                 auxvec = contract('np,Lp->nL', _dm_sparse, cderi_tril)
                 contract('nL,Lp->np', auxvec, cderi_tril, beta=1, out=vj)
 
             if with_k:
-                if _use_split_fp16 and isinstance(cderi, tuple):
+                if _use_u16_pair and isinstance(cderi, tuple):
                     c_hi, c_lo = cderi
                     nL = c_hi.shape[2]
                     mkl = cp.cuda.cublas._onemkl()
+                    gemm_u16 = mkl.onemkl_bfgemm_f32 if _use_split_bf16 else mkl.onemkl_hgemm_f32
+                    inv_s = 1.0 if _use_split_bf16 else (1.0 / 2048.0)
                     c_hi_p = int(c_hi.data.ptr)
                     c_lo_p = int(c_lo.data.ptr)
                     n_iL = nao * nL
                     k_dim = nL * nocc
-                    inv_s = 1.0 / 2048.0
                     for s in range(nspin):
                         for i0 in range(n_dm):
                             fl_hi, fl_lo = fl_hi_lo[(s, i0)]
@@ -829,18 +849,18 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             fl_lo_p = int(fl_lo.data.ptr)
                             rhok = ndarray((nao, nL, nocc), dtype=numpy.float32, buffer=buf)
                             r_p = int(rhok.data.ptr)
-                            mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, 1.0, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
-                            mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
-                            mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc)
+                            gemm_u16(0, 1, nocc, n_iL, nao, 1.0, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
+                            gemm_u16(0, 1, nocc, n_iL, nao, inv_s, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
+                            gemm_u16(0, 1, nocc, n_iL, nao, inv_s, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc)
                             r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
                             r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
-                            _split_fp16(rhok, r_hi, r_lo)
+                            _split_u16(rhok, r_hi, r_lo)
                             r_hi_p = int(r_hi.data.ptr)
                             r_lo_p = int(r_lo.data.ptr)
                             vk_p = int(vk[s, i0].data.ptr)
                             vkc_p = int(vk_cross[s, i0].data.ptr)
-                            mkl.onemkl_hgemm_f32(1, 0, nao, nao, k_dim, 1.0, r_hi_p, k_dim, r_hi_p, k_dim, 1.0, vk_p, nao)
-                            mkl.onemkl_hgemm_f32(1, 0, nao, nao, k_dim, inv_s, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
+                            gemm_u16(1, 0, nao, nao, k_dim, 1.0, r_hi_p, k_dim, r_hi_p, k_dim, 1.0, vk_p, nao)
+                            gemm_u16(1, 0, nao, nao, k_dim, inv_s, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
                     rhok = None
                     continue
                 if _use_split_tf32 and isinstance(cderi, tuple):

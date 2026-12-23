@@ -75,6 +75,7 @@ void int3c2e_000(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -159,6 +160,7 @@ void int3c2e_100(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -254,6 +256,7 @@ void int3c2e_110(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -365,6 +368,7 @@ void int3c2e_200(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -483,6 +487,7 @@ void int3c2e_210(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -945,6 +950,7 @@ void int3c2e_001(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -1040,6 +1046,7 @@ void int3c2e_101(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -1152,6 +1159,7 @@ void int3c2e_111(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -1301,6 +1309,7 @@ void int3c2e_201(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -1750,6 +1759,7 @@ void int3c2e_002(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];
@@ -1852,6 +1862,7 @@ void int3c2e_102(KERNEL_ARGS)
             double aj_aij = aj / aij;
             double theta_ij = ai * aj_aij;
             double Kab = theta_ij * rr_ij;
+            if (Kab > 48.0) continue;
             double fac1 = fac * exp(-Kab);
             double xij = xjxi * aj_aij + env[ri+0];
             double yij = yjyi * aj_aij + env[ri+1];

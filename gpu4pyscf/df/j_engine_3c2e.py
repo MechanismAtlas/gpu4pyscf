@@ -14,6 +14,7 @@
 
 import ctypes
 import math
+import os
 import numpy as np
 import cupy as cp
 from pyscf.gto.mole import ANG_OF, ATOM_OF, PTR_EXP, PTR_COORD, conc_env
@@ -213,7 +214,8 @@ class Int3c2eOpt:
             dm = transpose_sum(dm)
 
         tbl = self._get_gpu_tables()
-        nsp_lookup, shm_size = tbl['nsp_dm'], tbl['shm_dm']
+        nsp_lookup = tbl['nsp_dm']
+        shm_size = tbl['shm_dm']
         shl_pair_idx = tbl['shl_pair_idx']
         pair_ij_offsets = tbl['pair_ij_offsets']
         pair_loc = tbl['pair_loc']
@@ -270,6 +272,8 @@ class Int3c2eOpt:
                     td = self._get_gpu_tables()
                     dm_xyz_d = cp.asarray(dm_xyz_h)
                     vj_d = cp.zeros(naux)
+                    fn_dm = libvhf_md.contract_int3c2e_dm
+                    shm_d, nsp_d = td['shm_dm'], td['nsp_dm']
                     if act_pair_tables is not None:
                         sp_idx_d = cp.asarray(act_pair_tables[0], dtype=np.int32)
                         off_d = cp.asarray(act_pair_tables[1][sb0:sb1 + 1], dtype=np.int32)
@@ -278,17 +282,17 @@ class Int3c2eOpt:
                         sp_idx_d = td['shl_pair_idx']
                         off_d = td['pair_ij_offsets'][sb0:sb1 + 1]
                         ploc_d = td['pair_loc']
-                    err = libvhf_md.contract_int3c2e_dm(
+                    err = fn_dm(
                         ctypes.cast(vj_d.data.ptr, ctypes.c_void_p),
                         ctypes.cast(dm_xyz_d.data.ptr, ctypes.c_void_p),
                         ctypes.c_int(1), ctypes.c_int(naux),
-                        ctypes.byref(td['envs']), ctypes.c_int(td['shm_dm']),
+                        ctypes.byref(td['envs']), ctypes.c_int(shm_d),
                         ctypes.c_int(sb1 - sb0),
                         ctypes.c_int(auxmol.nbas),
                         ctypes.cast(off_d.data.ptr, ctypes.c_void_p),
                         ctypes.cast(sp_idx_d.data.ptr, ctypes.c_void_p),
                         ctypes.cast(ploc_d.data.ptr, ctypes.c_void_p),
-                        ctypes.cast(td['nsp_dm'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(nsp_d.data.ptr, ctypes.c_void_p),
                         ctypes.c_double(omega),
                         ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
                     if err != 0:
@@ -297,7 +301,7 @@ class Int3c2eOpt:
             vj_sum = np.zeros(naux, dtype=np.float64)
             for d, vj_d, *_rest in partials:
                 with cp.cuda.Device(d):
-                    vj_sum += vj_d.get()
+                    vj_sum += vj_d.get().astype(np.float64)
             vj_aux = cp.asarray(vj_sum)[None]
         else:
             dm_xyz = cp.empty(dm_xyz_size)
@@ -341,7 +345,8 @@ class Int3c2eOpt:
         n_dm = len(auxvec)
 
         tbl = self._get_gpu_tables()
-        nsp_lookup, shm_size = tbl['nsp_aux'], tbl['shm_aux']
+        nsp_lookup = tbl['nsp_aux']
+        shm_size = tbl['shm_aux']
         shl_pair_idx = tbl['shl_pair_idx']
         pair_ij_offsets = tbl['pair_ij_offsets']
         ksh_offsets = tbl['ksh_offsets']
@@ -417,6 +422,8 @@ class Int3c2eOpt:
                     td = self._get_gpu_tables()
                     aux_xyz_d = cp.asarray(aux_xyz_h)
                     vj_xyz_d = cp.zeros(vj_xyz_size)
+                    fn_aux = libvhf_md.contract_int3c2e_auxvec
+                    shm_d, nsp_d = td['shm_aux'], td['nsp_aux']
                     if act_pair_tables is not None:
                         sp_idx_d = cp.asarray(act_pair_tables[0], dtype=np.int32)
                         off_d = cp.asarray(act_pair_tables[1][sb0:sb1 + 1], dtype=np.int32)
@@ -425,11 +432,11 @@ class Int3c2eOpt:
                         sp_idx_d = td['shl_pair_idx']
                         off_d = td['pair_ij_offsets'][sb0:sb1 + 1]
                         ploc_d = td['pair_loc']
-                    err = libvhf_md.contract_int3c2e_auxvec(
+                    err = fn_aux(
                         ctypes.cast(vj_xyz_d.data.ptr, ctypes.c_void_p),
                         ctypes.cast(aux_xyz_d.data.ptr, ctypes.c_void_p),
                         ctypes.c_int(1), ctypes.c_int(naux),
-                        ctypes.byref(td['envs']), ctypes.c_int(td['shm_aux']),
+                        ctypes.byref(td['envs']), ctypes.c_int(shm_d),
                         ctypes.c_int(sb1 - sb0),
                         ctypes.c_int(ksh_blocks),
                         ctypes.cast(off_d.data.ptr, ctypes.c_void_p),
@@ -437,7 +444,7 @@ class Int3c2eOpt:
                         ctypes.cast(sp_idx_d.data.ptr, ctypes.c_void_p),
                         ctypes.cast(ploc_d.data.ptr, ctypes.c_void_p),
                         ctypes.cast(td['aux_xyz_loc'].data.ptr, ctypes.c_void_p),
-                        ctypes.cast(td['nsp_aux'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(nsp_d.data.ptr, ctypes.c_void_p),
                         ctypes.c_double(omega),
                         ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
                     if err != 0:
@@ -446,7 +453,7 @@ class Int3c2eOpt:
             vj_xyz_out = np.empty(vj_xyz_size, dtype=np.float64)
             for d, lo, hi, vj_xyz_d, *_rest in partials:
                 with cp.cuda.Device(d):
-                    vj_xyz_out[lo:hi] = vj_xyz_d[lo:hi].get()
+                    vj_xyz_out[lo:hi] = vj_xyz_d[lo:hi].get().astype(np.float64)
             vj = cp.zeros((1, nao, nao))
             _Rt_to_dm(mol, cp.asarray(vj_xyz_out), shl_pair_idx, pair_loc, int3c2e_envs, out=vj[0])
         else:
@@ -487,6 +494,167 @@ class Int3c2eOpt:
             vj = vj[0]
         return vj
 
+    def ej_ip1(self, dm, auxvec, auxbasis_response=True):
+        '''Exact FP64 McMurchie-Davidson nuclear gradient of 3-center Coulomb energy:
+          ej[atm_i] += sum_{j,k} D_{ij} c_k (d/dR_i i, j | k)
+          ej_aux[atm_k] += sum_{i,j} D_{ij} c_k (i, j | d/dR_k k)
+        with the same 0.5-on-diagonal convention as sum_ejk_int3c2e_ip1 (caller scales by 2).
+        '''
+        if self.int3c2e_envs is None:
+            self.build()
+        mol = self.mol
+        auxmol = self.auxmol
+        naux = auxmol.ao_loc[-1]
+        assert dm.ndim == 2 and dm.shape[0] == mol.nao and dm.shape[1] == mol.nao
+        assert auxvec.ndim == 1 and len(auxvec) == naux
+        dm = cp.ascontiguousarray(dm, dtype=np.float64)
+        auxvec = cp.ascontiguousarray(auxvec, dtype=np.float64)
+
+        tbl = self._get_gpu_tables()
+        if not hasattr(self, 'pair_loc_p1'):
+            ll1 = self._ll_all + 1
+            xyz_p1 = (ll1 + 1) * (ll1 + 2) * (ll1 + 3) // 6
+            self.pair_loc_p1 = np.cumsum(np.append(np.int32(0), xyz_p1.ravel()), dtype=np.int32)
+        if 'pair_loc_p1' not in tbl:
+            tbl['pair_loc_p1'] = cp.asarray(self.pair_loc_p1, dtype=np.int32)
+
+        nsp_lookup, shm_size = tbl['nsp_aux'], tbl['shm_aux']
+        shl_pair_idx = tbl['shl_pair_idx']
+        pair_ij_offsets = tbl['pair_ij_offsets']
+        ksh_offsets = tbl['ksh_offsets']
+        aux_loc = tbl['aux_loc']
+        aux_xyz_loc = tbl['aux_xyz_loc']
+        pair_loc = tbl['pair_loc']
+        pair_loc_p1 = tbl['pair_loc_p1']
+        int3c2e_envs = tbl['envs']
+        sp_blocks = len(self.shl_pair_offsets) - 1
+        ksh_blocks = len(self.ksh_offsets) - 1
+        omega = mol.omega
+        vj_xyz_p1_size = int(self.pair_loc_p1[-1])
+        dm_xyz_size = int(self.pair_loc[-1])
+        npairs = len(self.shl_pair_idx)
+        stream = cp.cuda.get_current_stream()
+
+        aux_xyz = cp.empty(int(self.aux_xyz_loc[-1]), dtype=np.float64)
+        err = libvhf_md.aux_to_Rt(
+            ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
+            ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
+            ctypes.byref(int3c2e_envs),
+            ctypes.cast(aux_loc.data.ptr, ctypes.c_void_p),
+            ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(auxmol.nbas),
+            ctypes.c_void_p(stream.ptr))
+        if err != 0:
+            raise RuntimeError('aux_to_Rt failed in ej_ip1')
+
+        from gpu4pyscf.lib import multi_gpu
+        n_devs = multi_gpu.num_devices
+        if n_devs > 1 and sp_blocks >= n_devs:
+            dm_xyz_0 = cp.empty(dm_xyz_size, dtype=np.float64) if auxbasis_response else None
+            if auxbasis_response:
+                _dm_to_Rt(mol, dm, shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz_0)
+            aux_xyz_h = aux_xyz.get()
+            dm_xyz_h = dm_xyz_0.get() if dm_xyz_0 is not None else None
+            del dm_xyz_0
+            cdf = self._sp_block_cdf
+            tot_w = float(cdf[-1]) if len(cdf) > 0 else 0.0
+            if tot_w > 0:
+                splits = [0] + [int(np.searchsorted(cdf, tot_w * i / n_devs)) for i in range(1, n_devs)] + [sp_blocks]
+            else:
+                splits = list(np.linspace(0, sp_blocks, n_devs + 1, dtype=int))
+            partials = []
+            for d in range(n_devs):
+                sb0, sb1 = int(splits[d]), int(splits[d + 1])
+                if sb1 <= sb0:
+                    continue
+                lo = int(self.pair_loc_p1[self.shl_pair_offsets[sb0]])
+                hi = int(self.pair_loc_p1[self.shl_pair_offsets[sb1]])
+                with cp.cuda.Device(d):
+                    td = self._get_gpu_tables()
+                    if 'pair_loc_p1' not in td:
+                        td['pair_loc_p1'] = cp.asarray(self.pair_loc_p1, dtype=np.int32)
+                    st = cp.cuda.get_current_stream()
+                    aux_xyz_d = cp.asarray(aux_xyz_h)
+                    vj_p1_d = cp.zeros(vj_xyz_p1_size, dtype=np.float64)
+                    off_d = td['pair_ij_offsets'][sb0:sb1 + 1]
+                    ej_aux_d = cp.zeros((mol.natm, 3), dtype=np.float64) if auxbasis_response else None
+                    dm_xyz_d = cp.asarray(dm_xyz_h) if auxbasis_response else None
+                    err = libvhf_md.contract_int3c2e_auxvec_p1_fused(
+                        ctypes.cast(vj_p1_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(ej_aux_d.data.ptr, ctypes.c_void_p) if ej_aux_d is not None else ctypes.c_void_p(0),
+                        ctypes.cast(dm_xyz_d.data.ptr, ctypes.c_void_p) if dm_xyz_d is not None else ctypes.c_void_p(0),
+                        ctypes.cast(aux_xyz_d.data.ptr, ctypes.c_void_p),
+                        ctypes.byref(td['envs']), ctypes.c_int(td['shm_aux']),
+                        ctypes.c_int(sb1 - sb0), ctypes.c_int(ksh_blocks),
+                        ctypes.cast(off_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['ksh_offsets'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['shl_pair_idx'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['pair_loc'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['pair_loc_p1'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['aux_xyz_loc'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['nsp_aux'].data.ptr, ctypes.c_void_p),
+                        ctypes.c_double(omega),
+                        ctypes.c_void_p(st.ptr))
+                    if err != 0:
+                        raise RuntimeError('contract_int3c2e_auxvec_p1_fused failed')
+                    partials.append((d, lo, hi, vj_p1_d, ej_aux_d, aux_xyz_d, dm_xyz_d, off_d))
+            vj_p1_h = np.empty(vj_xyz_p1_size, dtype=np.float64)
+            ej_aux_sum = np.zeros((mol.natm, 3), dtype=np.float64) if auxbasis_response else None
+            for d, lo, hi, vj_p1_d, ej_aux_d, *_rest in partials:
+                with cp.cuda.Device(d):
+                    vj_p1_h[lo:hi] = vj_p1_d[lo:hi].get()
+                    if ej_aux_d is not None:
+                        ej_aux_sum += ej_aux_d.get()
+            vj_p1 = cp.asarray(vj_p1_h)
+            ej_aux = cp.asarray(ej_aux_sum) if auxbasis_response else None
+        else:
+            vj_p1 = cp.zeros(vj_xyz_p1_size, dtype=np.float64)
+            ej_aux = cp.zeros((mol.natm, 3), dtype=np.float64) if auxbasis_response else None
+            dm_xyz = None
+            if auxbasis_response:
+                dm_xyz = cp.empty(dm_xyz_size, dtype=np.float64)
+                _dm_to_Rt(mol, dm, shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz)
+            err = libvhf_md.contract_int3c2e_auxvec_p1_fused(
+                ctypes.cast(vj_p1.data.ptr, ctypes.c_void_p),
+                ctypes.cast(ej_aux.data.ptr, ctypes.c_void_p) if ej_aux is not None else ctypes.c_void_p(0),
+                ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p) if dm_xyz is not None else ctypes.c_void_p(0),
+                ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
+                ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
+                ctypes.c_int(sp_blocks), ctypes.c_int(ksh_blocks),
+                ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(ksh_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+                ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(pair_loc_p1.data.ptr, ctypes.c_void_p),
+                ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
+                ctypes.c_double(omega),
+                ctypes.c_void_p(stream.ptr))
+            if err != 0:
+                raise RuntimeError('contract_int3c2e_auxvec_p1_fused failed')
+
+        ej = cp.zeros((mol.natm, 3), dtype=np.float64)
+        ao_loc_gpu = cp.asarray(mol.ao_loc, dtype=np.int32)
+        err = libvhf_md.vj_xyz_to_ej(
+            ctypes.cast(ej.data.ptr, ctypes.c_void_p),
+            ctypes.cast(dm.data.ptr, ctypes.c_void_p),
+            ctypes.cast(vj_p1.data.ptr, ctypes.c_void_p),
+            ctypes.byref(int3c2e_envs),
+            ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_loc_p1.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(npairs),
+            ctypes.cast(ao_loc_gpu.data.ptr, ctypes.c_void_p),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+        if err != 0:
+            raise RuntimeError('vj_xyz_to_ej failed')
+        return ej, ej_aux
+
+def _md_shm_size():
+    if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        kb = int(os.environ.get('GPU4PYSCF_MD_SHM_KB', '96'))
+        return kb * 1024
+    return SHM_SIZE
+
 def _int3c2e_dm_scheme():
     li = np.arange(LMAX*2+1)
     lk = np.arange(L_AUX_MAX+1)
@@ -497,12 +665,12 @@ def _int3c2e_dm_scheme():
     nsp_max = THREADS // Rt_stride
 
     unit = order+1 + nf3ijkl
-    nsp_per_block = SHM_SIZE //(unit*8)
+    nsp_per_block = _md_shm_size() // (unit*8)
     nsp_per_block = np.where(nsp_per_block < nsp_max, nsp_per_block, nsp_max)
     nsp_per_block = _nearest_power2(nsp_per_block)
     nsp_per_block[nsp_per_block>THREADS] = THREADS
 
-    shm_size = (nsp_per_block * unit).max() * 8
+    shm_size = int((nsp_per_block * unit).max() * 8)
     nsp_lookup = cp.asarray(nsp_per_block, dtype=np.int32)
     return nsp_lookup, shm_size
 
@@ -521,12 +689,12 @@ def _int3c2e_auxvec_scheme():
 
     nsp_max = THREADS // Rt_stride
     unit = order+1 + nf3ijkl #+ order * (order + 1) * (order + 2) // 6
-    shm_size = SHM_SIZE - nf3k * 8
-    nsp_per_block = shm_size //(unit*8)
+    shm_size = _md_shm_size() - nf3k * 8
+    nsp_per_block = shm_size // (unit*8)
     nsp_per_block = np.where(nsp_per_block < nsp_max, nsp_per_block, nsp_max)
     nsp_per_block = _nearest_power2(nsp_per_block)
     nsp_per_block[nsp_per_block>THREADS] = THREADS
 
-    shm_size = ((nsp_per_block * unit).max() + nf3k) * 8
+    shm_size = int(((nsp_per_block * unit).max() + nf3k) * 8)
     nsp_lookup = asarray(nsp_per_block, dtype=np.int32)
     return nsp_lookup, shm_size

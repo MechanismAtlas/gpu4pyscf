@@ -240,7 +240,8 @@ class DF(lib.StreamObject):
         assert blksize > 0
         return blksize
 
-    def loop(self, blksize=None, unpack=True, unpack_tf32_pair=False, unpack_fp16_pair=False):
+    def loop(self, blksize=None, unpack=True, unpack_tf32_pair=False,
+             unpack_fp16_pair=False, unpack_bf16_pair=False):
         ''' loop over cderi for the current device
             and unpack the CDERI in (Lij) format
         '''
@@ -264,12 +265,16 @@ class DF(lib.StreamObject):
         work_dt = np.dtype(getattr(self, 'cderi_compute_dtype', None) or default_work_dt)
         cderi_scales = getattr(self, '_cderi_scales', None)
         dev_scales = cderi_scales[device_id] if (cderi_scales is not None and device_id < len(cderi_scales)) else None
+        _fused_bf16 = bool(
+            unpack and unpack_bf16_pair and on_gpu and
+            work_dt == np.float32 and cderi_dt in (np.float32, np.int16)
+        )
         _fused_fp16 = bool(
-            unpack and unpack_fp16_pair and on_gpu and
+            not _fused_bf16 and unpack and unpack_fp16_pair and on_gpu and
             work_dt == np.float32 and cderi_dt in (np.float32, np.int16)
         )
         _fused_tf32 = bool(
-            not _fused_fp16 and unpack and unpack_tf32_pair and on_gpu and
+            not _fused_bf16 and not _fused_fp16 and unpack and unpack_tf32_pair and on_gpu and
             work_dt == np.float32 and cderi_dt in (np.float32, np.int16)
         )
 
@@ -282,7 +287,7 @@ class DF(lib.StreamObject):
             rem = naux_slice % blksize
             _full_shape = (nao, nao, blksize)
             _rem_shape = (nao, nao, rem)
-            if _fused_fp16:
+            if _fused_bf16 or _fused_fp16:
                 cache_h = getattr(self, '_loop_work_fp16_by_dev', None)
                 if cache_h is None:
                     cache_h = self._loop_work_fp16_by_dev = {}
@@ -339,7 +344,9 @@ class DF(lib.StreamObject):
                 self._pair_idx_by_dev[device_id] = pair_idx
         npairs = len(pair_idx)
         if on_gpu:
-            if _fused_fp16:
+            if _fused_bf16:
+                from gpu4pyscf.lib.dpnp_helper import fill_symmetric_bf16_pair
+            elif _fused_fp16:
                 from gpu4pyscf.lib.dpnp_helper import fill_symmetric_fp16_pair
             elif _fused_tf32:
                 from gpu4pyscf.lib.dpnp_helper import fill_symmetric_tf32_pair
@@ -347,6 +354,12 @@ class DF(lib.StreamObject):
                 cderi_blk = cderi_sparse[p0:p1]
                 if not unpack:
                     yield None, cderi_blk
+                elif _fused_bf16:
+                    w_hi = work_full if (p1 - p0) == blksize else work_rem
+                    w_lo = lo_full if (p1 - p0) == blksize else lo_rem
+                    fill_symmetric_bf16_pair(cderi_sparse.T, pair_idx, nao, p0, p1,
+                                             w_hi, w_lo, scales=dev_scales)
+                    yield (w_hi, w_lo), cderi_blk
                 elif _fused_fp16:
                     w_hi = work_full if (p1 - p0) == blksize else work_rem
                     w_lo = lo_full if (p1 - p0) == blksize else lo_rem
@@ -510,6 +523,7 @@ class DF(lib.StreamObject):
             if hasattr(self, '_dataname'):
                 rsh_df._dataname = f'{self._dataname}-lr/{key}'
             logger.info(self, 'Create RSH-DF object %s for omega=%s', rsh_df, omega)
+        rsh_df._prefer_sbf16_k = getattr(self, '_prefer_sbf16_k', False)
 
         mol = self.mol
         auxmol = self.auxmol
@@ -1266,10 +1280,10 @@ def _trgemm_p8(inv_lt, j3c_sph, out_buf, panels=8):
     n_p, naux = j3c_sph.shape
     res = ndarray((n_p, naux), dtype=np.float64, buffer=out_buf)
     mkl = cp.cuda.cublas._onemkl()
+    step = max(64, (naux + panels - 1) // panels)
     a_base = int(inv_lt.data.ptr)
     b_ptr = int(j3c_sph.data.ptr)
     c_base = int(res.data.ptr)
-    step = max(64, (naux + panels - 1) // panels)
     for c0 in range(0, naux, step):
         c1 = min(c0 + step, naux)
         nc = c1 - c0

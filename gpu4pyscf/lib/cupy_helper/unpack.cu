@@ -567,6 +567,148 @@ void d_t_kernel_i16_blk_to_tf32_pair(float *out_hi, float *out_lo, size_t out_st
     }
 }
 
+__device__ static inline void _split_f32_to_bf16_pair(float s, uint16_t &h_out, uint16_t &l_out)
+{
+#if defined(SYCL_LANGUAGE_VERSION) || defined(__SYCL_DEVICE_ONLY__)
+    uint32_t u = sycl::bit_cast<uint32_t>(s);
+    uint32_t uh = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    float hf = sycl::bit_cast<float>(uh);
+    float r = s - hf;
+    uint32_t ur = sycl::bit_cast<uint32_t>(r);
+    uint32_t ul = (ur + 0x7fffu + ((ur >> 16) & 1u)) & 0xffff0000u;
+    h_out = static_cast<uint16_t>(uh >> 16);
+    l_out = static_cast<uint16_t>(ul >> 16);
+#else
+    (void)s; h_out = 0; l_out = 0;
+#endif
+}
+
+__global__ static
+void d_t_kernel_f32_to_bf16_pair(uint16_t *out_hi, uint16_t *out_lo, size_t out_stride,
+                                 const float *cderi, const int *pair_idx, int npairs, int nao,
+                                 int aux0, int aux1, int fill_triu)
+{
+    setup_context();
+    int bx = blockIdx_x;
+    int by = blockIdx_y;
+    int thread_id = threadIdx_x;
+    int threads = STRIDE * CBLKSIZE;
+    int tx = thread_id % CBLKSIZE;
+    int ty = thread_id / CBLKSIZE;
+    int aux_start = by * RBLKSIZE;
+    int pair_start = bx * CBLKSIZE;
+    int daux = aux1 - aux0;
+    size_t Npairs = npairs;
+    size_t Nao = nao;
+
+    DECLARE_SHARED(float, buf, [RBLKSIZE][CBLKSIZE+1]);
+    if (pair_start+tx < npairs) {
+        for (int k = ty; k < min(RBLKSIZE, daux-aux_start); k += STRIDE) {
+            buf[k][tx] = cderi[(size_t)(aux0+aux_start+k)*Npairs+pair_start+tx];
+        }
+    }
+    __syncthreads();
+    int stride = threads / RBLKSIZE;
+    int pair_id = thread_id / RBLKSIZE;
+    int aux_id = thread_id % RBLKSIZE;
+    if (aux_start+aux_id < daux) {
+        for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
+            int pair_ij = pair_idx[pair_start+k];
+            int i = pair_ij / nao;
+            int j = pair_ij - nao * i;
+            uint16_t h, l;
+            _split_f32_to_bf16_pair(buf[aux_id][k], h, l);
+            size_t off_ij = (i*Nao+j)*out_stride+aux_start+aux_id;
+            out_hi[off_ij] = h;
+            out_lo[off_ij] = l;
+            if (fill_triu && i != j) {
+                size_t off_ji = (j*Nao+i)*out_stride+aux_start+aux_id;
+                out_hi[off_ji] = h;
+                out_lo[off_ji] = l;
+            }
+        }
+    }
+}
+
+__global__ static
+void d_t_kernel_i16_blk_to_bf16_pair(uint16_t *out_hi, uint16_t *out_lo, size_t out_stride,
+                                     const int16_t *cderi, const float *scales,
+                                     const int *pair_idx, int npairs, int nblk, int nao,
+                                     int aux0, int aux1, int fill_triu)
+{
+    setup_context();
+    int bx = blockIdx_x;
+    int by = blockIdx_y;
+    int thread_id = threadIdx_x;
+    int threads = STRIDE * CBLKSIZE;
+    int tx = thread_id % CBLKSIZE;
+    int ty = thread_id / CBLKSIZE;
+    int aux_start = by * RBLKSIZE;
+    int pair_start = bx * CBLKSIZE;
+    int daux = aux1 - aux0;
+    size_t Npairs = npairs;
+    size_t Nblk = nblk;
+    size_t Nao = nao;
+
+    DECLARE_SHARED(float, buf, [RBLKSIZE][CBLKSIZE+1]);
+    if (pair_start+tx < npairs) {
+        for (int k = ty; k < min(RBLKSIZE, daux-aux_start); k += STRIDE) {
+            size_t row = (size_t)(aux0 + aux_start + k);
+            float sc = scales[row * Nblk + (size_t)bx];
+            buf[k][tx] = sc * (float)cderi[row * Npairs + pair_start + tx];
+        }
+    }
+    __syncthreads();
+    int stride = threads / RBLKSIZE;
+    int pair_id = thread_id / RBLKSIZE;
+    int aux_id = thread_id % RBLKSIZE;
+    if (aux_start+aux_id < daux) {
+        for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
+            int pair_ij = pair_idx[pair_start+k];
+            int i = pair_ij / nao;
+            int j = pair_ij - nao * i;
+            uint16_t h, l;
+            _split_f32_to_bf16_pair(buf[aux_id][k], h, l);
+            size_t off_ij = (i*Nao+j)*out_stride+aux_start+aux_id;
+            out_hi[off_ij] = h;
+            out_lo[off_ij] = l;
+            if (fill_triu && i != j) {
+                size_t off_ji = (j*Nao+i)*out_stride+aux_start+aux_id;
+                out_hi[off_ji] = h;
+                out_lo[off_ji] = l;
+            }
+        }
+    }
+}
+
+__global__ static
+void split_f32_to_bf16_pair_kernel(uint16_t *hi, uint16_t *lo, const float *src, size_t n)
+{
+    setup_context();
+    size_t idx = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    size_t stride = (size_t)gridDim_x * blockDim_x;
+    for (size_t i = idx; i < n; i += stride) {
+        uint16_t h, l;
+        _split_f32_to_bf16_pair(src[i], h, l);
+        hi[i] = h;
+        lo[i] = l;
+    }
+}
+
+__global__ static
+void split_f64_to_bf16_pair_kernel(uint16_t *hi, uint16_t *lo, const double *src, size_t n)
+{
+    setup_context();
+    size_t idx = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    size_t stride = (size_t)gridDim_x * blockDim_x;
+    for (size_t i = idx; i < n; i += stride) {
+        uint16_t h, l;
+        _split_f32_to_bf16_pair(static_cast<float>(src[i]), h, l);
+        hi[i] = h;
+        lo[i] = l;
+    }
+}
+
 #define FP16_LO_SCALE 2048.0f
 
 __device__ static inline void _split_f32_to_fp16_pair(float s, uint16_t &h_out, uint16_t &l_out)
@@ -1261,6 +1403,81 @@ int copy_symmetric(double *a, int *i_addr, int *j_addr,
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "copy_symmetric error %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+int decompress_and_transpose_f32_to_bf16_pair(uint16_t *out_hi, uint16_t *out_lo, int out_stride,
+                                              const float *cderi, const int *pair_idx,
+                                              int npairs, int nao, int aux0, int aux1,
+                                              int fill_triu, cudaStream_t stream)
+{
+    auto threads = make_block(CBLKSIZE * STRIDE);
+    auto blocks = make_grid((npairs+CBLKSIZE-1)/CBLKSIZE, (aux1-aux0+RBLKSIZE-1)/RBLKSIZE);
+    LAUNCH_KERNEL(d_t_kernel_f32_to_bf16_pair, blocks, threads, 0, stream,
+                  out_hi, out_lo, (size_t)out_stride, cderi, pair_idx, npairs, nao,
+                  aux0, aux1, fill_triu);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "decompress_and_transpose_f32_to_bf16_pair error %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+int decompress_and_transpose_i16_blk_to_bf16_pair(uint16_t *out_hi, uint16_t *out_lo, int out_stride,
+                                                  const int16_t *cderi, const float *scales,
+                                                  const int *pair_idx, int npairs, int nblk, int nao,
+                                                  int aux0, int aux1, int fill_triu,
+                                                  cudaStream_t stream)
+{
+    auto threads = make_block(CBLKSIZE * STRIDE);
+    auto blocks = make_grid((npairs+CBLKSIZE-1)/CBLKSIZE, (aux1-aux0+RBLKSIZE-1)/RBLKSIZE);
+    LAUNCH_KERNEL(d_t_kernel_i16_blk_to_bf16_pair, blocks, threads, 0, stream,
+                  out_hi, out_lo, (size_t)out_stride, cderi, scales, pair_idx, npairs, nblk, nao,
+                  aux0, aux1, fill_triu);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "decompress_and_transpose_i16_blk_to_bf16_pair error %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+int split_f32_to_bf16_pair(uint16_t *hi, uint16_t *lo, const float *src,
+                           long long n, cudaStream_t stream)
+{
+    if (n <= 0) return 0;
+    int threads_n = 256;
+    long long nblk = (n + threads_n - 1) / threads_n;
+    if (nblk > 65535) nblk = 65535;
+    auto threads = make_block(threads_n);
+    auto blocks = make_grid((int)nblk);
+    LAUNCH_KERNEL(split_f32_to_bf16_pair_kernel, blocks, threads, 0, stream,
+                  hi, lo, src, (size_t)n);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "split_f32_to_bf16_pair error %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+int split_f64_to_bf16_pair(uint16_t *hi, uint16_t *lo, const double *src,
+                           long long n, cudaStream_t stream)
+{
+    if (n <= 0) return 0;
+    int threads_n = 256;
+    long long nblk = (n + threads_n - 1) / threads_n;
+    if (nblk > 65535) nblk = 65535;
+    auto threads = make_block(threads_n);
+    auto blocks = make_grid((int)nblk);
+    LAUNCH_KERNEL(split_f64_to_bf16_pair_kernel, blocks, threads, 0, stream,
+                  hi, lo, src, (size_t)n);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "split_f64_to_bf16_pair error %s\n", cudaGetErrorString(err));
         return 1;
     }
     return 0;

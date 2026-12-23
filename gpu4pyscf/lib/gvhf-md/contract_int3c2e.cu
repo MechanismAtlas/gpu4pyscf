@@ -37,8 +37,8 @@
 #define WARP_FULL_MASK 0xffffffffU
 #endif
 
-template <int RT_SIZE> __device__ inline
-void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
+template <int RT_SIZE, typename Real = double> __device__ inline
+void iter_Rt_n(Real *Rt, Real rx, Real ry, Real rz, int l,
                int nsq_per_block, int gout_id, int gout_stride)
 {
     setup_context();
@@ -47,13 +47,13 @@ void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
     int offsets = nf3 * l / 4 - l; //l*(l+1)*(l+2)*(l+3)/24 - l;
     const uint16_t *p1 = c_Rt_idx + offsets;
     const int8_t *tuv_fac = c_Rt_tuv_fac + offsets;
-    double Rt_tmp[RT_SIZE];
+    Real Rt_tmp[RT_SIZE];
     nf2 -= 1; // Drop the first element in Rt. It is assigned outside
     nf3 -= 1;
     for (int n = 0; n < RT_SIZE; ++n) {
         int i = n * gout_stride + gout_id;
         if (i >= nf3) break;
-        Rt_tmp[n] = tuv_fac[i] * Rt[p1[i]*nsq_per_block];
+        Rt_tmp[n] = (Real)tuv_fac[i] * Rt[p1[i]*nsq_per_block];
         if (i < l) {
             Rt_tmp[n] += rz * Rt[i*nsq_per_block];
         } else if (i < nf2) {
@@ -92,11 +92,11 @@ def get_E_tensor(l):
                 else:
                     print(f'out[{i}] += Rt[{n}] * {Et[ix,t] * Et[iy,u] * Et[iz,v]};')
  */
-template <int L> __device__ inline
-void _dot_Et(double *out, double *Rt, double ai)
+template <int L, typename Real = double> __device__ inline
+void _dot_Et(Real *out, Real *Rt, Real ai)
 {
-    double aa[L+1];
-    aa[0] = .5 / ai;
+    Real aa[L+1];
+    aa[0] = (Real).5 / ai;
 #pragma unroll
     for (int n = 1; n < L; n++) {
         aa[n] = aa[n-1] * aa[0];
@@ -198,8 +198,8 @@ void _dot_Et(double *out, double *Rt, double ai)
 // Dot the P-tensor of the aux basis (efg_phase-weighted auxvec, already cached
 // at "auxvec") into Rt at Hermite index i (out of nf3ij), producing the
 // ij-Cartesian component contribution of contract('ijP,P->ij', int3c2e, auxvec).
-template <int L> __device__ inline
-void _dot_aux(double& out, double *Rt, double *auxvec,
+template <int L, typename Real = double> __device__ inline
+void _dot_aux(Real& out, Real *Rt, Real *auxvec,
               const uint16_t *p1_ij, int nf3ij, int i, int nsp_per_block)
 {
     if constexpr (L == 0) {
@@ -342,9 +342,9 @@ void _dot_aux(double& out, double *Rt, double *auxvec,
     }
 }
 
-template <int LK, int RT_SIZE> __device__ inline
-void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
-                               int *shl_pair_offsets, uint32_t *bas_ij_idx,
+template <int LK, int RT_SIZE, typename Real = double> __device__ inline
+void unrolled_contract_int3c2e(RysIntEnvVars& envs, Real *vj_out, const Real *dm_in,
+                               double omega, int *shl_pair_offsets, uint32_t *bas_ij_idx,
                                int *pair_ij_loc, int *nsp_lookup)
 {
     setup_context();
@@ -359,7 +359,8 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
     DECLARE_SHARED(double, rk, [3]);
     DECLARE_SHARED(double, ak);
     DECLARE_SHARED(double, ck);
-    DYNAMIC_SHARED_PTR(double, shared_memory);
+    DYNAMIC_SHARED_PTR(char, shared_raw);
+    Real *shared_memory = reinterpret_cast<Real *>(shared_raw);
     constexpr int lk = LK;
     constexpr int nfk = (lk + 1) * (lk + 2) / 2;
     constexpr int nf3k = nfk * (lk + 3) / 3;
@@ -394,8 +395,8 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
     int sp_id = thread_id % nsp_per_block;
     int Rt_id = thread_id / nsp_per_block;
 
-    double *gamma_inc = shared_memory + sp_id;
-    double *Rt = shared_memory + (order+1) * nsp_per_block + sp_id;
+    Real *gamma_inc = shared_memory + sp_id;
+    Real *Rt = shared_memory + (order+1) * nsp_per_block + sp_id;
     const uint16_t *p1_ij = Rt2_kl_ij + Rt2_idx_offsets[lij*RT2_MAX+lk];
     const int8_t *efg_phase = c_Rt2_efg_phase + Rt2_idx_offsets[lk];
     for (int kp = 0; kp < kprim; ++kp) {
@@ -404,10 +405,10 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
             ck = env[bas[ksh*BAS_SLOTS+PTR_COEFF] + kp] * PI_FAC;
             ak = env[bas[ksh*BAS_SLOTS+PTR_EXP] + kp];
         }
-        double vj_xyz[nf3k];
+        Real vj_xyz[nf3k];
 #pragma unroll
         for (int n = 0; n < nf3k; ++n) {
-            vj_xyz[n] = 0;
+            vj_xyz[n] = (Real)0;
         }
         for (int pair_ij = shl_pair0+sp_id; pair_ij < shl_pair1+sp_id; pair_ij += nsp_per_block) {
             __syncthreads();
@@ -427,30 +428,30 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
             double xij = (ai * ri[0] + aj * rj[0]) / aij;
             double yij = (ai * ri[1] + aj * rj[1]) / aij;
             double zij = (ai * ri[2] + aj * rj[2]) / aij;
-            double xpq = xij - rk[0];
-            double ypq = yij - rk[1];
-            double zpq = zij - rk[2];
-            double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-            double theta = aij * ak / (aij + ak);
+            Real xpq = (Real)(xij - rk[0]);
+            Real ypq = (Real)(yij - rk[1]);
+            Real zpq = (Real)(zij - rk[2]);
+            Real rr = xpq*xpq + ypq*ypq + zpq*zpq;
+            Real theta = (Real)(aij * ak / (aij + ak));
             if (Rt_id == 0) {
-                double fac = ck/(aij*ak*sqrt(aij+ak));
+                Real fac = (Real)(ck/(aij*ak*sqrt(aij+ak)));
                 if (pair_ij >= shl_pair1) {
-                    fac = 0;
+                    fac = (Real)0;
                 }
-                boys_fn(gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
+                boys_fn(gamma_inc, theta, rr, omega, fac, order, 0, nsp_per_block);
                 Rt[0] = gamma_inc[order*nsp_per_block];
                 if (order >= 1) {
-                    double _Rt_0 = Rt[0];
+                    Real _Rt_0 = Rt[0];
                     Rt[1*nsp_per_block] = zpq * _Rt_0;
                     Rt[2*nsp_per_block] = ypq * _Rt_0;
                     Rt[3*nsp_per_block] = xpq * _Rt_0;
                     Rt[0] = gamma_inc[(order-1)*nsp_per_block];
                 }
                 if (order >= 2) {
-                    double _Rt_0 = Rt[0];
-                    double _Rt_1 = Rt[1*nsp_per_block];
-                    double _Rt_2 = Rt[2*nsp_per_block];
-                    double _Rt_3 = Rt[3*nsp_per_block];
+                    Real _Rt_0 = Rt[0];
+                    Real _Rt_1 = Rt[1*nsp_per_block];
+                    Real _Rt_2 = Rt[2*nsp_per_block];
+                    Real _Rt_3 = Rt[3*nsp_per_block];
                     Rt[1*nsp_per_block] = zpq * _Rt_0;
                     Rt[2*nsp_per_block] = zpq * _Rt_1 + _Rt_0;
                     Rt[3*nsp_per_block] = ypq * _Rt_0;
@@ -463,25 +464,25 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
                     Rt[0] = gamma_inc[(order-2)*nsp_per_block];
                 }
                 if (order >= 3) {
-                    double _Rt_0 = Rt[0];
-                    double _Rt_1 = Rt[1*nsp_per_block];
-                    double _Rt_2 = Rt[2*nsp_per_block];
-                    double _Rt_3 = Rt[3*nsp_per_block];
-                    double _Rt_4 = Rt[4*nsp_per_block];
-                    double _Rt_5 = Rt[5*nsp_per_block];
-                    double _Rt_6 = Rt[6*nsp_per_block];
-                    double _Rt_7 = Rt[7*nsp_per_block];
-                    double _Rt_8 = Rt[8*nsp_per_block];
-                    double _Rt_9 = Rt[9*nsp_per_block];
+                    Real _Rt_0 = Rt[0];
+                    Real _Rt_1 = Rt[1*nsp_per_block];
+                    Real _Rt_2 = Rt[2*nsp_per_block];
+                    Real _Rt_3 = Rt[3*nsp_per_block];
+                    Real _Rt_4 = Rt[4*nsp_per_block];
+                    Real _Rt_5 = Rt[5*nsp_per_block];
+                    Real _Rt_6 = Rt[6*nsp_per_block];
+                    Real _Rt_7 = Rt[7*nsp_per_block];
+                    Real _Rt_8 = Rt[8*nsp_per_block];
+                    Real _Rt_9 = Rt[9*nsp_per_block];
                     Rt[1 *nsp_per_block] = zpq * _Rt_0;
                     Rt[2 *nsp_per_block] = zpq * _Rt_1 + _Rt_0;
-                    Rt[3 *nsp_per_block] = zpq * _Rt_2 + _Rt_1 * 2;
+                    Rt[3 *nsp_per_block] = zpq * _Rt_2 + _Rt_1 * (Real)2;
                     Rt[4 *nsp_per_block] = ypq * _Rt_0;
                     Rt[5 *nsp_per_block] = ypq * _Rt_1;
                     Rt[6 *nsp_per_block] = ypq * _Rt_2;
                     Rt[7 *nsp_per_block] = ypq * _Rt_3 + _Rt_0;
                     Rt[8 *nsp_per_block] = ypq * _Rt_4 + _Rt_1;
-                    Rt[9 *nsp_per_block] = ypq * _Rt_5 + _Rt_3 * 2;
+                    Rt[9 *nsp_per_block] = ypq * _Rt_5 + _Rt_3 * (Real)2;
                     Rt[10*nsp_per_block] = xpq * _Rt_0;
                     Rt[11*nsp_per_block] = xpq * _Rt_1;
                     Rt[12*nsp_per_block] = xpq * _Rt_2;
@@ -491,13 +492,13 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
                     Rt[16*nsp_per_block] = xpq * _Rt_6 + _Rt_0;
                     Rt[17*nsp_per_block] = xpq * _Rt_7 + _Rt_1;
                     Rt[18*nsp_per_block] = xpq * _Rt_8 + _Rt_3;
-                    Rt[19*nsp_per_block] = xpq * _Rt_9 + _Rt_6 * 2;
+                    Rt[19*nsp_per_block] = xpq * _Rt_9 + _Rt_6 * (Real)2;
                     Rt[0] = gamma_inc[(order-3)*nsp_per_block];
                 }
             }
             for (int n = 4; n <= order; ++n) {
                 __syncthreads();
-                iter_Rt_n<RT_SIZE>(Rt, xpq, ypq, zpq, n, nsp_per_block, Rt_id, Rt_stride);
+                iter_Rt_n<RT_SIZE, Real>(Rt, xpq, ypq, zpq, n, nsp_per_block, Rt_id, Rt_stride);
                 if (Rt_id == 0) {
                     Rt[0] = gamma_inc[(order-n)*nsp_per_block];
                 }
@@ -506,13 +507,13 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
 
             if (pair_ij < shl_pair1) {
                 int ij_loc0 = pair_ij_loc[pair_ij];
-                double *dm = jk.dm + ij_loc0;
+                const Real *dm = dm_in + ij_loc0;
                 for (int i = Rt_id; i < nf3ij; i += Rt_stride) {
-                    double dm_ij = dm[i];
+                    Real dm_ij = dm[i];
 #pragma unroll
                     for (int k = 0; k < nf3k; k++) {
                         int off = k * nf3ij;
-                        double s = Rt[p1_ij[off+i]*nsp_per_block];
+                        Real s = Rt[p1_ij[off+i]*nsp_per_block];
                         vj_xyz[k] += s * dm_ij;
                     }
                 }
@@ -520,12 +521,12 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
         }
 #pragma unroll
         for (int k = 0; k < nf3k; k++) {
-            vj_xyz[k] *= efg_phase[k];
+            vj_xyz[k] *= (Real)efg_phase[k];
         }
 
         __syncthreads();
-        double vj_aux[nfk];
-        _dot_Et<LK>(vj_aux, vj_xyz, ak);
+        Real vj_aux[nfk];
+        _dot_Et<LK, Real>(vj_aux, vj_xyz, (Real)ak);
         int *ao_loc = envs.ao_loc;
         int k0 = ao_loc[ksh] - ao_loc[envs.nbas];
         int lane = thread_id % WARP_SIZE;
@@ -533,7 +534,13 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
         constexpr int nwarps = THREADS / WARP_SIZE;  // 8 on wave32, 4 on wave64
 #pragma unroll
         for (int k = 0; k < nfk; k++) {
-            double val = vj_aux[k];
+            Real val = vj_aux[k];
+#ifdef USE_SYCL
+            val = sycl::reduce_over_group(item.get_group(), val, sycl::plus<Real>());
+            if (thread_id == 0) {
+                atomicAdd(vj_out+k0+k, val);
+            }
+#else
             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
                 val += __shfl_down_sync(WARP_FULL_MASK, val, offset, WARP_SIZE);
             }
@@ -549,10 +556,11 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
                     val += __shfl_down_sync(mask, val, offset, nwarps);
                 }
                 if (thread_id == 0) {
-                    atomicAdd(jk.vj+k0+k, val);
+                    atomicAdd(vj_out+k0+k, val);
                 }
             }
             __syncthreads();
+#endif
         }
     }
 }
@@ -566,22 +574,22 @@ void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
     int ksh = gridDim_x - blockIdx_x - 1 + envs.nbas;
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
     switch (lk) {
-    case 0: unrolled_contract_int3c2e<0,42>(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 1: unrolled_contract_int3c2e<1,42>(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 2: unrolled_contract_int3c2e<2,42>(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 3: unrolled_contract_int3c2e<3,42>(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 4: unrolled_contract_int3c2e<4,42>(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 5: unrolled_contract_int3c2e<5,42>(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 6: unrolled_contract_int3c2e<6,30>(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 0: unrolled_contract_int3c2e<0,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 1: unrolled_contract_int3c2e<1,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 2: unrolled_contract_int3c2e<2,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 3: unrolled_contract_int3c2e<3,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 4: unrolled_contract_int3c2e<4,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 5: unrolled_contract_int3c2e<5,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 6: unrolled_contract_int3c2e<6,30,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
     }
 }
 
 // IJ_SIZE bounds the number of (Rt_id-strided) ij Hermite components handled
 // by a single thread; picked per LK to match the nsp_per_block/Rt_stride
 // combinations produced by the host-side sizing formula in j_engine_3c2e.py.
-template <int LK, int IJ_SIZE, int RT_SIZE> __device__ inline
-void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
-                            int *shl_pair_offsets, int *ksh_offsets,
+template <int LK, int IJ_SIZE, int RT_SIZE, int LIJ_SHIFT = 0, typename Real = double> __device__ inline
+void unroll_contract_auxvec(RysIntEnvVars& envs, Real *vj_out, const Real *auxvec,
+                            double omega, int *shl_pair_offsets, int *ksh_offsets,
                             uint32_t *bas_ij_idx, int *pair_ij_loc,
                             int *aux_loc, int *nsp_lookup)
 {
@@ -595,7 +603,8 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
     DECLARE_SHARED(int, nf3ij);
     DECLARE_SHARED(int, nsp_per_block);
     DECLARE_SHARED(int, Rt_stride);
-    DYNAMIC_SHARED_PTR(double, shared_memory);
+    DYNAMIC_SHARED_PTR(char, shared_raw);
+    Real *shared_memory = reinterpret_cast<Real *>(shared_raw);
     constexpr int lk = LK;
     constexpr int nfk = (lk + 1) * (lk + 2) / 2;
     constexpr int nf3k = nfk * (lk + 3) / 3;
@@ -616,7 +625,7 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
     int jsh0 = bas_ij0 % envs.nbas;
     int li = bas[ANG_OF + ish0*BAS_SLOTS];
     int lj = bas[ANG_OF + jsh0*BAS_SLOTS];
-    int lij = li + lj;
+    int lij = li + lj + LIJ_SHIFT;
     if (thread_id == 0) {
         order = lij + lk;
         nf3ij = (lij+1)*(lij+2)*(lij+3) / 6;
@@ -626,18 +635,17 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
     __syncthreads();
     int sp_id = thread_id % nsp_per_block;
     int Rt_id = thread_id / nsp_per_block;
-    double *auxvec_cache = shared_memory;
-    double *gamma_inc = auxvec_cache + nf3k + sp_id;
-    double *Rt = gamma_inc + (order+1) * nsp_per_block;
+    Real *auxvec_cache = shared_memory;
+    Real *gamma_inc = auxvec_cache + nf3k + sp_id;
+    Real *Rt = gamma_inc + (order+1) * nsp_per_block;
     const uint16_t *p1_ij = Rt2_kl_ij + Rt2_idx_offsets[lij*RT2_MAX+lk];
     const int8_t *efg_phase = c_Rt2_efg_phase + Rt2_idx_offsets[lk];
-    double *auxvec = jk.dm;
 
     for (int pair_ij = shl_pair0+sp_id; pair_ij < shl_pair1+sp_id; pair_ij += nsp_per_block) {
-        double vj_xyz[IJ_SIZE];
+        Real vj_xyz[IJ_SIZE];
 #pragma unroll
         for (int n = 0; n < IJ_SIZE; ++n) {
-            vj_xyz[n] = 0;
+            vj_xyz[n] = (Real)0;
         }
         int bas_ij;
         if (pair_ij < shl_pair1) {
@@ -660,26 +668,238 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
             __syncthreads();
             int k_loc0 = aux_loc[ksh - envs.nbas];
             if (thread_id < nf3k) {
-                auxvec_cache[thread_id] = efg_phase[thread_id] *
+                auxvec_cache[thread_id] = (Real)efg_phase[thread_id] *
                     auxvec[k_loc0+thread_id];
+            }
+            double *rk = env + bas[ksh*BAS_SLOTS+PTR_BAS_COORD];
+            Real xpq = (Real)(xij - rk[0]);
+            Real ypq = (Real)(yij - rk[1]);
+            Real zpq = (Real)(zij - rk[2]);
+            Real rr = xpq*xpq + ypq*ypq + zpq*zpq;
+            int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
+            double ak = env[expk];
+            Real theta = (Real)(aij * ak / (aij + ak));
+            if (Rt_id == 0) {
+                Real fac = (Real)(PI_FAC/(aij*ak*sqrt(aij+ak)));
+                if (pair_ij >= shl_pair1) {
+                    fac = (Real)0;
+                }
+                boys_fn(gamma_inc, theta, rr, omega, fac, order, 0, nsp_per_block);
+                Rt[0] = gamma_inc[order*nsp_per_block];
+                if (order >= 1) {
+                    Real _Rt_0 = Rt[0];
+                    Rt[1*nsp_per_block] = zpq * _Rt_0;
+                    Rt[2*nsp_per_block] = ypq * _Rt_0;
+                    Rt[3*nsp_per_block] = xpq * _Rt_0;
+                    Rt[0] = gamma_inc[(order-1)*nsp_per_block];
+                }
+                if (order >= 2) {
+                    Real _Rt_0 = Rt[0];
+                    Real _Rt_1 = Rt[1*nsp_per_block];
+                    Real _Rt_2 = Rt[2*nsp_per_block];
+                    Real _Rt_3 = Rt[3*nsp_per_block];
+                    Rt[1*nsp_per_block] = zpq * _Rt_0;
+                    Rt[2*nsp_per_block] = zpq * _Rt_1 + _Rt_0;
+                    Rt[3*nsp_per_block] = ypq * _Rt_0;
+                    Rt[4*nsp_per_block] = ypq * _Rt_1;
+                    Rt[5*nsp_per_block] = ypq * _Rt_2 + _Rt_0;
+                    Rt[6*nsp_per_block] = xpq * _Rt_0;
+                    Rt[7*nsp_per_block] = xpq * _Rt_1;
+                    Rt[8*nsp_per_block] = xpq * _Rt_2;
+                    Rt[9*nsp_per_block] = xpq * _Rt_3 + _Rt_0;
+                    Rt[0] = gamma_inc[(order-2)*nsp_per_block];
+                }
+                if (order >= 3) {
+                    Real _Rt_0 = Rt[0];
+                    Real _Rt_1 = Rt[1*nsp_per_block];
+                    Real _Rt_2 = Rt[2*nsp_per_block];
+                    Real _Rt_3 = Rt[3*nsp_per_block];
+                    Real _Rt_4 = Rt[4*nsp_per_block];
+                    Real _Rt_5 = Rt[5*nsp_per_block];
+                    Real _Rt_6 = Rt[6*nsp_per_block];
+                    Real _Rt_7 = Rt[7*nsp_per_block];
+                    Real _Rt_8 = Rt[8*nsp_per_block];
+                    Real _Rt_9 = Rt[9*nsp_per_block];
+                    Rt[1 *nsp_per_block] = zpq * _Rt_0;
+                    Rt[2 *nsp_per_block] = zpq * _Rt_1 + _Rt_0;
+                    Rt[3 *nsp_per_block] = zpq * _Rt_2 + _Rt_1 * (Real)2;
+                    Rt[4 *nsp_per_block] = ypq * _Rt_0;
+                    Rt[5 *nsp_per_block] = ypq * _Rt_1;
+                    Rt[6 *nsp_per_block] = ypq * _Rt_2;
+                    Rt[7 *nsp_per_block] = ypq * _Rt_3 + _Rt_0;
+                    Rt[8 *nsp_per_block] = ypq * _Rt_4 + _Rt_1;
+                    Rt[9 *nsp_per_block] = ypq * _Rt_5 + _Rt_3 * (Real)2;
+                    Rt[10*nsp_per_block] = xpq * _Rt_0;
+                    Rt[11*nsp_per_block] = xpq * _Rt_1;
+                    Rt[12*nsp_per_block] = xpq * _Rt_2;
+                    Rt[13*nsp_per_block] = xpq * _Rt_3;
+                    Rt[14*nsp_per_block] = xpq * _Rt_4;
+                    Rt[15*nsp_per_block] = xpq * _Rt_5;
+                    Rt[16*nsp_per_block] = xpq * _Rt_6 + _Rt_0;
+                    Rt[17*nsp_per_block] = xpq * _Rt_7 + _Rt_1;
+                    Rt[18*nsp_per_block] = xpq * _Rt_8 + _Rt_3;
+                    Rt[19*nsp_per_block] = xpq * _Rt_9 + _Rt_6 * (Real)2;
+                    Rt[0] = gamma_inc[(order-3)*nsp_per_block];
+                }
+            }
+            for (int n = 4; n <= order; ++n) {
+                __syncthreads();
+                iter_Rt_n<RT_SIZE, Real>(Rt, xpq, ypq, zpq, n, nsp_per_block, Rt_id, Rt_stride);
+                if (Rt_id == 0) {
+                    Rt[0] = gamma_inc[(order-n)*nsp_per_block];
+                }
+            }
+            __syncthreads();
+
+            if (pair_ij < shl_pair1) {
+#pragma unroll
+                for (int n = 0, i = Rt_id; n < IJ_SIZE; ++n, i += Rt_stride) {
+                    if (i >= nf3ij) break;
+                    _dot_aux<LK, Real>(vj_xyz[n], Rt, auxvec_cache, p1_ij, nf3ij, i,
+                                       nsp_per_block);
+                }
+            }
+        }
+
+        if (pair_ij < shl_pair1) {
+            int ij_loc0 = pair_ij_loc[pair_ij];
+#pragma unroll
+            for (int n = 0, i = Rt_id; n < IJ_SIZE; ++n, i += Rt_stride) {
+                if (i >= nf3ij) break;
+                atomicAdd(vj_out+ij_loc0+i, vj_xyz[n]);
+            }
+        }
+    }
+}
+
+__global__ static
+void contract_auxvec_kernel(RysIntEnvVars envs, JKMatrix jk,
+                            int *shl_pair_offsets, int *ksh_offsets,
+                            uint32_t *bas_ij_idx, int *pair_ij_loc,
+                            int *aux_loc, int *nsp_lookup)
+{
+    setup_context();
+    int ksh_block_id = gridDim_y - blockIdx_y - 1;
+    int ksh = ksh_offsets[ksh_block_id];
+    int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
+    switch (lk) {
+    case 0: unroll_contract_auxvec<0,35,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    case 1: unroll_contract_auxvec<1,21,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    case 2: unroll_contract_auxvec<2,15,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    case 3: unroll_contract_auxvec<3,11,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    case 4: unroll_contract_auxvec<4, 8,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    case 5: unroll_contract_auxvec<5, 8,21,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    case 6: unroll_contract_auxvec<6, 8,21,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    }
+}
+
+static DEVICE_CONST int c_tuv_unshift_off[9] = {0,4,14,34,69,125,209,329,494};
+static DEVICE_CONST uint8_t c_tuv_unshift_x[494] = {255,255,255,0,255,255,255,255,255,255,0,1,2,3,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119};
+static DEVICE_CONST uint8_t c_tuv_unshift_y[494] = {255,255,0,255,255,255,255,0,1,2,255,255,3,255,255,255,255,255,0,1,2,3,4,5,255,255,255,6,7,8,255,255,9,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,255,255,255,255,10,11,12,13,14,15,255,255,255,16,17,18,255,255,19,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255,255,255,255,255,15,16,17,18,19,20,21,22,23,24,255,255,255,255,25,26,27,28,29,30,255,255,255,31,32,33,255,255,34,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,255,255,255,255,255,255,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,255,255,255,255,255,36,37,38,39,40,41,42,43,44,45,255,255,255,255,46,47,48,49,50,51,255,255,255,52,53,54,255,255,55,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,255,255,255,255,255,255,255,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,255,255,255,255,255,255,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,255,255,255,255,255,64,65,66,67,68,69,70,71,72,73,255,255,255,255,74,75,76,77,78,79,255,255,255,80,81,82,255,255,83,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,255,255,255,255,255,255,255,255,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,255,255,255,255,255,255,255,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,255,255,255,255,255,255,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,255,255,255,255,255,100,101,102,103,104,105,106,107,108,109,255,255,255,255,110,111,112,113,114,115,255,255,255,116,117,118,255,255,119,255};
+static DEVICE_CONST uint8_t c_tuv_unshift_z[494] = {255,0,255,255,255,0,1,255,2,255,255,3,255,255,255,0,1,2,255,3,4,255,5,255,255,6,7,255,8,255,255,9,255,255,255,0,1,2,3,255,4,5,6,255,7,8,255,9,255,255,10,11,12,255,13,14,255,15,255,255,16,17,255,18,255,255,19,255,255,255,0,1,2,3,4,255,5,6,7,8,255,9,10,11,255,12,13,255,14,255,255,15,16,17,18,255,19,20,21,255,22,23,255,24,255,255,25,26,27,255,28,29,255,30,255,255,31,32,255,33,255,255,34,255,255,255,0,1,2,3,4,5,255,6,7,8,9,10,255,11,12,13,14,255,15,16,17,255,18,19,255,20,255,255,21,22,23,24,25,255,26,27,28,29,255,30,31,32,255,33,34,255,35,255,255,36,37,38,39,255,40,41,42,255,43,44,255,45,255,255,46,47,48,255,49,50,255,51,255,255,52,53,255,54,255,255,55,255,255,255,0,1,2,3,4,5,6,255,7,8,9,10,11,12,255,13,14,15,16,17,255,18,19,20,21,255,22,23,24,255,25,26,255,27,255,255,28,29,30,31,32,33,255,34,35,36,37,38,255,39,40,41,42,255,43,44,45,255,46,47,255,48,255,255,49,50,51,52,53,255,54,55,56,57,255,58,59,60,255,61,62,255,63,255,255,64,65,66,67,255,68,69,70,255,71,72,255,73,255,255,74,75,76,255,77,78,255,79,255,255,80,81,255,82,255,255,83,255,255,255,0,1,2,3,4,5,6,7,255,8,9,10,11,12,13,14,255,15,16,17,18,19,20,255,21,22,23,24,25,255,26,27,28,29,255,30,31,32,255,33,34,255,35,255,255,36,37,38,39,40,41,42,255,43,44,45,46,47,48,255,49,50,51,52,53,255,54,55,56,57,255,58,59,60,255,61,62,255,63,255,255,64,65,66,67,68,69,255,70,71,72,73,74,255,75,76,77,78,255,79,80,81,255,82,83,255,84,255,255,85,86,87,88,89,255,90,91,92,93,255,94,95,96,255,97,98,255,99,255,255,100,101,102,103,255,104,105,106,255,107,108,255,109,255,255,110,111,112,255,113,114,255,115,255,255,116,117,255,118,255,255,119,255,255};
+
+// Single-pass fused MD gradient kernel: computes BOTH vj_xyz_p1 (for ej_i/ej_j)
+// AND ej_aux (for auxiliary basis gradient) from ONE Rt evaluation per (pair_ij, ksh)!
+template <int LK, int IJ_SIZE, int RT_SIZE> __device__ inline
+void unroll_contract_auxvec_p1_fused(RysIntEnvVars& envs, double *vj_out, double *ej_aux,
+                                     const double *dm_xyz, const double *auxvec, double omega,
+                                     int *shl_pair_offsets, int *ksh_offsets,
+                                     uint32_t *bas_ij_idx, int *pair_ij_loc0,
+                                     int *pair_ij_loc1, int *aux_loc, int *nsp_lookup)
+{
+    setup_context();
+
+    DECLARE_SHARED(int, shl_pair0);
+    DECLARE_SHARED(int, shl_pair1);
+    DECLARE_SHARED(int, ksh0);
+    DECLARE_SHARED(int, ksh1);
+    DECLARE_SHARED(int, order);
+    DECLARE_SHARED(int, nf3ij1);
+    DECLARE_SHARED(int, nsp_per_block);
+    DECLARE_SHARED(int, Rt_stride);
+    DECLARE_SHARED(double, red_buf, [24]);
+    DYNAMIC_SHARED_PTR(char, shared_raw);
+    double *shared_memory = reinterpret_cast<double *>(shared_raw);
+    constexpr int lk = LK;
+    constexpr int nfk = (lk + 1) * (lk + 2) / 2;
+    constexpr int nf3k = nfk * (lk + 3) / 3;
+    constexpr int nwarps = THREADS / WARP_SIZE;
+    int sp_block_id = gridDim_x - blockIdx_x - 1;
+    int ksh_block_id = gridDim_y - blockIdx_y - 1;
+    int thread_id = threadIdx_x;
+    int lane = thread_id % WARP_SIZE;
+    int wid  = thread_id / WARP_SIZE;
+    int *bas = envs.bas;
+    double *env = envs.env;
+    if (thread_id == 0) {
+        ksh0 = ksh_offsets[ksh_block_id];
+        ksh1 = ksh_offsets[ksh_block_id+1];
+        shl_pair0 = shl_pair_offsets[sp_block_id];
+        shl_pair1 = shl_pair_offsets[sp_block_id+1];
+    }
+    __syncthreads();
+    int bas_ij0 = bas_ij_idx[shl_pair0];
+    int ish0 = bas_ij0 / envs.nbas;
+    int jsh0 = bas_ij0 % envs.nbas;
+    int li = bas[ANG_OF + ish0*BAS_SLOTS];
+    int lj = bas[ANG_OF + jsh0*BAS_SLOTS];
+    int lij0 = li + lj;
+    int lij1 = lij0 + 1;
+    if (thread_id == 0) {
+        order = lij1 + lk;
+        nf3ij1 = (lij1+1)*(lij1+2)*(lij1+3) / 6;
+        nsp_per_block = nsp_lookup[lij1*(L_AUX_MAX+1)+lk];
+        Rt_stride = blockDim_x / nsp_per_block;
+    }
+    __syncthreads();
+    int sp_id = thread_id % nsp_per_block;
+    int Rt_id = thread_id / nsp_per_block;
+    double *auxvec_cache = shared_memory;
+    double *gamma_inc = auxvec_cache + nf3k + sp_id;
+    double *Rt = gamma_inc + (order+1) * nsp_per_block;
+    const uint16_t *p1_ij = Rt2_kl_ij + Rt2_idx_offsets[lij1*RT2_MAX+lk];
+    const int8_t *efg_phase = c_Rt2_efg_phase + Rt2_idx_offsets[lk];
+    int uoff = c_tuv_unshift_off[lij0];
+    const uint8_t *ux_tab = c_tuv_unshift_x + uoff;
+    const uint8_t *uy_tab = c_tuv_unshift_y + uoff;
+    const uint8_t *uz_tab = c_tuv_unshift_z + uoff;
+
+    for (int pair_ij = shl_pair0+sp_id; pair_ij < shl_pair1+sp_id; pair_ij += nsp_per_block) {
+        double vj_xyz[IJ_SIZE];
+#pragma unroll
+        for (int n = 0; n < IJ_SIZE; ++n) {
+            vj_xyz[n] = 0.0;
+        }
+        int valid_pair = (pair_ij < shl_pair1);
+        int bas_ij = valid_pair ? bas_ij_idx[pair_ij] : bas_ij_idx[shl_pair0];
+        int ish = bas_ij / envs.nbas;
+        int jsh = bas_ij % envs.nbas;
+        double ai = env[bas[ish*BAS_SLOTS+PTR_EXP]];
+        double aj = env[bas[jsh*BAS_SLOTS+PTR_EXP]];
+        double *ri = env + bas[ish*BAS_SLOTS+PTR_BAS_COORD];
+        double *rj = env + bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
+        double aij = ai + aj;
+        double xij = (ai * ri[0] + aj * rj[0]) / aij;
+        double yij = (ai * ri[1] + aj * rj[1]) / aij;
+        double zij = (ai * ri[2] + aj * rj[2]) / aij;
+        const double *dm_p = (ej_aux != NULL && valid_pair) ? (dm_xyz + pair_ij_loc0[pair_ij]) : NULL;
+
+        for (int ksh = ksh0; ksh < ksh1; ++ksh) {
+            __syncthreads();
+            int k_loc0 = aux_loc[ksh - envs.nbas];
+            if (thread_id < nf3k) {
+                auxvec_cache[thread_id] = efg_phase[thread_id] * auxvec[k_loc0+thread_id];
             }
             double *rk = env + bas[ksh*BAS_SLOTS+PTR_BAS_COORD];
             double xpq = xij - rk[0];
             double ypq = yij - rk[1];
             double zpq = zij - rk[2];
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-            int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
-            double ak = env[expk];
+            double ak = env[bas[ksh*BAS_SLOTS+PTR_EXP]];
             double theta = aij * ak / (aij + ak);
             if (Rt_id == 0) {
-                // auxvec is already scaled by the aux contraction coefficient
-                // via the host-side Et_dot_auxvec pre-processing step, so only
-                // the geometric prefactor is needed here.
-                double fac = PI_FAC/(aij*ak*sqrt(aij+ak));
-                if (pair_ij >= shl_pair1) {
-                    fac = 0;
-                }
-                boys_fn(gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
+                double fac = valid_pair ? (PI_FAC/(aij*ak*sqrt(aij+ak))) : 0.0;
+                boys_fn(gamma_inc, theta, rr, omega, fac, order, 0, nsp_per_block);
                 Rt[0] = gamma_inc[order*nsp_per_block];
                 if (order >= 1) {
                     double _Rt_0 = Rt[0];
@@ -739,56 +959,133 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
             }
             for (int n = 4; n <= order; ++n) {
                 __syncthreads();
-                iter_Rt_n<RT_SIZE>(Rt, xpq, ypq, zpq, n, nsp_per_block, Rt_id, Rt_stride);
+                iter_Rt_n<RT_SIZE, double>(Rt, xpq, ypq, zpq, n, nsp_per_block, Rt_id, Rt_stride);
                 if (Rt_id == 0) {
                     Rt[0] = gamma_inc[(order-n)*nsp_per_block];
                 }
             }
             __syncthreads();
 
-            if (pair_ij < shl_pair1) {
+            double gx = 0.0, gy = 0.0, gz = 0.0;
+            if (valid_pair) {
 #pragma unroll
                 for (int n = 0, i = Rt_id; n < IJ_SIZE; ++n, i += Rt_stride) {
-                    if (i >= nf3ij) break;
-                    _dot_aux<LK>(vj_xyz[n], Rt, auxvec_cache, p1_ij, nf3ij, i,
-                                 nsp_per_block);
+                    if (i >= nf3ij1) break;
+                    double vk = 0.0;
+                    _dot_aux<LK, double>(vk, Rt, auxvec_cache, p1_ij, nf3ij1, i, nsp_per_block);
+                    vj_xyz[n] += vk;
+                    if (dm_p != NULL) {
+                        uint8_t ux = ux_tab[i];
+                        uint8_t uy = uy_tab[i];
+                        uint8_t uz = uz_tab[i];
+                        if (ux != 255) gx -= dm_p[ux] * vk;
+                        if (uy != 255) gy -= dm_p[uy] * vk;
+                        if (uz != 255) gz -= dm_p[uz] * vk;
+                    }
                 }
+            }
+            if (ej_aux != NULL) {
+#ifdef USE_SYCL
+                double vx = sycl::reduce_over_group(item.get_group(), gx, sycl::plus<double>());
+                double vy = sycl::reduce_over_group(item.get_group(), gy, sycl::plus<double>());
+                double vz = sycl::reduce_over_group(item.get_group(), gz, sycl::plus<double>());
+                if (thread_id == 0) {
+                    int ka = bas[ksh*BAS_SLOTS+ATOM_OF] - envs.natm;
+                    atomicAdd(ej_aux + ka*3 + 0, vx);
+                    atomicAdd(ej_aux + ka*3 + 1, vy);
+                    atomicAdd(ej_aux + ka*3 + 2, vz);
+                }
+#else
+                for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+                    gx += __shfl_down_sync(WARP_FULL_MASK, gx, offset, WARP_SIZE);
+                    gy += __shfl_down_sync(WARP_FULL_MASK, gy, offset, WARP_SIZE);
+                    gz += __shfl_down_sync(WARP_FULL_MASK, gz, offset, WARP_SIZE);
+                }
+                if (lane == 0) {
+                    red_buf[wid] = gx;
+                    red_buf[8 + wid] = gy;
+                    red_buf[16 + wid] = gz;
+                }
+                __syncthreads();
+                if (thread_id < nwarps) {
+                    double vx = red_buf[thread_id];
+                    double vy = red_buf[8 + thread_id];
+                    double vz = red_buf[16 + thread_id];
+                    constexpr unsigned int mask = (1u << nwarps) - 1;
+                    for (int offset = nwarps/2; offset > 0; offset >>= 1) {
+                        vx += __shfl_down_sync(mask, vx, offset, nwarps);
+                        vy += __shfl_down_sync(mask, vy, offset, nwarps);
+                        vz += __shfl_down_sync(mask, vz, offset, nwarps);
+                    }
+                    if (thread_id == 0) {
+                        int ka = bas[ksh*BAS_SLOTS+ATOM_OF] - envs.natm;
+                        atomicAdd(ej_aux + ka*3 + 0, vx);
+                        atomicAdd(ej_aux + ka*3 + 1, vy);
+                        atomicAdd(ej_aux + ka*3 + 2, vz);
+                    }
+                }
+#endif
             }
         }
 
-        if (pair_ij < shl_pair1) {
-            int ij_loc0 = pair_ij_loc[pair_ij];
+        if (valid_pair) {
+            int ij_loc0 = pair_ij_loc1[pair_ij];
 #pragma unroll
             for (int n = 0, i = Rt_id; n < IJ_SIZE; ++n, i += Rt_stride) {
-                if (i >= nf3ij) break;
-                atomicAdd(jk.vj+ij_loc0+i, vj_xyz[n]);
+                if (i >= nf3ij1) break;
+                atomicAdd(vj_out+ij_loc0+i, vj_xyz[n]);
             }
         }
     }
 }
 
 __global__ static
-void contract_auxvec_kernel(RysIntEnvVars envs, JKMatrix jk,
-                            int *shl_pair_offsets, int *ksh_offsets,
-                            uint32_t *bas_ij_idx, int *pair_ij_loc,
-                            int *aux_loc, int *nsp_lookup)
+void contract_auxvec_p1_fused_kernel(RysIntEnvVars envs, double *vj_out, double *ej_aux,
+                                     const double *dm_xyz, const double *auxvec, double omega,
+                                     int *shl_pair_offsets, int *ksh_offsets,
+                                     uint32_t *bas_ij_idx, int *pair_ij_loc0,
+                                     int *pair_ij_loc1, int *aux_loc, int *nsp_lookup)
 {
     setup_context();
     int ksh_block_id = gridDim_y - blockIdx_y - 1;
     int ksh = ksh_offsets[ksh_block_id];
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
     switch (lk) {
-    case 0: unroll_contract_auxvec<0,35,35>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
-    case 1: unroll_contract_auxvec<1,21,35>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
-    case 2: unroll_contract_auxvec<2,15,35>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
-    case 3: unroll_contract_auxvec<3,11,35>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
-    case 4: unroll_contract_auxvec<4, 8,35>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
-    case 5: unroll_contract_auxvec<5, 8,21>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
-    case 6: unroll_contract_auxvec<6, 8,21>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
+    case 0: unroll_contract_auxvec_p1_fused<0,35,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
+    case 1: unroll_contract_auxvec_p1_fused<1,21,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
+    case 2: unroll_contract_auxvec_p1_fused<2,15,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
+    case 3: unroll_contract_auxvec_p1_fused<3,11,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
+    case 4: unroll_contract_auxvec_p1_fused<4, 8,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
+    case 5: unroll_contract_auxvec_p1_fused<5, 8,21>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
+    case 6: unroll_contract_auxvec_p1_fused<6, 8,21>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
     }
 }
 
 extern "C" {
+int contract_int3c2e_auxvec_p1_fused(double *vj, double *ej_aux,
+                                     const double *dm_xyz, const double *auxvec,
+                                     RysIntEnvVars *envs, int shm_size,
+                                     int nbatches_shl_pair, int nbatches_ksh,
+                                     int *shl_pair_offsets, int *ksh_offsets,
+                                     uint32_t *bas_ij_idx, int *pair_ij_loc0,
+                                     int *pair_ij_loc1, int *aux_loc,
+                                     int *nsp_lookup, double omega, cudaStream_t stream)
+{
+    cudaFuncSetAttribute(contract_auxvec_p1_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
+    auto threads = make_block(THREADS, 1);
+    auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
+    LAUNCH_KERNEL(contract_auxvec_p1_fused_kernel, blocks, threads, shm_size, stream,
+                  *envs, vj, ej_aux, dm_xyz, auxvec, omega,
+                  shl_pair_offsets, ksh_offsets, bas_ij_idx,
+                  pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in contract_int3c2e_auxvec_p1_fused, error message = %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
 // contract('ijP,ji->P', int3c2e, dm)
 int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int naux,
                         RysIntEnvVars *envs, int shm_size,

@@ -483,7 +483,180 @@ void aux_to_Rt_kernel(double *out, double *aux, RysIntEnvVars envs,
     }
 }
 
+#define Ex1_at(i,j,t)   Ex[(i)*6+(j)+(t)*36]
+#define Ey1_at(i,j,t)   Ey[(i)*6+(j)+(t)*36]
+#define Ez1_at(i,j,t)   Ez[(i)*6+(j)+(t)*36]
+
+__global__ static
+void vj_xyz_to_ej_kernel(double *ej, double *dm, double *vj_xyz_p1,
+                         RysIntEnvVars envs, uint32_t *bas_ij_idx,
+                         int *pair_loc_p1, int npairs, int *ao_loc)
+{
+    setup_context();
+    int pair_ij = global_x;
+    if (pair_ij >= npairs) {
+        return;
+    }
+    double *env = envs.env;
+    int *bas = envs.bas;
+    int nbas = envs.nbas;
+    uint32_t bas_ij = bas_ij_idx[pair_ij];
+    int ish = bas_ij / nbas;
+    int jsh = bas_ij % nbas;
+    int li = bas[ish*BAS_SLOTS+ANG_OF];
+    int lj = bas[jsh*BAS_SLOTS+ANG_OF];
+    int ia = bas[ish*BAS_SLOTS+ATOM_OF];
+    int ja = bas[jsh*BAS_SLOTS+ATOM_OF];
+    int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
+    int rj = bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
+    double ai = env[bas[ish*BAS_SLOTS+PTR_EXP]];
+    double aj = env[bas[jsh*BAS_SLOTS+PTR_EXP]];
+    double ci = env[bas[ish*BAS_SLOTS+PTR_COEFF]];
+    double cj = env[bas[jsh*BAS_SLOTS+PTR_COEFF]];
+    double aij = ai + aj;
+    double aj_aij = aj / aij;
+    double xjxi = env[rj+0] - env[ri+0];
+    double yjyi = env[rj+1] - env[ri+1];
+    double zjzi = env[rj+2] - env[ri+2];
+    double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
+    double xpa = xjxi * aj_aij;
+    double ypa = yjyi * aj_aij;
+    double zpa = zjzi * aj_aij;
+    double xpb = xpa - xjxi;
+    double ypb = ypa - yjyi;
+    double zpb = zpa - zjzi;
+    double theta_ij = ai * aj / aij;
+    double cc = exp(-theta_ij * rr_ij) * ci * cj;
+    if (ish == jsh) {
+        cc *= .5;
+    }
+    const double *Rt = vj_xyz_p1 + pair_loc_p1[pair_ij];
+    int i0 = ao_loc[ish];
+    int j0 = ao_loc[jsh];
+    size_t Nao = ao_loc[nbas];
+    dm += i0 * Nao + j0;
+
+    int lij1 = li + lj + 1;
+    double Ex[6*6*9];
+    double Ey[6*6*9];
+    double Ez[6*6*9];
+    Ex1_at(0,0,0) = 1.;
+    Ey1_at(0,0,0) = 1.;
+    Ez1_at(0,0,0) = cc;
+    for (int t = 1; t <= lij1; t++) {
+        Ex1_at(0,0,t) = 0.;
+        Ey1_at(0,0,t) = 0.;
+        Ez1_at(0,0,t) = 0.;
+    }
+    for (int j = 1; j <= lj + 1; j++) {
+        Ex1_at(0,j,0) = xpb * Ex1_at(0,j-1,0) + Ex1_at(0,j-1,1);
+        Ey1_at(0,j,0) = ypb * Ey1_at(0,j-1,0) + Ey1_at(0,j-1,1);
+        Ez1_at(0,j,0) = zpb * Ez1_at(0,j-1,0) + Ez1_at(0,j-1,1);
+        for (int t = 1; t <= lij1; t++) {
+            double fac = j / (2*aij*t);
+            Ex1_at(0,j,t) = fac * Ex1_at(0,j-1,t-1);
+            Ey1_at(0,j,t) = fac * Ey1_at(0,j-1,t-1);
+            Ez1_at(0,j,t) = fac * Ez1_at(0,j-1,t-1);
+        }
+    }
+    for (int i = 1; i <= li + 1; i++) {
+        Ex1_at(i,0,0) = xpa * Ex1_at(i-1,0,0) + Ex1_at(i-1,0,1);
+        Ey1_at(i,0,0) = ypa * Ey1_at(i-1,0,0) + Ey1_at(i-1,0,1);
+        Ez1_at(i,0,0) = zpa * Ez1_at(i-1,0,0) + Ez1_at(i-1,0,1);
+        for (int t = 1; t <= lij1; t++) {
+            double fac = i / (2*aij*t);
+            Ex1_at(i,0,t) = fac * Ex1_at(i-1,0,t-1);
+            Ey1_at(i,0,t) = fac * Ey1_at(i-1,0,t-1);
+            Ez1_at(i,0,t) = fac * Ez1_at(i-1,0,t-1);
+        }
+    }
+    for (int i = 1; i <= li + 1; i++) {
+        for (int j = 1; j <= lj + 1; j++) {
+            if (i == li + 1 && j == lj + 1) continue;
+            Ex1_at(i,j,0) = xpb * Ex1_at(i,j-1,0) + Ex1_at(i,j-1,1);
+            Ey1_at(i,j,0) = ypb * Ey1_at(i,j-1,0) + Ey1_at(i,j-1,1);
+            Ez1_at(i,j,0) = zpb * Ez1_at(i,j-1,0) + Ez1_at(i,j-1,1);
+            for (int t = 1; t <= lij1; t++) {
+                double fac = i / (2*aij*t);
+                double fac1 = j / (2*aij*t);
+                Ex1_at(i,j,t) = fac*Ex1_at(i-1,j,t-1) + fac1*Ex1_at(i,j-1,t-1);
+                Ey1_at(i,j,t) = fac*Ey1_at(i-1,j,t-1) + fac1*Ey1_at(i,j-1,t-1);
+                Ez1_at(i,j,t) = fac*Ez1_at(i-1,j,t-1) + fac1*Ez1_at(i,j-1,t-1);
+            }
+        }
+    }
+
+    double ai2 = 2.0 * ai;
+    double aj2 = 2.0 * aj;
+    double gx_i = 0., gy_i = 0., gz_i = 0.;
+    double gx_j = 0., gy_j = 0., gz_j = 0.;
+    int n = 0;
+    for (int t = 0; t <= lij1; t++) {
+    for (int u = 0; u <= lij1 - t; u++) {
+    for (int v = 0; v <= lij1 - t - u; v++, n++) {
+        double rv = Rt[n];
+        double sx_i = 0., sy_i = 0., sz_i = 0.;
+        double sx_j = 0., sy_j = 0., sz_j = 0.;
+        for (int ix = li, i = 0; ix >= 0; ix--) {
+        for (int iy = li-ix; iy >= 0; iy--, i++) {
+            int iz = li - ix - iy;
+            for (int jx = lj, j = 0; jx >= 0; jx--) {
+            for (int jy = lj-jx; jy >= 0; jy--, j++) {
+                int jz = lj - jx - jy;
+                double d = dm[i*Nao + j];
+                double ex = Ex1_at(ix, jx, t);
+                double ey = Ey1_at(iy, jy, u);
+                double ez = Ez1_at(iz, jz, v);
+                double dex_i = ai2 * Ex1_at(ix+1, jx, t) - (ix > 0 ? ix * Ex1_at(ix-1, jx, t) : 0.0);
+                double dey_i = ai2 * Ey1_at(iy+1, jy, u) - (iy > 0 ? iy * Ey1_at(iy-1, jy, u) : 0.0);
+                double dez_i = ai2 * Ez1_at(iz+1, jz, v) - (iz > 0 ? iz * Ez1_at(iz-1, jz, v) : 0.0);
+                double dex_j = aj2 * Ex1_at(ix, jx+1, t) - (jx > 0 ? jx * Ex1_at(ix, jx-1, t) : 0.0);
+                double dey_j = aj2 * Ey1_at(iy, jy+1, u) - (jy > 0 ? jy * Ey1_at(iy, jy-1, u) : 0.0);
+                double dez_j = aj2 * Ez1_at(iz, jz+1, v) - (jz > 0 ? jz * Ez1_at(iz, jz-1, v) : 0.0);
+                double dyz = d * ey * ez;
+                double dxz = d * ex * ez;
+                double dxy = d * ex * ey;
+                sx_i += dex_i * dyz;
+                sy_i += dey_i * dxz;
+                sz_i += dez_i * dxy;
+                sx_j += dex_j * dyz;
+                sy_j += dey_j * dxz;
+                sz_j += dez_j * dxy;
+            } }
+        } }
+        gx_i += sx_i * rv;
+        gy_i += sy_i * rv;
+        gz_i += sz_i * rv;
+        gx_j += sx_j * rv;
+        gy_j += sy_j * rv;
+        gz_j += sz_j * rv;
+    } } }
+    atomicAdd(ej + ia*3 + 0, gx_i);
+    atomicAdd(ej + ia*3 + 1, gy_i);
+    atomicAdd(ej + ia*3 + 2, gz_i);
+    atomicAdd(ej + ja*3 + 0, gx_j);
+    atomicAdd(ej + ja*3 + 1, gy_j);
+    atomicAdd(ej + ja*3 + 2, gz_j);
+}
+
 extern "C" {
+int vj_xyz_to_ej(double *ej, double *dm, double *vj_xyz_p1, RysIntEnvVars *envs,
+                 uint32_t *bas_ij_idx, int *pair_loc_p1, int npairs, int *ao_loc,
+                 cudaStream_t stream)
+{
+    int blocks = (npairs + THREADS - 1) / THREADS;
+    auto threads = make_block(THREADS);
+    auto grid = make_grid(blocks);
+    LAUNCH_KERNEL(vj_xyz_to_ej_kernel, grid, threads, 0, stream,
+                  ej, dm, vj_xyz_p1, *envs, bas_ij_idx, pair_loc_p1, npairs, ao_loc);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in vj_xyz_to_ej_kernel: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
 int dm_to_Rt(double *out, double *dm, int n_dm, RysIntEnvVars *envs,
              uint32_t *bas_ij_idx, int *pair_loc, int npairs, int *ao_loc, cudaStream_t stream)
 {

@@ -173,6 +173,11 @@ while (1) {
             rjri[1*nst_per_block] = yjyi;
             rjri[2*nst_per_block] = zjzi;
         }
+        __syncthreads();
+        double xjxi_st = rjri[0*nst_per_block];
+        double yjyi_st = rjri[1*nst_per_block];
+        double zjzi_st = rjri[2*nst_per_block];
+        double rr_ij_st = xjxi_st*xjxi_st + yjyi_st*yjyi_st + zjzi_st*zjzi_st;
         double *expi = env + bas[ish*BAS_SLOTS+PTR_EXP];
         double *expj = env + bas[jsh*BAS_SLOTS+PTR_EXP];
         double *expk = env + bas[ksh*BAS_SLOTS+PTR_EXP];
@@ -186,7 +191,6 @@ while (1) {
 
         int ijkprim = iprim * jprim * kprim;
         for (int ijkp = 0; ijkp < ijkprim; ++ijkp) {
-            __syncthreads();
             int ijp = ijkp / kprim;
             int kp = ijkp - kprim * ijp;
             int ip = ijp / jprim;
@@ -196,35 +200,38 @@ while (1) {
             double ak = expk[kp];
             double aij = ai + aj;
             double aj_aij = aj / aij;
-            double xjxi = rjri[0*nst_per_block];
-            double yjyi = rjri[1*nst_per_block];
-            double zjzi = rjri[2*nst_per_block];
-            double xij = xjxi * aj_aij + ri[0];
-            double yij = yjyi * aj_aij + ri[1];
-            double zij = zjzi * aj_aij + ri[2];
-            double xpq = xij - rk[0];
-            double ypq = yij - rk[1];
-            double zpq = zij - rk[2];
-            if (gout_id == 0) {
-                double cijk = ci[ip] * cj[jp] * ck[kp];
-                double fac = cijk / (aij*ak*sqrt(aij+ak));
-                double theta_ij = ai * aj_aij;
-                double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
-                double Kab = theta_ij * rr_ij;
-                gx[0] = fac * exp(-Kab);
-                Rpq[0*nst_per_block] = xpq;
-                Rpq[1*nst_per_block] = ypq;
-                Rpq[2*nst_per_block] = zpq;
+            double theta_ij = ai * aj_aij;
+            double Kab = theta_ij * rr_ij_st;
+            bool ijkp_alive = (ijk_idx < nksp && Kab <= 48.0);
+            if (!__syncthreads_or(ijkp_alive)) {
+                continue;
             }
-            double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-            double theta = aij * ak / (aij + ak);
-            rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+            double xpq = xjxi_st * aj_aij + ri[0] - rk[0];
+            double ypq = yjyi_st * aj_aij + ri[1] - rk[1];
+            double zpq = zjzi_st * aj_aij + ri[2] - rk[2];
+            if (gout_id == 0) {
+                if (ijkp_alive) {
+                    double cijk = ci[ip] * cj[jp] * ck[kp];
+                    double fac = cijk / (aij*ak*sqrt(aij+ak));
+                    gx[0] = fac * exp(-Kab);
+                    Rpq[0*nst_per_block] = xpq;
+                    Rpq[1*nst_per_block] = ypq;
+                    Rpq[2*nst_per_block] = zpq;
+                } else {
+                    gx[0] = 0.0;
+                }
+            }
+            if (ijkp_alive) {
+                double rr = xpq*xpq + ypq*ypq + zpq*zpq;
+                double theta = aij * ak / (aij + ak);
+                rys_roots(rys, nroots, theta, rr, rw, nst_per_block, gout_id, gout_stride);
+            }
             for (int irys = 0; irys < nroots; ++irys) {
                 int lij = li + lj;
                 int stride_j = li + 1;
                 int stride_k = stride_j * (lj + 1);
-                BUILD_3C_GXYZ(lj, lk, nst_per_block, ijk_idx < nksp);
-                if (ijk_idx < nksp) {
+                BUILD_3C_GXYZ(lj, lk, nst_per_block, ijkp_alive);
+                if (ijkp_alive) {
                     float div_nfi = c_div_nf[li];
                     float div_nfk = c_div_nf[lk];
 #pragma unroll
