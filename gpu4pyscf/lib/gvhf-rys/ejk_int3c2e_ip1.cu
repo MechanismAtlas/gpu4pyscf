@@ -35,7 +35,8 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                             RysIntEnvVars envs, RysDesc rys,
                             int *shl_pair_offsets, uint32_t *bas_ij_idx,
                             int *ksh_offsets, int *gout_stride_lookup,
-                            int *ao_pair_loc, int aux_offset, int naux)
+                            int *ao_pair_loc, int aux_offset, int naux,
+                            double dm_tol)
 {
     setup_context();
     DECLARE_SHARED(int, shl_pair0);
@@ -104,7 +105,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
             shl_pair0, shl_pair1, ksh0, ksh1,
             iprim, jprim, kprim, li, lj, lk,
             bas_ij_idx, ao_pair_loc,
-            aux_offset, naux, nao, thread_id, shared_memory)) {
+            aux_offset, naux, nao, thread_id, shared_memory, dm_tol)) {
         return;
     }
     register int gout_id = thread_id / nst_per_block;
@@ -217,8 +218,23 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                     }
                 }
             }
-            if (!__syncthreads_or(pair_ij < shl_pair1 && kidx < ksh1 && ish >= jsh && dm_max > 1e-12)) {
+            bool lane_alive = (pair_ij < shl_pair1 && kidx < ksh1 && ish >= jsh && dm_max > dm_tol);
+            if (!__syncthreads_or(lane_alive)) {
                 continue;
+            }
+            bool pair_alive;
+            if (gout_stride == 1) {
+                pair_alive = lane_alive;
+            } else {
+                if (gout_id == 0) {
+                    Rpq[0] = 0.0;
+                }
+                __syncthreads();
+                if (lane_alive) {
+                    Rpq[0] = 1.0;
+                }
+                __syncthreads();
+                pair_alive = (Rpq[0] != 0.0);
             }
 
             double v_ix = 0;
@@ -236,7 +252,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                 double aj_aij = aj / aij;
                 double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij_sp;
-                bool ijp_alive = (pair_ij < shl_pair1 && kidx < ksh1 && ish >= jsh && Kab <= 48.0);
+                bool ijp_alive = (pair_alive && Kab <= 48.0);
                 if (!__syncthreads_or(ijp_alive)) {
                     continue;
                 }
@@ -775,13 +791,21 @@ int sum_ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
                     int *ao_pair_loc, int aux_offset,
                     int nao, int npairs, int naux, int natm, cudaStream_t stream)
 {
+    double dm_tol = 1e-12;
+    if (density_auxvec == NULL) {
+        const char *env_tol = getenv("GPU4PYSCF_KGRAD_DM_TOL");
+        if (env_tol && env_tol[0]) {
+            double v = atof(env_tol);
+            if (v >= 0.0) dm_tol = v;
+        }
+    }
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
     auto threads = make_block(THREADS);
     cudaFuncSetAttribute(sum_ejk_int3c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     LAUNCH_KERNEL( sum_ejk_int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
         ejk, ejk_aux, dm, density_auxvec, n_dm, *envs, *rys,
         shl_pair_offsets, bas_ij_idx, ksh_offsets, gout_stride_lookup,
-        ao_pair_loc, aux_offset, naux);
+        ao_pair_loc, aux_offset, naux, dm_tol);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in ejk_int3c2e_ip1: %s\n", cudaGetErrorString(err));

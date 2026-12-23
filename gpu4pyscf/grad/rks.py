@@ -35,7 +35,7 @@ from gpu4pyscf.__config__ import num_devices
 from gpu4pyscf.dft.numint import NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD
 from gpu4pyscf.gto.mole import groupby, ATOM_OF
 
-from pyscf import __config__
+from gpu4pyscf import __config__
 MIN_BLK_SIZE = getattr(__config__, 'min_grid_blksize', 4096)
 ALIGNED = getattr(__config__, 'grid_aligned', 16*16)
 

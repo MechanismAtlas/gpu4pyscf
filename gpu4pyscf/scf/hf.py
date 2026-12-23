@@ -1197,6 +1197,38 @@ class SCF(pyscf_lib.StreamObject):
         if x is None:
             if h.dtype != s.dtype:
                 s = s.astype(h.dtype)
+            # On SYCL (PVC), cache canonical orthogonalizer X = S^{-1/2} once per overlap
+            # matrix so SCF cycles avoid repeated Cholesky/trsm factorizations of S.
+            if (getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and
+                    h.ndim == 2 and h.shape[0] >= 512 and
+                    h.dtype == numpy.float64 and s is not None and
+                    getattr(self, 'lindep', 1e-15) <= 1e-7):
+                cache = getattr(self, '_cached_orth_x', None)
+                if cache is None or cache[0] is not s:
+                    sw, sv = eigh(s)
+                    keep = sw > 1e-7
+                    X = cupy.ascontiguousarray(sv[:, keep] * (sw[keep] ** -0.5))
+                    self._cached_orth_x = (s, X)
+                else:
+                    X = cache[1]
+                h_c = cupy.ascontiguousarray(h)
+                nao_h, nmo_x = X.shape
+                mkl = cupy.cuda.cublas._onemkl()
+                buf_x = cupy.empty((nao_h, nmo_x), dtype=numpy.float64)
+                hp = cupy.empty((nmo_x, nmo_x), dtype=numpy.float64)
+                mkl.onemkl_dgemm(0, 0, nmo_x, nao_h, nao_h, 1.0,
+                                 int(X.data.ptr), nmo_x, int(h_c.data.ptr), nao_h,
+                                 0.0, int(buf_x.data.ptr), nmo_x)
+                mkl.onemkl_dgemm(0, 1, nmo_x, nmo_x, nao_h, 1.0,
+                                 int(buf_x.data.ptr), nmo_x, int(X.data.ptr), nmo_x,
+                                 0.0, int(hp.data.ptr), nmo_x)
+                mo_energy, C = eigh(hp)
+                C_c = cupy.ascontiguousarray(C)
+                mo_coeff = cupy.empty((nao_h, nmo_x), dtype=numpy.float64)
+                mkl.onemkl_dgemm(0, 0, nmo_x, nao_h, nmo_x, 1.0,
+                                 int(C_c.data.ptr), nmo_x, int(X.data.ptr), nmo_x,
+                                 0.0, int(mo_coeff.data.ptr), nmo_x)
+                return mo_energy, mo_coeff
             # In DIIS, h and overlap matrices are temporarily constructed
             # and discarded, they can be overwritten in the eigh solver.
             mo_energy, mo_coeff = eigh(h, s, overwrite=overwrite)

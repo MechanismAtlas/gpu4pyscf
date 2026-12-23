@@ -165,7 +165,7 @@ class Int3c2eOpt:
         n_act = int(np.count_nonzero(keep_mask))
         if n_act == 0:
             return 'empty'
-        if n_act > int(0.80 * n_tot):
+        if n_act > int(0.95 * n_tot):
             return None
         _sp_chunk = 1024
         idx_parts = []

@@ -36,8 +36,8 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.__config__ import num_devices, min_grid_blksize
 from gpu4pyscf.dft.numint import NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD, _contract_rho1_fxc
 import ctypes
-from pyscf import __config__
-MIN_BLK_SIZE = getattr(__config__, 'min_grid_blksize', 4096)
+from gpu4pyscf import __config__
+MIN_BLK_SIZE = min_grid_blksize
 ALIGNED = getattr(__config__, 'grid_aligned', 16*16)
 
 libgdft = numint.libgdft

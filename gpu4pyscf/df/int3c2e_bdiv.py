@@ -567,9 +567,17 @@ class Int3c2eEnvVars(ctypes.Structure):
         return Int3c2eEnvVars.new(self.natm, self.nbas, atm, bas, env, ao_loc,
                                   self.log_cutoff)
 
-def int3c2e_scheme(*, shm_size=SHM_SIZE, gout_width=None,
+def int3c2e_scheme(*, shm_size=None, gout_width=None,
                    gout_ndim='ijk', deriv=None, cache_cart_idx=False,
                    angular_inc=None):
+    if shm_size is None:
+        if getattr(cp, '__gpu4pyscf_cupy_facade__', False) and SHM_SIZE > 65536:
+            # Intel PVC Xe-cores have 128 KB SLM; capping dynamic SLM to 56 KB keeps
+            # 2 work-groups resident per Xe-core for both fill_int3c2e and sum_ejk_int3c2e_ip1.
+            import os as _os
+            shm_size = int(_os.environ.get('GPU4PYSCF_RYS_SHM_KB', '56')) * 1024
+        else:
+            shm_size = SHM_SIZE
     if deriv is None:
         deriv = (0, 0, 0)
     if angular_inc is None:

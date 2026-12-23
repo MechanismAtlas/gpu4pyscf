@@ -780,6 +780,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         fl_hi_lo = None
         _fp16_sc_c = 1.0
         _fp16_sc_fl = {}
+        _fp16_sc_r = {}
+        _fp16_sync_each = (os.environ.get('GPU4PYSCF_K_SFP16_SYNC_EACH', '0') == '1')
         if _use_u16_pair:
             if _use_split_bf16:
                 from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_u16
@@ -873,7 +875,16 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                 _split_u16(rhok, r_hi, r_lo)
                                 a2 = 1.0
                             else:
-                                _sr = _fp16_pow2_scale(float(cp.max(cp.abs(rhok))))
+                                _sr = None if _fp16_sync_each else _fp16_sc_r.get((s, i0))
+                                if _sr is None:
+                                    # Probe block 0 once with target=1024 (64x headroom below FP16 max
+                                    # 65504) to avoid 100+ per-block GPU->CPU host syncs per SCF cycle.
+                                    _sr = _fp16_pow2_scale(
+                                        float(cp.max(cp.abs(rhok))),
+                                        target=2048.0 if _fp16_sync_each else 1024.0,
+                                    )
+                                    if not _fp16_sync_each:
+                                        _fp16_sc_r[(s, i0)] = _sr
                                 _split_u16(rhok, r_hi, r_lo, pre_scale=_sr)
                                 a2 = 1.0 / (_sr * _sr)
                             r_hi_p = int(r_hi.data.ptr)
@@ -1161,7 +1172,7 @@ def get_j(dfobj, dm, hermi=1):
     mol = intopt.mol
     auxmol = intopt.auxmol
     dm = mol.apply_C_mat_CT(dm)
-    j_screen_tol = max(1e-13, min(1e-10, getattr(dfobj, 'int3c2e_cutoff', 1e-12) * 1e-2))
+    j_screen_tol = max(1e-13, min(1e-8, getattr(dfobj, 'int3c2e_cutoff', 1e-12)))
     if use_j_engine and os.environ.get('GPU4PYSCF_INC_J', '1') == '1':
         rhoj = intopt.contract_dm(dm, hermi, screen_tol=j_screen_tol, log_q_aux_max=log_q_aux)
     else:

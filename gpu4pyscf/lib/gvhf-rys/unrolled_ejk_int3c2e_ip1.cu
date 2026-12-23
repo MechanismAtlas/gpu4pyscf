@@ -14,12 +14,12 @@
     int ksh0, int ksh1, int iprim, int jprim, int kprim, \
     uint32_t *bas_ij_idx, int *ao_pair_loc, \
     int aux_offset, int naux, int nao, \
-    int thread_id, double *shared_memory
+    int thread_id, double *shared_memory, double dm_tol
 
 #define CALL_UNROLLED_KERNEL(KERNEL) \
     KERNEL(ejk, ejk_aux, dm, density_auxvec, envs, rys, \
     shl_pair0, shl_pair1, ksh0, ksh1, iprim, jprim, kprim, \
-    bas_ij_idx, ao_pair_loc, aux_offset, naux, nao, thread_id, shared_memory)
+    bas_ij_idx, ao_pair_loc, aux_offset, naux, nao, thread_id, shared_memory, dm_tol)
 
 
 __device__ inline
@@ -102,7 +102,7 @@ void int3c2e_ip1_000(KERNEL_ARGS)
             double dm_max = 0.0;
 #pragma unroll
             for (int n = 0; n < 1; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
-            if (dm_max <= 1e-12) {
+            if (dm_max <= dm_tol) {
                 continue;
             }
             double v_ix = 0;
@@ -313,7 +313,7 @@ void int3c2e_ip1_100(KERNEL_ARGS)
             double dm_max = 0.0;
 #pragma unroll
             for (int n = 0; n < 3; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
-            if (dm_max <= 1e-12) {
+            if (dm_max <= dm_tol) {
                 continue;
             }
             double v_ix = 0;
@@ -570,7 +570,7 @@ void int3c2e_ip1_110(KERNEL_ARGS)
             double dm_max = 0.0;
 #pragma unroll
             for (int n = 0; n < 9; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
-            if (dm_max <= 1e-12) {
+            if (dm_max <= dm_tol) {
                 continue;
             }
             double v_ix = 0;
@@ -962,7 +962,7 @@ void int3c2e_ip1_200(KERNEL_ARGS)
             double dm_max = 0.0;
 #pragma unroll
             for (int n = 0; n < 6; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
-            if (dm_max <= 1e-12) {
+            if (dm_max <= dm_tol) {
                 continue;
             }
             double v_ix = 0;
@@ -1285,7 +1285,7 @@ void int3c2e_ip1_001(KERNEL_ARGS)
             double dm_max = 0.0;
 #pragma unroll
             for (int n = 0; n < 3; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
-            if (dm_max <= 1e-12) {
+            if (dm_max <= dm_tol) {
                 continue;
             }
             double v_ix = 0;
@@ -1546,7 +1546,7 @@ void int3c2e_ip1_101(KERNEL_ARGS)
             double dm_max = 0.0;
 #pragma unroll
             for (int n = 0; n < 9; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
-            if (dm_max <= 1e-12) {
+            if (dm_max <= dm_tol) {
                 continue;
             }
             double v_ix = 0;
@@ -1937,7 +1937,7 @@ void int3c2e_ip1_002(KERNEL_ARGS)
             double dm_max = 0.0;
 #pragma unroll
             for (int n = 0; n < 6; ++n) { dm_max = max(dm_max, fabs(dm_tensor[n])); }
-            if (dm_max <= 1e-12) {
+            if (dm_max <= dm_tol) {
                 continue;
             }
             double v_ix = 0;
@@ -2187,7 +2187,8 @@ int int3c2e_ip1_unrolled(double *ejk, double *ejk_aux, double *dm, double *densi
                     RysIntEnvVars& envs, const RysDesc& rys, int shl_pair0, int shl_pair1, int ksh0, int ksh1,
                     int iprim, int jprim, int kprim, int li, int lj, int lk,
                     uint32_t *bas_ij_idx, int *ao_pair_loc,
-                    int aux_offset, int naux, int nao, int thread_id, double *shared_memory)
+                    int aux_offset, int naux, int nao, int thread_id, double *shared_memory,
+                    double dm_tol)
 {
     int kij_type = lk*25 + li*5 + lj;
     switch (kij_type) {

@@ -595,12 +595,31 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             (os.environ.get('GPU4PYSCF_VXC_SPLIT_BF16', '0') == '1' or
              getattr(ni, '_prefer_sbf16_vxc', False))
         )
-        if _use_vxc_sbf16:
-            from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_bf16_vxc
+        _use_vxc_sfp16 = (
+            not _use_vxc_sbf16 and
+            xctype == 'MGGA' and
+            getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and
+            os.environ.get('GPU4PYSCF_VXC_SPLIT_FP16', '0') == '1'
+        )
+        _use_vxc_u16 = (_use_vxc_sbf16 or _use_vxc_sfp16)
+        _vxc_sc_c = 1.0
+        if _use_vxc_u16:
+            if _use_vxc_sbf16:
+                from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_u16_vxc
+                _vxc_inv_lo = 1.0
+            else:
+                from gpu4pyscf.lib.dpnp_helper import (
+                    split_to_fp16_pair as _split_u16_vxc,
+                    fp16_pow2_scale as _fp16_scale_vxc,
+                )
+                _vxc_inv_lo = 1.0 / 1024.0
+                if mo_coeff is not None:
+                    _vxc_sc_c = _fp16_scale_vxc(float(cupy.max(cupy.abs(mo_coeff))))
             _mkl_vxc = cupy.cuda.cublas._onemkl()
+            _gemm_u16_vxc = _mkl_vxc.onemkl_bfgemm_f32 if _use_vxc_sbf16 else _mkl_vxc.onemkl_hgemm_f32
             vtmp_f32_buf = cupy.empty(nao * nao, dtype=np.float32)
-            a_hi_buf = cupy.empty(nao * MIN_BLK_SIZE, dtype=np.uint16)
-            a_lo_buf = cupy.empty(nao * MIN_BLK_SIZE, dtype=np.uint16)
+            a_hi_buf = cupy.empty(4 * nao * MIN_BLK_SIZE, dtype=np.uint16)
+            a_lo_buf = cupy.empty(4 * nao * MIN_BLK_SIZE, dtype=np.uint16)
             b_hi_buf = cupy.empty(nao * MIN_BLK_SIZE, dtype=np.uint16)
             b_lo_buf = cupy.empty(nao * MIN_BLK_SIZE, dtype=np.uint16)
             if mo_coeff is not None:
@@ -617,6 +636,8 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             nao_sub = len(idx)
             if nao_sub == 0:
                 continue
+            _blk_ao_split = False
+            _blk_s_ao = 1.0
             if mo_coeff is None:
                 dm_mask = dm_mask_buf[:nao_sub**2].reshape(nao_sub,nao_sub)
                 dm_mask = take_last2d(dm, idx, out=dm_mask)
@@ -627,24 +648,39 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                 assert hermi == 1
                 cpos = mo_buf[:nao_sub*nocc].reshape(nao_sub,nocc)
                 cpos = cupy.take(mo_coeff, idx, axis=0, out=cpos)
-                if _use_vxc_sbf16 and not with_lapl and ao_mask.flags.c_contiguous:
+                if _use_vxc_u16 and not with_lapl and ao_mask.flags.c_contiguous:
                     ng_b = ao_mask.shape[2]
                     c_hi = ndarray((nao_sub, nocc), dtype=np.uint16, buffer=c_hi_buf)
                     c_lo = ndarray((nao_sub, nocc), dtype=np.uint16, buffer=c_lo_buf)
-                    _split_bf16_vxc(cpos, c_hi, c_lo)
+                    if _use_vxc_sbf16:
+                        _split_u16_vxc(cpos, c_hi, c_lo)
+                        _blk_s_ao = 1.0
+                    else:
+                        _split_u16_vxc(cpos, c_hi, c_lo, pre_scale=_vxc_sc_c)
+                        _blk_s_ao = _fp16_scale_vxc(float(cupy.max(cupy.abs(ao_mask))))
                     c_hi_p, c_lo_p = int(c_hi.data.ptr), int(c_lo.data.ptr)
-                    a_hi = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=a_hi_buf)
-                    a_lo = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=a_lo_buf)
-                    a_hi_p, a_lo_p = int(a_hi.data.ptr), int(a_lo.data.ptr)
+                    a4_hi = ndarray((4, nao_sub, ng_b), dtype=np.uint16, buffer=a_hi_buf)
+                    a4_lo = ndarray((4, nao_sub, ng_b), dtype=np.uint16, buffer=a_lo_buf)
+                    if _use_vxc_sbf16:
+                        _split_u16_vxc(ao_mask, a4_hi, a4_lo)
+                    else:
+                        _split_u16_vxc(ao_mask, a4_hi, a4_lo, pre_scale=_blk_s_ao)
+                    _blk_ao_split = True
+                    a4_hi_base = int(a4_hi.data.ptr)
+                    a4_lo_base = int(a4_lo.data.ptr)
+                    a4_step = nao_sub * ng_b * 2
                     rf32 = ndarray((4, nocc, ng_b), dtype=np.float32, buffer=rho_f32_buf)
                     rf32_base = int(rf32.data.ptr)
                     rf32_step = nocc * ng_b * 4
+                    _a0_r = 1.0 / (_blk_s_ao * _vxc_sc_c)
+                    _a1_r = _a0_r * _vxc_inv_lo
                     for _k in range(4):
-                        _split_bf16_vxc(ao_mask[_k], a_hi, a_lo)
+                        ak_hi_p = a4_hi_base + _k * a4_step
+                        ak_lo_p = a4_lo_base + _k * a4_step
                         dst_p = rf32_base + _k * rf32_step
-                        _mkl_vxc.onemkl_bfgemm_f32(0, 1, ng_b, nocc, nao_sub, 1.0, a_hi_p, ng_b, c_hi_p, nocc, 0.0, dst_p, ng_b)
-                        _mkl_vxc.onemkl_bfgemm_f32(0, 1, ng_b, nocc, nao_sub, 1.0, a_lo_p, ng_b, c_hi_p, nocc, 1.0, dst_p, ng_b)
-                        _mkl_vxc.onemkl_bfgemm_f32(0, 1, ng_b, nocc, nao_sub, 1.0, a_hi_p, ng_b, c_lo_p, nocc, 1.0, dst_p, ng_b)
+                        _gemm_u16_vxc(0, 1, ng_b, nocc, nao_sub, _a0_r, ak_hi_p, ng_b, c_hi_p, nocc, 0.0, dst_p, ng_b)
+                        _gemm_u16_vxc(0, 1, ng_b, nocc, nao_sub, _a1_r, ak_lo_p, ng_b, c_hi_p, nocc, 1.0, dst_p, ng_b)
+                        _gemm_u16_vxc(0, 1, ng_b, nocc, nao_sub, _a1_r, ak_hi_p, ng_b, c_lo_p, nocc, 1.0, dst_p, ng_b)
                     rbuf64 = ndarray((4, nocc, ng_b), dtype=np.float64, buffer=buf)
                     rbuf64[:] = rf32.astype(np.float64)
                     rho = cupy.empty((5, ng_b), dtype=np.float64)
@@ -677,30 +713,53 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             elif xctype == 'NLC':
                 raise NotImplementedError('NLC')
             elif xctype == 'MGGA':
-                if _use_vxc_sbf16 and ao_mask.flags.c_contiguous:
+                if _use_vxc_u16 and ao_mask.flags.c_contiguous:
                     ng_b = ao_mask.shape[2]
                     vt32 = ndarray((nao_sub, nao_sub), dtype=np.float32, buffer=vtmp_f32_buf)
                     vt32_p = int(vt32.data.ptr)
-                    a_hi = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=a_hi_buf)
-                    a_lo = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=a_lo_buf)
+                    a4_hi = ndarray((4, nao_sub, ng_b), dtype=np.uint16, buffer=a_hi_buf)
+                    a4_lo = ndarray((4, nao_sub, ng_b), dtype=np.uint16, buffer=a_lo_buf)
+                    if not _blk_ao_split:
+                        if _use_vxc_sbf16:
+                            _split_u16_vxc(ao_mask, a4_hi, a4_lo)
+                            _blk_s_ao = 1.0
+                        else:
+                            _blk_s_ao = _fp16_scale_vxc(float(cupy.max(cupy.abs(ao_mask))))
+                            _split_u16_vxc(ao_mask, a4_hi, a4_lo, pre_scale=_blk_s_ao)
+                    a4_hi_base = int(a4_hi.data.ptr)
+                    a4_lo_base = int(a4_lo.data.ptr)
+                    a4_step = nao_sub * ng_b * 2
                     b_hi = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=b_hi_buf)
                     b_lo = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=b_lo_buf)
-                    a_hi_p, a_lo_p = int(a_hi.data.ptr), int(a_lo.data.ptr)
                     b_hi_p, b_lo_p = int(b_hi.data.ptr), int(b_lo.data.ptr)
                     for _k in (1, 2, 3):
                         aow = _scale_ao(ao_mask[_k], wv[4], out=buf)
-                        _split_bf16_vxc(ao_mask[_k], a_hi, a_lo)
-                        _split_bf16_vxc(aow, b_hi, b_lo)
+                        if _use_vxc_sbf16:
+                            _split_u16_vxc(aow, b_hi, b_lo)
+                            _s_b = 1.0
+                        else:
+                            _s_b = _fp16_scale_vxc(float(cupy.max(cupy.abs(aow))))
+                            _split_u16_vxc(aow, b_hi, b_lo, pre_scale=_s_b)
                         _b0 = 0.0 if _k == 1 else 1.0
-                        _mkl_vxc.onemkl_bfgemm_f32(1, 0, nao_sub, nao_sub, ng_b, 0.5, b_hi_p, ng_b, a_hi_p, ng_b, _b0, vt32_p, nao_sub)
-                        _mkl_vxc.onemkl_bfgemm_f32(1, 0, nao_sub, nao_sub, ng_b, 0.5, b_lo_p, ng_b, a_hi_p, ng_b, 1.0, vt32_p, nao_sub)
-                        _mkl_vxc.onemkl_bfgemm_f32(1, 0, nao_sub, nao_sub, ng_b, 0.5, b_hi_p, ng_b, a_lo_p, ng_b, 1.0, vt32_p, nao_sub)
+                        _a0_v = 0.5 / (_blk_s_ao * _s_b)
+                        _a1_v = _a0_v * _vxc_inv_lo
+                        ak_hi_p = a4_hi_base + _k * a4_step
+                        ak_lo_p = a4_lo_base + _k * a4_step
+                        _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a0_v, b_hi_p, ng_b, ak_hi_p, ng_b, _b0, vt32_p, nao_sub)
+                        _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_lo_p, ng_b, ak_hi_p, ng_b, 1.0, vt32_p, nao_sub)
+                        _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_hi_p, ng_b, ak_lo_p, ng_b, 1.0, vt32_p, nao_sub)
                     aow = _scale_ao(ao_mask, wv[:4], out=buf)
-                    _split_bf16_vxc(ao_mask[0], a_hi, a_lo)
-                    _split_bf16_vxc(aow, b_hi, b_lo)
-                    _mkl_vxc.onemkl_bfgemm_f32(1, 0, nao_sub, nao_sub, ng_b, 1.0, b_hi_p, ng_b, a_hi_p, ng_b, 1.0, vt32_p, nao_sub)
-                    _mkl_vxc.onemkl_bfgemm_f32(1, 0, nao_sub, nao_sub, ng_b, 1.0, b_lo_p, ng_b, a_hi_p, ng_b, 1.0, vt32_p, nao_sub)
-                    _mkl_vxc.onemkl_bfgemm_f32(1, 0, nao_sub, nao_sub, ng_b, 1.0, b_hi_p, ng_b, a_lo_p, ng_b, 1.0, vt32_p, nao_sub)
+                    if _use_vxc_sbf16:
+                        _split_u16_vxc(aow, b_hi, b_lo)
+                        _s_b = 1.0
+                    else:
+                        _s_b = _fp16_scale_vxc(float(cupy.max(cupy.abs(aow))))
+                        _split_u16_vxc(aow, b_hi, b_lo, pre_scale=_s_b)
+                    _a0_v = 1.0 / (_blk_s_ao * _s_b)
+                    _a1_v = _a0_v * _vxc_inv_lo
+                    _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a0_v, b_hi_p, ng_b, a4_hi_base, ng_b, 1.0, vt32_p, nao_sub)
+                    _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_lo_p, ng_b, a4_hi_base, ng_b, 1.0, vt32_p, nao_sub)
+                    _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_hi_p, ng_b, a4_lo_base, ng_b, 1.0, vt32_p, nao_sub)
                     vtmp[:] = vt32.astype(np.float64)
                     add_sparse(vmat, vtmp, idx)
                 else:

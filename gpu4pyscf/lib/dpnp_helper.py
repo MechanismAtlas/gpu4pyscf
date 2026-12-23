@@ -719,14 +719,14 @@ def split_to_bf16_pair(src, hi, lo, stream=None):
     return hi, lo
 
 
-def fp16_pow2_scale(max_abs):
-    '''Exact power-of-2 pre-scale placing max_abs*s in [1024, 2048) (well below FP16 max
-    65504 while lifting small entries down to ~5e-8 above the FP16 subnormal cliff).'''
+def fp16_pow2_scale(max_abs, target=2048.0):
+    '''Exact power-of-2 pre-scale placing max_abs*s in [target/2, target) (well below FP16
+    max 65504 while lifting small entries down to ~5e-8 above the FP16 subnormal cliff).'''
     import math as _math
     v = float(max_abs)
     if not (v > 0.0) or not _math.isfinite(v):
         return 1.0
-    exp = int(_math.floor(_math.log2(2048.0 / v)))
+    exp = int(_math.floor(_math.log2(float(target) / v)))
     exp = max(-8, min(14, exp))
     return _math.ldexp(1.0, exp)
 

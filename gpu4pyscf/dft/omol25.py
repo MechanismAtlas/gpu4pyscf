@@ -169,14 +169,20 @@ def evaluate_omol25(
         'dm_prev': None,
         'cached_nlc': None,
     }
-    _adapt_sbf16_k = (os.environ.get('GPU4PYSCF_ADAPTIVE_SBF16', '1') == '1')
+    _use_k_sfp16 = (os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '1') == '1')
+    _adapt_sbf16_k = (os.environ.get('GPU4PYSCF_ADAPTIVE_SBF16', '0' if _use_k_sfp16 else '1') == '1')
+    _always_sbf16_vxc = (
+        os.environ.get('GPU4PYSCF_OMOL25_VXC_SBF16', '1') == '1' and
+        eff_conv_tol_grad >= 2e-3 and
+        not is_uks
+    )
     _adapt_sbf16_vxc = (os.environ.get('GPU4PYSCF_ADAPTIVE_VXC_SBF16', '1') == '1')
 
     def _set_fast_flags(fast_on):
         mf.with_df._prefer_sbf16_k = bool(fast_on and _adapt_sbf16_k)
         for _rdf in getattr(mf.with_df, '_rsh_df', {}).values():
             _rdf._prefer_sbf16_k = bool(fast_on and _adapt_sbf16_k)
-        mf._numint._prefer_sbf16_vxc = bool(fast_on and _adapt_sbf16_vxc)
+        mf._numint._prefer_sbf16_vxc = bool(_always_sbf16_vxc or (fast_on and _adapt_sbf16_vxc))
 
     _set_fast_flags(use_coarse)
 
@@ -252,7 +258,10 @@ def evaluate_omol25(
     enlc_scf = float(st['cached_nlc'][1]) if st['cached_nlc'] is not None else float(mf.scf_summary.get('enlc', 0.0))
 
     # Restore clean methods before gradients
-    _set_fast_flags(False)
+    mf.with_df._prefer_sbf16_k = False
+    for _rdf in getattr(mf.with_df, '_rsh_df', {}).values():
+        _rdf._prefer_sbf16_k = False
+    mf._numint._prefer_sbf16_vxc = False
     mf.get_veff = orig_get_veff
     mf._numint.nr_nlc_vxc = orig_nlc
     mf.grids = grids_fine
@@ -271,7 +280,14 @@ def evaluate_omol25(
         g = mf.nuc_grad_method()
         g.auxbasis_response = auxbasis_response
         g.grid_response = grid_response
-        g_qm = np.asarray(g.kernel(), dtype=np.float64)
+        _prev_kgrad_tol = os.environ.get('GPU4PYSCF_KGRAD_DM_TOL')
+        if _prev_kgrad_tol is None:
+            os.environ['GPU4PYSCF_KGRAD_DM_TOL'] = '1e-7'
+        try:
+            g_qm = np.asarray(g.kernel(), dtype=np.float64)
+        finally:
+            if _prev_kgrad_tol is None:
+                os.environ.pop('GPU4PYSCF_KGRAD_DM_TOL', None)
         t_gqm = time.perf_counter() - t0
 
         if has_mm:

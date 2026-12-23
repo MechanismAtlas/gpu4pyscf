@@ -21,7 +21,7 @@ num_devices = cupy.cuda.runtime.getDeviceCount()
 props = cupy.cuda.runtime.getDeviceProperties(0)
 GB = 1024*1024*1024
 min_ao_blksize = 256        # maxisum batch size of AOs
-min_grid_blksize = int(os.environ.get('GPU4PYSCF_GRID_BLKSIZE', 64*64))    # maximum batch size of grids for DFT
+min_grid_blksize = int(os.environ.get('GPU4PYSCF_GRID_BLKSIZE', 16384 if BACKEND == 'sycl' else 64*64))    # maximum batch size of grids for DFT
 ao_aligned = 32             # global AO alignment for slicing
 grid_aligned = 256          # 256 alignment for grids globally
 
