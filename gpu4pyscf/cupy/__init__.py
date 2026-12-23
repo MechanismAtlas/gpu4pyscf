@@ -222,7 +222,7 @@ else:
             # and full-size temporary allocation when out is supplied.
             if (isinstance(b, dpnp.ndarray) and
                     self.ndim == 2 and b.ndim == 2 and
-                    self.dtype == np.float64 and b.dtype == np.float64 and
+                    self.dtype == b.dtype and self.dtype in (np.float64, np.float32) and
                     self.size > 0 and b.size > 0 and
                     self.shape[1] == b.shape[0] and
                     (self.flags.c_contiguous or self.flags.f_contiguous) and
@@ -234,15 +234,16 @@ else:
                             _cuda._same_queue(b.sycl_queue, _mq)):
                         M, K = self.shape
                         N = b.shape[1]
+                        _dt = self.dtype
                         if out is None:
-                            _out = dpnp.empty((M, N), dtype=np.float64)
+                            _out = dpnp.empty((M, N), dtype=_dt)
                             _can_fast = True
                         else:
                             _out = out
                             _can_fast = (
                                 isinstance(_out, dpnp.ndarray) and
                                 _out.ndim == 2 and
-                                _out.dtype == np.float64 and
+                                _out.dtype == _dt and
                                 _out.shape == (M, N) and
                                 _out.flags.c_contiguous and
                                 _cuda._same_queue(_out.sycl_queue, _mq) and
@@ -258,12 +259,22 @@ else:
                                 b_trans = False
                             lda = M if a_trans else K
                             ldb = K if b_trans else N
-                            _cuda.cublas._onemkl().onemkl_dgemm(
-                                int(b_trans), int(a_trans), int(N), int(M), int(K),
-                                1.0, int(b.data.ptr), int(ldb),
-                                int(self.data.ptr), int(lda),
-                                0.0, int(_out.data.ptr), int(N),
-                            )
+                            if _dt == np.float64:
+                                _cuda.cublas._onemkl().onemkl_dgemm(
+                                    int(b_trans), int(a_trans), int(N), int(M), int(K),
+                                    1.0, int(b.data.ptr), int(ldb),
+                                    int(self.data.ptr), int(lda),
+                                    0.0, int(_out.data.ptr), int(N),
+                                )
+                            else:
+                                from gpu4pyscf.lib import cutensor as _ct_mod
+                                _cuda.cublas._onemkl().onemkl_sgemm(
+                                    int(b_trans), int(a_trans), int(N), int(M), int(K),
+                                    1.0, int(b.data.ptr), int(ldb),
+                                    int(self.data.ptr), int(lda),
+                                    0.0, int(_out.data.ptr), int(N),
+                                    int(_ct_mod._SYCL_SGEMM_MODE),
+                                )
                             return _out
 
             if out is None:

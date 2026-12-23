@@ -53,6 +53,17 @@ if (USE_SYCL)
     PROPERTIES HEADER_FILE_ONLY ON
   )
 
+  # On Intel PVC, int3c2e_kernel (192B spill) and sum_ejk_int3c2e_ip1_kernel (98B spill)
+  # overflow 256 GRFs at SIMD32; compile them with native PVC SIMD16 while keeping
+  # 4-center rys_contract_k at SIMD32.
+  if(SYCL_ARCHITECTURES MATCHES "pvc")
+    set_source_files_properties(
+      ${CMAKE_CURRENT_SOURCE_DIR}/fill_int3c2e.cu
+      ${CMAKE_CURRENT_SOURCE_DIR}/ejk_int3c2e_ip1.cu
+      PROPERTIES COMPILE_OPTIONS "-fsycl-default-sub-group-size=16"
+    )
+  endif()
+
   set_target_properties(gvhf_rys PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR})
 else()

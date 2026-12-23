@@ -22,3 +22,7 @@ endif()
 
 target_link_libraries(gvhf_md PRIVATE OpenMP::OpenMP_C)
 gpu4pyscf_configure_gpu_target(gvhf_md)
+if(USE_SYCL AND SYCL_ARCHITECTURES MATCHES "pvc")
+  target_compile_options(gvhf_md PRIVATE -fsycl-default-sub-group-size=16)
+  target_compile_definitions(gvhf_md PRIVATE WARP_SIZE=16)
+endif()

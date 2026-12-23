@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import ctypes
+import os
 import numpy as np
 import cupy as cp
 from cupyx.scipy.linalg import solve_triangular
@@ -21,7 +22,9 @@ from gpu4pyscf.lib.rys import _get_rys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
-    contract, asarray, ndarray, cholesky, eigh, transpose_sum, get_avail_mem)
+    contract, asarray, ndarray, cholesky, eigh, transpose_sum, get_avail_mem,
+    fill_symmetric)
+from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.df.int3c2e_bdiv import (
     _split_l_ctr_pattern, argsort_aux, get_ao_pair_loc,
@@ -61,9 +64,173 @@ def _gen_metric_solver(int2c, decompose_j2c='CD', lindep=df.LINEAR_DEP_THR):
         return x.reshape(b.shape)
     return j2c_solver
 
+def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
+    '''Compute b_mo_full[R, i, j] = (B_R . C_r . C_l) directly from the SCF-cached
+    cderi tensor across all devices in FP32 (when cderi is float32/int16) or FP64.'''
+    log = logger.new_logger(dfobj.mol, verbose)
+    t0 = log.init_timer()
+    dm_l, dm_r = factorize_dm(dm, hermi)
+    if dm_r is None:
+        dm_r = dm_l
+    if hasattr(dm, 'symmetrize'):
+        if dm.symmetrize == 1:
+            dm_l, dm_r = cp.hstack([dm_l, dm_r]), cp.hstack([dm_r, dm_l])
+        elif dm.symmetrize == 2:
+            dm_l, dm_r = cp.hstack([dm_l, dm_r]), cp.hstack([dm_r, -dm_l])
+    nao, nocc = dm_l.shape
+    n_devs = multi_gpu.num_devices
+    dm_l_h = dm_l.get() if n_devs > 1 else None
+    dm_r_h = dm_r.get() if (n_devs > 1 and dm_r is not dm_l) else None
+
+    # Drop dead SCF scratch caches so gradient has maximal HBM headroom.
+    for _attr in ('_jk_buf_by_dev', '_stf32_lo_by_dev', '_sfp16_rhok_by_dev', '_occ_rik_buf_by_dev'):
+        if hasattr(dfobj, _attr):
+            setattr(dfobj, _attr, None)
+    orig_comp_dt = getattr(dfobj, 'cderi_compute_dtype', None)
+    _raw0 = dfobj._cderi[0].dtype
+    if _raw0 in (np.float32, np.int16):
+        dfobj.cderi_compute_dtype = np.float32
+
+    def proc():
+        dev_id = cp.cuda.Device().id
+        cderi_sparse = dfobj._cderi[dev_id]
+        naux_slice = cderi_sparse.shape[0]
+        if naux_slice == 0:
+            return np.empty((0, nocc, nocc), dtype=np.float64)
+        _raw_dt = cderi_sparse.dtype
+        cderi_dt = np.dtype(np.float32 if _raw_dt in (np.float32, np.int16) else np.float64)
+        fl = cp.asarray(dm_l_h if dm_l_h is not None else dm_l, dtype=cderi_dt, order='C')
+        fr = fl if dm_r is dm_l else cp.asarray(
+            dm_r_h if dm_r_h is not None else dm_r, dtype=cderi_dt, order='C')
+        _use_bmo_sfp16 = (
+            _raw_dt in (np.float32, np.int16) and
+            isinstance(cderi_sparse, cp.ndarray) and
+            getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '0') == '1'
+        )
+        _use_bmo_stf32 = (
+            not _use_bmo_sfp16 and
+            _raw_dt in (np.float32, np.int16) and
+            isinstance(cderi_sparse, cp.ndarray) and
+            getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+            os.environ.get('GPU4PYSCF_K_SPLIT_TF32', '1') == '1'
+        )
+        _loop_entry = getattr(dfobj, '_loop_work_fp16_by_dev' if _use_bmo_sfp16 else '_loop_work_by_dev', None)
+        if _loop_entry is not None and dev_id in _loop_entry and (_use_bmo_sfp16 or _loop_entry[dev_id][0].dtype == cderi_dt):
+            blksize = _loop_entry[dev_id][0].shape[2]
+        else:
+            blksize = min(dfobj.get_blksize(mem_fraction=0.30), 64 if cderi_dt == np.float32 else 128)
+        buf = cp.empty((nao, blksize, nocc), dtype=cderi_dt)
+        b_mo = cp.empty((naux_slice, nocc, nocc), dtype=cderi_dt)
+        p0 = 0
+        if _use_bmo_sfp16:
+            from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_fp16
+            fr_hi = cp.empty(fr.shape, dtype=np.uint16)
+            fr_lo = cp.empty(fr.shape, dtype=np.uint16)
+            _split_fp16(fr, fr_hi, fr_lo)
+            fr_hi_p = int(fr_hi.data.ptr)
+            fr_lo_p = int(fr_lo.data.ptr)
+            mkl = cp.cuda.cublas._onemkl()
+            inv_s = 1.0 / 2048.0
+            for (c_hi, c_lo), _ in dfobj.loop(blksize=blksize, unpack=True, unpack_fp16_pair=True):
+                nL = c_hi.shape[2]
+                p1 = p0 + nL
+                n_iL = nao * nL
+                tmp = ndarray((nao, nL, nocc), dtype=np.float32, buffer=buf)
+                c_hi_p = int(c_hi.data.ptr)
+                c_lo_p = int(c_lo.data.ptr)
+                t_p = int(tmp.data.ptr)
+                mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, 1.0, fr_hi_p, nocc, c_hi_p, n_iL, 0.0, t_p, nocc)
+                mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fr_lo_p, nocc, c_hi_p, n_iL, 1.0, t_p, nocc)
+                mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fr_hi_p, nocc, c_lo_p, n_iL, 1.0, t_p, nocc)
+                contract('iLk,il->Lkl', tmp, fl, out=b_mo[p0:p1])
+                p0 = p1
+        elif _use_bmo_stf32:
+            from gpu4pyscf.lib.dpnp_helper import split_to_tf32_pair as _split_tf32
+            fr_hi = cp.empty_like(fr)
+            fr_lo = cp.empty_like(fr)
+            _split_tf32(fr, fr_hi, fr_lo)
+            fr_hi_p = int(fr_hi.data.ptr)
+            fr_lo_p = int(fr_lo.data.ptr)
+            mkl = cp.cuda.cublas._onemkl()
+            for (c_hi, c_lo), _ in dfobj.loop(blksize=blksize, unpack=True, unpack_tf32_pair=True):
+                nL = c_hi.shape[2]
+                p1 = p0 + nL
+                n_iL = nao * nL
+                tmp = ndarray((nao, nL, nocc), dtype=np.float32, buffer=buf)
+                c_hi_p = int(c_hi.data.ptr)
+                c_lo_p = int(c_lo.data.ptr)
+                t_p = int(tmp.data.ptr)
+                mkl.onemkl_sgemm(0, 1, nocc, n_iL, nao, 1.0, fr_hi_p, nocc, c_hi_p, n_iL, 0.0, t_p, nocc, 1)
+                mkl.onemkl_sgemm(0, 1, nocc, n_iL, nao, 1.0, fr_lo_p, nocc, c_hi_p, n_iL, 1.0, t_p, nocc, 1)
+                mkl.onemkl_sgemm(0, 1, nocc, n_iL, nao, 1.0, fr_hi_p, nocc, c_lo_p, n_iL, 1.0, t_p, nocc, 1)
+                contract('iLk,il->Lkl', tmp, fl, out=b_mo[p0:p1])
+                p0 = p1
+        else:
+            for cderi, _ in dfobj.loop(blksize=blksize, unpack=True):
+                nL = len(cderi)
+                p1 = p0 + nL
+                cderi_jiL = cderi.transpose(1, 2, 0)
+                tmp = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf)
+                # j,i,L @ j,k -> i,L,k (using fr), then i,L,k @ i,l -> L,k,l (using fl)
+                contract('jiL,jk->iLk', cderi_jiL, fr, out=tmp)
+                contract('iLk,il->Lkl', tmp, fl, out=b_mo[p0:p1])
+                p0 = p1
+        return b_mo.get().astype(np.float64)
+
+    try:
+        b_mo_dev_parts = multi_gpu.run(proc, non_blocking=True)
+    finally:
+        dfobj.cderi_compute_dtype = orig_comp_dt
+    b_mo_parts = []
+    for d, part in enumerate(b_mo_dev_parts):
+        if isinstance(part, np.ndarray):
+            b_mo_parts.append(part)
+        else:
+            with cp.cuda.Device(d):
+                b_mo_parts.append(part.get())
+    b_mo_full = np.concatenate(b_mo_parts, axis=0)  # (naux_sph, nocc, nocc)
+    # Record exact exchange energy E_K = -0.25 * ||b_mo||_F^2 (valid when dm_l is dm_r, RHF/RKS)
+    if dm_r is dm_l and not hasattr(dm, 'symmetrize'):
+        dfobj._last_grad_ek = -0.25 * float(np.sum(b_mo_full * b_mo_full))
+    t0 = log.timer_debug1('b_mo from cached cderi', *t0)
+    return b_mo_full
+
+
+def _dm_oo_from_b_mo(dfobj, b_mo_full, aux_sorting_grad, verbose=None):
+    log = logger.new_logger(dfobj.mol, verbose)
+    t0 = log.init_timer()
+    nocc = b_mo_full.shape[1]
+    b_mo_2d = cp.asarray(b_mo_full.reshape(b_mo_full.shape[0], nocc * nocc), order='C')
+
+    # Map dfobj._aux_coef_host from df_aux_sorting -> unsorted auxmol -> aux_sorting_grad
+    df_sort = dfobj._aux_sorting
+    aux_coef_df = dfobj._aux_coef_host
+    if isinstance(df_sort, slice):
+        aux_coef_unsorted = aux_coef_df
+    else:
+        aux_coef_unsorted = aux_coef_df[df_sort]
+    naux_sorted = aux_coef_unsorted.shape[0]
+    aux_coef_grad = np.empty_like(aux_coef_unsorted)
+    aux_coef_grad[aux_sorting_grad] = aux_coef_unsorted
+
+    aux_coef_gpu = cp.asarray(aux_coef_grad, order='C')
+    dm_oo = cp.empty((naux_sorted, nocc * nocc), dtype=np.float64)
+    aux_coef_gpu.dot(b_mo_2d, out=dm_oo)
+    dm_oo = dm_oo.reshape(naux_sorted, nocc, nocc)
+    t0 = log.timer_debug1('dm_oo from cached cderi', *t0)
+    return dm_oo
+
+
+def _dm_oo_from_cderi(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
+    b_mo_full = _b_mo_from_cderi(dfobj, dm, hermi, verbose=verbose)
+    return _dm_oo_from_b_mo(dfobj, b_mo_full, aux_sorting_grad, verbose=verbose)
+
+
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         auxbasis_response=True, verbose=None,
-                        omega=None, lr_factor=None, sr_factor=None):
+                        omega=None, lr_factor=None, sr_factor=None,
+                        dfobj_cache=None, dfobj_j=None):
     '''
     Computes the first-order derivatives of the energy contributions from
     J and K terms per atom.
@@ -73,7 +240,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     if k_factor == 0:
         assert omega is None or omega == 0
         return _j_energy_per_atom(int3c2e_opt, dm, hermi, auxbasis_response,
-                                  verbose) * j_factor
+                                  verbose, dfobj_j=dfobj_j) * j_factor
 
     if j_factor != 0 and (omega is not None and omega != 0):
         raise RuntimeError(
@@ -96,63 +263,92 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
 
     omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
 
-    mem_free = get_avail_mem(exclude_memory_pool=True)
-    mem_avail = mem_free - naux*nocc**2*8 - nao**2*8
-    batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
-    eval_j3c, aux_sorting, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
-        aux_batch_size=batch_size, reorder_aux=True, cart=True,
-        omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
-    batch_size = min(batch_size, int((aux_offsets[1:]-aux_offsets[:-1]).max()))
-    aux_batches = len(aux_offsets) - 1
-
-    blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
-    log.debug1('%.3f GB free memory. nao_pair=%d naux=%d batch_size=%d blksize=%d',
-               mem_free*1e-9, nao_pair, naux, batch_size, blksize)
-
-    aux0 = aux1 = 0
-    j3c_full = cp.zeros((nao, nao, blksize))
-    buf = cp.empty((batch_size, nao_pair))
-    buf1 = cp.empty((blksize, nocc, nao))
-    j3c_oo = cp.empty((naux, nocc, nocc))
-    for kbatch in range(aux_batches):
-        compressed = eval_j3c(aux_batch_id=kbatch, out=buf)
-        naux_in_batch = compressed.shape[1]
-        for k0, k1 in lib.prange(0, naux_in_batch, blksize):
-            dk = k1 - k0
-            aux0, aux1 = aux1, aux1 + dk
-            j3c = j3c_full[:,:,:dk]
-            j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed[:,k0:k1]
-            tmp = ndarray((nao, dk, nocc), buffer=buf1)
-            contract('pqr,pi->qri', j3c, dm_factor_r, out=tmp)
-            contract('qri,qj->rij', tmp, dm_factor_l, out=j3c_oo[aux0:aux1])
-    j3c_full = buf = buf1 = eval_j3c = j3c = tmp = compressed = None
-    t0 = log.timer_debug1('contract dm', *t0)
-
-    aux_coeff = cp.asarray(auxmol.ctr_coeff)
-    aux_coeff, tmp = cp.empty_like(aux_coeff), aux_coeff
-    aux_coeff[aux_sorting] = tmp
-    tmp = None
-
-    j2c = int2c2e(auxmol, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
-    if mol.omega <= 0 and not auxmol.mol.cart:
-        metric_solve = _gen_metric_solver(j2c, 'CD')
+    can_reuse_cderi = (
+        dfobj_cache is not None and
+        getattr(dfobj_cache, '_cderi', None) is not None and
+        getattr(dfobj_cache, '_aux_coef_host', None) is not None and
+        dfobj_cache._aux_coef_host.shape[0] == naux
+    )
+    if can_reuse_cderi:
+        b_mo_full = _b_mo_from_cderi(dfobj_cache, dm, hermi, verbose=log)
+        # Release cached cderi and SCF unpack buffers before sizing K-grad batch_size/blksize
+        # when HBM is tight (always true on 1-tile HBM-resident runs!), maximizing batch_size & blksize.
+        if multi_gpu.num_devices == 1 or get_avail_mem(exclude_memory_pool=True) < 28e9:
+            dfobj_cache._cderi = None
+            dfobj_cache._cderi_scales = None
+            dfobj_cache._loop_work_by_dev = None
+            dfobj_cache._loop_work_lo_by_dev = None
+            cp.get_default_memory_pool().free_all_blocks()
+        mem_free = get_avail_mem(exclude_memory_pool=True)
+        mem_avail = mem_free - naux*nocc**2*8 - nao**2*8
+        batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
+        l_ctr_aux_offsets_pre = np.append(0, np.cumsum(auxmol.l_ctr_counts))
+        l_ctr_aux_offsets_pre, uniq_l_ctr_aux_pre = _split_l_ctr_pattern(
+            l_ctr_aux_offsets_pre, auxmol.uniq_l_ctr, batch_size)
+        aux_sorting = argsort_aux(l_ctr_aux_offsets_pre, uniq_l_ctr_aux_pre)
+        dm_oo = _dm_oo_from_b_mo(dfobj_cache, b_mo_full, aux_sorting, verbose=log)
+        blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
+        if j_factor != 0:
+            auxvec = dm_oo.trace(axis1=1, axis2=2)
     else:
-        metric_solve = _gen_metric_solver(j2c, 'ED')
-    j2c = None
+        mem_free = get_avail_mem(exclude_memory_pool=True)
+        mem_avail = mem_free - naux*nocc**2*8 - nao**2*8
+        batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
+        eval_j3c, aux_sorting, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
+            aux_batch_size=batch_size, reorder_aux=True, cart=True,
+            omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
+        batch_size = min(batch_size, int((aux_offsets[1:]-aux_offsets[:-1]).max()))
+        aux_batches = len(aux_offsets) - 1
 
-    dm_oo = j3c_oo
-    j3c_oo = j3c_oo.reshape(naux, nocc**2)
-    pair_blksize = min(nocc**2, int(mem_avail*.4/(naux*4*8)))
-    assert pair_blksize > 0
-    buf = cp.empty((aux_coeff.shape[1], pair_blksize), order='F')
-    for p0, p1 in lib.prange(0, nocc**2, pair_blksize):
-        tmp = buf[:,:p1-p0]
-        contract('uv,up->vp', aux_coeff, j3c_oo[:,p0:p1], out=tmp)
-        tmp = metric_solve(tmp, overwrite=True)
-        contract('uv,vp->up', aux_coeff, tmp, out=j3c_oo[:,p0:p1])
-    metric_solve = j3c_oo = aux_coeff = buf = tmp = None
-    if j_factor != 0:
-        auxvec = dm_oo.trace(axis1=1, axis2=2)
+        blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
+        log.debug1('%.3f GB free memory. nao_pair=%d naux=%d batch_size=%d blksize=%d',
+                   mem_free*1e-9, nao_pair, naux, batch_size, blksize)
+
+        aux0 = aux1 = 0
+        j3c_full = cp.zeros((nao, nao, blksize))
+        buf = cp.empty((batch_size, nao_pair))
+        buf1 = cp.empty((blksize, nocc, nao))
+        j3c_oo = cp.empty((naux, nocc, nocc))
+        pair_addr_i32 = cp.asarray(pair_addresses, dtype=np.int32)
+        for kbatch in range(aux_batches):
+            compressed = eval_j3c(aux_batch_id=kbatch, out=buf)
+            naux_in_batch = compressed.shape[1]
+            for k0, k1 in lib.prange(0, naux_in_batch, blksize):
+                dk = k1 - k0
+                aux0, aux1 = aux1, aux1 + dk
+                j3c = j3c_full[:,:,:dk]
+                fill_symmetric(compressed, pair_addr_i32, nao, k0, k1, out=j3c)
+                tmp = ndarray((nao, dk, nocc), buffer=buf1)
+                contract('pqr,pi->qri', j3c, dm_factor_r, out=tmp)
+                contract('qri,qj->rij', tmp, dm_factor_l, out=j3c_oo[aux0:aux1])
+        j3c_full = buf = buf1 = eval_j3c = j3c = tmp = compressed = None
+        t0 = log.timer_debug1('contract dm', *t0)
+
+        aux_coeff = cp.asarray(auxmol.ctr_coeff)
+        aux_coeff, tmp = cp.empty_like(aux_coeff), aux_coeff
+        aux_coeff[aux_sorting] = tmp
+        tmp = None
+
+        j2c = int2c2e(auxmol, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
+        if mol.omega <= 0 and not auxmol.mol.cart:
+            metric_solve = _gen_metric_solver(j2c, 'CD')
+        else:
+            metric_solve = _gen_metric_solver(j2c, 'ED')
+        j2c = None
+
+        dm_oo = j3c_oo
+        j3c_oo = j3c_oo.reshape(naux, nocc**2)
+        pair_blksize = min(nocc**2, int(mem_avail*.4/(naux*4*8)))
+        assert pair_blksize > 0
+        buf = cp.empty((aux_coeff.shape[1], pair_blksize), order='F')
+        for p0, p1 in lib.prange(0, nocc**2, pair_blksize):
+            tmp = buf[:,:p1-p0]
+            contract('uv,up->vp', aux_coeff, j3c_oo[:,p0:p1], out=tmp)
+            tmp = metric_solve(tmp, overwrite=True)
+            contract('uv,vp->up', aux_coeff, tmp, out=j3c_oo[:,p0:p1])
+        metric_solve = j3c_oo = aux_coeff = buf = tmp = None
+        if j_factor != 0:
+            auxvec = dm_oo.trace(axis1=1, axis2=2)
 
     # contract the derivatives and the pseudo DM/rho
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
@@ -184,60 +380,437 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     int3c2e_envs = int3c2e_opt.int3c2e_envs
     rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
-    aux0 = aux1 = 0
-    buf = cp.empty((nao_pair*batch_size))
-    buf1 = cp.empty((blksize, nao, nao))
-    # Only non-Hermitian densities reuse this buffer for an AO-sized transpose.
-    buf2 = cp.empty((blksize, nocc if hermi == 1 else nao, nao))
-    ejk = cp.zeros((mol.natm, 3))
-    ejk_aux = cp.zeros((mol.natm, 3))
     aux_splits = splits_by_blocksize(aux_offsets, batch_size)
-    for kbatch, kend in zip(aux_splits[:-1], aux_splits[1:]):
-        naux_in_batch = aux_offsets[kend] - aux_offsets[kbatch]
-        aux_ao_offset = aux_loc[ksh_offsets_cpu[kbatch]]
-        compressed = ndarray((nao_pair, naux_in_batch), buffer=buf)
-        for k0, k1 in lib.prange(0, naux_in_batch, blksize):
-            dk = k1 - k0
-            aux0, aux1 = aux1, aux1 + dk
-            dm_tensor = ndarray((nao,nao,dk), buffer=buf1)
-            tmp = ndarray((nocc,nao,dk), buffer=buf2)
-            beta = 0
-            if j_factor != 0:
-                cp.multiply(dm[:,:,None], auxvec[aux0:aux1], out=dm_tensor)
-                beta = j_factor
-            contract('rji,qj->iqr', dm_oo[aux0:aux1], dm_factor_l, out=tmp)
-            contract('iqr,pi->pqr', tmp, dm_factor_r, -.5*k_factor, beta, out=dm_tensor)
-            if hermi == 1:
-                cp.take(dm_tensor.reshape(-1,dk), pair_addresses, axis=0,
-                        out=compressed[:,k0:k1])
-            else:
-                dm_tensor1 = ndarray((nao,nao,dk), buffer=buf2)
-                dm_tensor1[:] = dm_tensor.transpose(1,0,2)
-                dm_tensor1[:] += dm_tensor
-                cp.take(dm_tensor1.reshape(-1,dk), pair_addresses, axis=0,
-                        out=compressed[:,k0:k1])
-        err = kern(
-            ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
-            ctypes.cast(ejk_aux.data.ptr, ctypes.c_void_p),
-            ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
-            lib.c_null_ptr(),
-            ctypes.c_int(1),
-            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
-            ctypes.c_int(shm_size_max),
-            ctypes.c_int(len(shl_pair_offsets) - 1),
-            ctypes.c_int(kend-kbatch),
-            ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-            ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
-            ctypes.cast(ksh_offsets_gpu[kbatch:].data.ptr, ctypes.c_void_p),
-            ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
-            ctypes.cast(ao_pair_loc.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(aux_ao_offset),
-            ctypes.c_int(nao), ctypes.c_int(nao_pair),
-            ctypes.c_int(naux_in_batch), ctypes.c_int(mol.natm),
-            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-        if err != 0:
-            raise RuntimeError('int3c2e_ejk_ip1 failed')
-    buf = buf1 = buf2 = compressed = dm_tensor = dm_tensor1 = tmp = None
+    # Use smaller per-tile batch_size when sharding across multiple tiles so all tiles stay busy
+    n_devs = multi_gpu.num_devices
+    if n_devs > 1 and getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        tile_batch = max(1, min(batch_size, (naux + n_devs * 4 - 1) // (n_devs * 4)))
+        aux_splits = splits_by_blocksize(aux_offsets, tile_batch)
+        batch_size = max(int(aux_offsets[b1] - aux_offsets[b0])
+                         for b0, b1 in zip(aux_splits[:-1], aux_splits[1:]))
+        blksize = min(blksize, batch_size)
+
+    _pack_sym = None
+    for _mod in ('gpu4pyscf.lib.dpnp_helper', 'gpu4pyscf.lib.cupy_helper'):
+        try:
+            _pack_sym = getattr(__import__(_mod, fromlist=['pack_symmetric']), 'pack_symmetric')
+            break
+        except (ImportError, AttributeError):
+            pass
+
+    split_ranges = []
+    _a0 = 0
+    for kb, ke in zip(aux_splits[:-1], aux_splits[1:]):
+        n_in = int(aux_offsets[ke] - aux_offsets[kb])
+        split_ranges.append((int(kb), int(ke), _a0, _a0 + n_in))
+        _a0 += n_in
+
+    _use_kgrad_f32 = (
+        j_factor == 0 and
+        _pack_sym is not None and
+        getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+        dfobj_cache is not None and
+        getattr(dfobj_cache, 'cderi_dtype', None) in (np.float32, np.int16) and
+        os.environ.get('GPU4PYSCF_KGRAD_FP32', '1') == '1'
+    )
+    _use_kgrad_sfp16 = bool(_use_kgrad_f32 and os.environ.get('GPU4PYSCF_KGRAD_SPLIT_FP16', '0') == '1')
+    _use_kgrad_stf32 = bool(not _use_kgrad_sfp16 and _use_kgrad_f32 and os.environ.get('GPU4PYSCF_KGRAD_SPLIT_TF32', '1') == '1')
+    _kgrad_smode = int(os.environ.get('GPU4PYSCF_KGRAD_SGEMM_MODE', '0'))
+    _kgrad_dt = np.float32 if _use_kgrad_f32 else np.float64
+    _split_fp16_k = None
+    _split_tf32_k = None
+    if _use_kgrad_sfp16:
+        from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_fp16_k
+    elif _use_kgrad_stf32:
+        from gpu4pyscf.lib.dpnp_helper import split_to_tf32_pair as _split_tf32_k
+
+    if n_devs > 1 and len(split_ranges) > 1 and getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        # Multi-tile sharded sum_ejk_int3c2e_ip1 across all assigned PVC tiles.
+        # Interleave splits round-robin across tiles so all tiles execute concurrently.
+        # When dm_factor_l is dm_factor_r (RHF/RKS/UKS), dm_oo is already symmetric in
+        # (i, j) so we skip the multi-GB CPU transpose and P2P-copy slices directly
+        # over Xe-Link GPU-to-GPU memory.
+        _dm_oo_sym = (dm_factor_l is dm_factor_r)
+        dm_oo_src = (dm_oo.astype(_kgrad_dt, copy=False) if _use_kgrad_f32 else dm_oo) if _dm_oo_sym else None
+        dm_oo_h = None if _dm_oo_sym else np.ascontiguousarray(dm_oo.get().transpose(0, 2, 1), dtype=_kgrad_dt)
+        dfl_h = np.ascontiguousarray(dm_factor_l.get(), dtype=_kgrad_dt)
+        dfr_h = dfl_h if dm_factor_r is dm_factor_l else np.ascontiguousarray(dm_factor_r.get(), dtype=_kgrad_dt)
+        dm_h = dm.get() if j_factor != 0 else None
+        auxvec_h = auxvec.get() if j_factor != 0 else None
+        shl_pair_off_h = shl_pair_offsets.get()
+        bas_ij_idx_h = bas_ij_idx.get()
+        ksh_off_h = ksh_offsets_gpu.get()
+        gout_h = gout_stride.get()
+        ao_pair_loc_h = ao_pair_loc.get()
+        pair_addr_h = pair_addresses.get().astype(np.int32)
+        n_sp_blocks = len(shl_pair_off_h) - 1
+
+        # Greedy LPT work-balanced bin packing of splits by sum((l_aux+1.5)*n_shells)
+        from pyscf.gto.mole import ANG_OF
+        l_aux_sh = auxmol._bas[:, ANG_OF]
+        split_weights = []
+        for kb, ke, s0, s1 in split_ranges:
+            sh0, sh1 = int(ksh_offsets_cpu[kb]), int(ksh_offsets_cpu[ke])
+            w = float(np.sum(l_aux_sh[sh0:sh1] + 1.5))
+            split_weights.append(w)
+        tile_bins = [[] for _ in range(n_devs)]
+        tile_loads = [0.0] * n_devs
+        for idx_s in np.argsort(split_weights)[::-1]:
+            d_min = int(np.argmin(tile_loads))
+            tile_bins[d_min].append(split_ranges[int(idx_s)])
+            tile_loads[d_min] += split_weights[int(idx_s)]
+
+        if _dm_oo_sym:
+            cp.cuda.Device(dm_oo_src.device.id).synchronize()
+        tile_states = []
+        for d in range(n_devs):
+            my_splits = tile_bins[d]
+            if not my_splits:
+                continue
+            with cp.cuda.Device(d):
+                envs_d = int3c2e_envs if d == int3c2e_envs.device.id else int3c2e_envs.copy()
+                rys_d = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
+                dfl_d = cp.asarray(dfl_h, dtype=_kgrad_dt, order='C')
+                dfr_d = dfl_d if dm_factor_r is dm_factor_l else cp.asarray(dfr_h, dtype=_kgrad_dt, order='C')
+                if _use_kgrad_sfp16:
+                    dfl_hi_d = cp.empty(dfl_d.shape, dtype=np.uint16); dfl_lo_d = cp.empty(dfl_d.shape, dtype=np.uint16)
+                    _split_fp16_k(dfl_d, dfl_hi_d, dfl_lo_d)
+                    if dm_factor_r is dm_factor_l:
+                        dfr_hi_d, dfr_lo_d = dfl_hi_d, dfl_lo_d
+                    else:
+                        dfr_hi_d = cp.empty(dfr_d.shape, dtype=np.uint16); dfr_lo_d = cp.empty(dfr_d.shape, dtype=np.uint16)
+                        _split_fp16_k(dfr_d, dfr_hi_d, dfr_lo_d)
+                elif _use_kgrad_stf32:
+                    dfl_hi_d = cp.empty_like(dfl_d); dfl_lo_d = cp.empty_like(dfl_d)
+                    _split_tf32_k(dfl_d, dfl_hi_d, dfl_lo_d)
+                    if dm_factor_r is dm_factor_l:
+                        dfr_hi_d, dfr_lo_d = dfl_hi_d, dfl_lo_d
+                    else:
+                        dfr_hi_d = cp.empty_like(dfr_d); dfr_lo_d = cp.empty_like(dfr_d)
+                        _split_tf32_k(dfr_d, dfr_hi_d, dfr_lo_d)
+                else:
+                    dfl_hi_d = dfl_lo_d = dfr_hi_d = dfr_lo_d = None
+                dm_d = cp.asarray(dm_h) if j_factor != 0 else None
+                auxvec_d = cp.asarray(auxvec_h) if j_factor != 0 else None
+                sp_off_d = cp.asarray(shl_pair_off_h)
+                bas_ij_d = cp.asarray(bas_ij_idx_h)
+                ksh_off_d = cp.asarray(ksh_off_h)
+                gout_d = cp.asarray(gout_h)
+                ao_ploc_d = cp.asarray(ao_pair_loc_h)
+                paddr_d = cp.asarray(pair_addr_h, dtype=np.int32)
+                buf_d = cp.empty(nao_pair * batch_size, dtype=np.float64)
+                buf1_d = cp.empty((blksize, nao, nao), dtype=_kgrad_dt)
+                buf2_d = cp.empty((blksize, nocc if hermi == 1 else nao, nao), dtype=_kgrad_dt)
+                buf3_d = cp.empty((blksize, nocc, nao), dtype=_kgrad_dt)
+                _sp_dt = np.uint16 if _use_kgrad_sfp16 else np.float32
+                dmoo_hi_buf_d = cp.empty((blksize, nocc, nocc), dtype=_sp_dt) if (_use_kgrad_sfp16 or _use_kgrad_stf32) else None
+                dmoo_lo_buf_d = cp.empty((blksize, nocc, nocc), dtype=_sp_dt) if (_use_kgrad_sfp16 or _use_kgrad_stf32) else None
+                t_hi_buf_d = cp.empty((blksize, nocc, nao), dtype=np.uint16) if _use_kgrad_sfp16 else None
+                t_lo_buf_d = cp.empty((blksize, nocc, nao), dtype=np.uint16) if _use_kgrad_sfp16 else None
+                ejk_d = cp.zeros((mol.natm, 3))
+                ejk_aux_d = cp.zeros((mol.natm, 3))
+                if _dm_oo_sym:
+                    dm_oo_slices_d = []
+                    for _kb, _ke, s0, s1 in my_splits:
+                        sl_src = dm_oo_src[s0:s1]
+                        if d == dm_oo_src.device.id:
+                            dm_oo_slices_d.append(sl_src)
+                        else:
+                            sl_dst = cp.empty(sl_src.shape, dtype=_kgrad_dt)
+                            cp.cuda.runtime.memcpy(
+                                sl_dst.data.ptr, sl_src.data.ptr, sl_src.nbytes,
+                                cp.cuda.runtime.memcpyDeviceToDevice)
+                            dm_oo_slices_d.append(sl_dst)
+                else:
+                    dm_oo_slices_d = [
+                        cp.asarray(dm_oo_h[s0:s1], dtype=_kgrad_dt) for _kb, _ke, s0, s1 in my_splits
+                    ]
+                tile_states.append({
+                    'd': d, 'splits': my_splits, 'dm_oo_slices': dm_oo_slices_d,
+                    'envs': envs_d, 'rys': rys_d, 'dfl': dfl_d, 'dfr': dfr_d,
+                    'dfl_hi': dfl_hi_d, 'dfl_lo': dfl_lo_d, 'dfr_hi': dfr_hi_d, 'dfr_lo': dfr_lo_d,
+                    'dmoo_hi': dmoo_hi_buf_d, 'dmoo_lo': dmoo_lo_buf_d,
+                    't_hi': t_hi_buf_d, 't_lo': t_lo_buf_d,
+                    'dm': dm_d, 'auxvec': auxvec_d, 'sp_off': sp_off_d,
+                    'bas_ij': bas_ij_d, 'ksh_off': ksh_off_d, 'gout': gout_d,
+                    'ao_ploc': ao_ploc_d, 'paddr': paddr_d,
+                    'buf': buf_d, 'buf1': buf1_d, 'buf2': buf2_d, 'buf3': buf3_d,
+                    'ejk': ejk_d, 'ejk_aux': ejk_aux_d,
+                })
+        max_rounds = max((len(st['splits']) for st in tile_states), default=0)
+        mkl_k = cp.cuda.cublas._onemkl() if _use_kgrad_f32 else None
+        for r_idx in range(max_rounds):
+            for st in tile_states:
+                if r_idx >= len(st['splits']):
+                    continue
+                kbatch, kend, s_aux0, s_aux1 = st['splits'][r_idx]
+                dm_oo_slice = st['dm_oo_slices'][r_idx]
+                with cp.cuda.Device(st['d']):
+                    naux_in_batch = s_aux1 - s_aux0
+                    aux_ao_offset = int(aux_loc[ksh_offsets_cpu[kbatch]])
+                    compressed = ndarray((nao_pair, naux_in_batch), buffer=st['buf'])
+                    for k0, k1 in lib.prange(0, naux_in_batch, blksize):
+                        dk = k1 - k0
+                        dm_tensor = ndarray((nao, nao, dk), dtype=_kgrad_dt, buffer=st['buf1'])
+                        tmp = ndarray((nocc, nao, dk), dtype=_kgrad_dt, buffer=st['buf2'])
+                        tmp_riq = ndarray((dk, nocc, nao), dtype=_kgrad_dt, buffer=st['buf3'])
+                        if _use_kgrad_sfp16:
+                            inv_s = 1.0 / 2048.0
+                            sl_k = dm_oo_slice[k0:k1]
+                            s_hi = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=st['dmoo_hi'])
+                            s_lo = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=st['dmoo_lo'])
+                            _split_fp16_k(sl_k, s_hi, s_lo)
+                            dfl_hi_p, dfl_lo_p = int(st['dfl_hi'].data.ptr), int(st['dfl_lo'].data.ptr)
+                            s_hi_p, s_lo_p = int(s_hi.data.ptr), int(s_lo.data.ptr)
+                            tr_p = int(tmp_riq.data.ptr)
+                            mkl_k.onemkl_hgemm_f32(1, 0, nao, dk * nocc, nocc, 1.0, dfl_hi_p, nocc, s_hi_p, nocc, 0.0, tr_p, nao)
+                            mkl_k.onemkl_hgemm_f32(1, 0, nao, dk * nocc, nocc, inv_s, dfl_lo_p, nocc, s_hi_p, nocc, 1.0, tr_p, nao)
+                            mkl_k.onemkl_hgemm_f32(1, 0, nao, dk * nocc, nocc, inv_s, dfl_hi_p, nocc, s_lo_p, nocc, 1.0, tr_p, nao)
+                            tmp[:] = tmp_riq.transpose(1, 2, 0)
+                            t_hi = ndarray((nocc, nao, dk), dtype=np.uint16, buffer=st['t_hi'])
+                            t_lo = ndarray((nocc, nao, dk), dtype=np.uint16, buffer=st['t_lo'])
+                            _split_fp16_k(tmp, t_hi, t_lo)
+                            t_hi_p, t_lo_p = int(t_hi.data.ptr), int(t_lo.data.ptr)
+                            dfr_hi_p, dfr_lo_p = int(st['dfr_hi'].data.ptr), int(st['dfr_lo'].data.ptr)
+                            dmt_p = int(dm_tensor.data.ptr)
+                            alpha_k = float(-.5 * k_factor)
+                            mkl_k.onemkl_hgemm_f32(0, 0, nao * dk, nao, nocc, alpha_k, t_hi_p, nao * dk, dfr_hi_p, nocc, 0.0, dmt_p, nao * dk)
+                            mkl_k.onemkl_hgemm_f32(0, 0, nao * dk, nao, nocc, alpha_k * inv_s, t_lo_p, nao * dk, dfr_hi_p, nocc, 1.0, dmt_p, nao * dk)
+                            mkl_k.onemkl_hgemm_f32(0, 0, nao * dk, nao, nocc, alpha_k * inv_s, t_hi_p, nao * dk, dfr_lo_p, nocc, 1.0, dmt_p, nao * dk)
+                        elif _use_kgrad_stf32:
+                            sl_k = dm_oo_slice[k0:k1]
+                            s_hi = ndarray((dk, nocc, nocc), dtype=np.float32, buffer=st['dmoo_hi'])
+                            s_lo = ndarray((dk, nocc, nocc), dtype=np.float32, buffer=st['dmoo_lo'])
+                            _split_tf32_k(sl_k, s_hi, s_lo)
+                            dfl_hi_p, dfl_lo_p = int(st['dfl_hi'].data.ptr), int(st['dfl_lo'].data.ptr)
+                            s_hi_p, s_lo_p = int(s_hi.data.ptr), int(s_lo.data.ptr)
+                            tr_p = int(tmp_riq.data.ptr)
+                            mkl_k.onemkl_sgemm(1, 0, nao, dk * nocc, nocc, 1.0, dfl_hi_p, nocc, s_hi_p, nocc, 0.0, tr_p, nao, 1)
+                            mkl_k.onemkl_sgemm(1, 0, nao, dk * nocc, nocc, 1.0, dfl_lo_p, nocc, s_hi_p, nocc, 1.0, tr_p, nao, 1)
+                            mkl_k.onemkl_sgemm(1, 0, nao, dk * nocc, nocc, 1.0, dfl_hi_p, nocc, s_lo_p, nocc, 1.0, tr_p, nao, 1)
+                            tmp[:] = tmp_riq.transpose(1, 2, 0)
+                            t_lo = ndarray((nocc, nao, dk), dtype=np.float32, buffer=st['buf3'])
+                            _split_tf32_k(tmp, tmp, t_lo)
+                            t_hi_p, t_lo_p = int(tmp.data.ptr), int(t_lo.data.ptr)
+                            dfr_hi_p, dfr_lo_p = int(st['dfr_hi'].data.ptr), int(st['dfr_lo'].data.ptr)
+                            dmt_p = int(dm_tensor.data.ptr)
+                            alpha_k = float(-.5 * k_factor)
+                            mkl_k.onemkl_sgemm(0, 0, nao * dk, nao, nocc, alpha_k, t_hi_p, nao * dk, dfr_hi_p, nocc, 0.0, dmt_p, nao * dk, 1)
+                            mkl_k.onemkl_sgemm(0, 0, nao * dk, nao, nocc, alpha_k, t_lo_p, nao * dk, dfr_hi_p, nocc, 1.0, dmt_p, nao * dk, 1)
+                            mkl_k.onemkl_sgemm(0, 0, nao * dk, nao, nocc, alpha_k, t_hi_p, nao * dk, dfr_lo_p, nocc, 1.0, dmt_p, nao * dk, 1)
+                        elif _use_kgrad_f32:
+                            sl_k = dm_oo_slice[k0:k1]
+                            mkl_k.onemkl_sgemm(
+                                1, 0, nao, dk * nocc, nocc, 1.0,
+                                int(st['dfl'].data.ptr), nocc,
+                                int(sl_k.data.ptr), nocc,
+                                0.0, int(tmp_riq.data.ptr), nao, _kgrad_smode)
+                            tmp[:] = tmp_riq.transpose(1, 2, 0)
+                            mkl_k.onemkl_sgemm(
+                                0, 0, nao * dk, nao, nocc, float(-.5 * k_factor),
+                                int(tmp.data.ptr), nao * dk,
+                                int(st['dfr'].data.ptr), nocc,
+                                0.0, int(dm_tensor.data.ptr), nao * dk, _kgrad_smode)
+                        else:
+                            beta = 0
+                            if j_factor != 0:
+                                cp.multiply(st['dm'][:,:,None], st['auxvec'][s_aux0+k0:s_aux0+k1], out=dm_tensor)
+                                beta = j_factor
+                            contract('rij,qj->riq', dm_oo_slice[k0:k1], st['dfl'], out=tmp_riq)
+                            tmp[:] = tmp_riq.transpose(1, 2, 0)
+                            contract('iqr,pi->pqr', tmp, st['dfr'], -.5*k_factor, beta, out=dm_tensor)
+                        if _pack_sym is not None:
+                            _pack_sym(dm_tensor, st['paddr'], nao, sym_add=(hermi != 1),
+                                      out=compressed[:, k0:k1])
+                        elif hermi == 1:
+                            cp.take(dm_tensor.reshape(-1, dk), st['paddr'], axis=0,
+                                    out=compressed[:, k0:k1])
+                        else:
+                            dm_tensor1 = ndarray((nao, nao, dk), buffer=st['buf2'])
+                            dm_tensor1[:] = dm_tensor.transpose(1, 0, 2)
+                            dm_tensor1[:] += dm_tensor
+                            cp.take(dm_tensor1.reshape(-1, dk), st['paddr'], axis=0,
+                                    out=compressed[:, k0:k1])
+                    err = kern(
+                        ctypes.cast(st['ejk'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(st['ejk_aux'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
+                        lib.c_null_ptr(),
+                        ctypes.c_int(1),
+                        ctypes.byref(st['envs']), ctypes.byref(st['rys']),
+                        ctypes.c_int(shm_size_max),
+                        ctypes.c_int(n_sp_blocks),
+                        ctypes.c_int(kend - kbatch),
+                        ctypes.cast(st['sp_off'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(st['bas_ij'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(st['ksh_off'][kbatch:].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(st['gout'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(st['ao_ploc'].data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(aux_ao_offset),
+                        ctypes.c_int(nao), ctypes.c_int(nao_pair),
+                        ctypes.c_int(naux_in_batch), ctypes.c_int(mol.natm),
+                        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                    if err != 0:
+                        raise RuntimeError('int3c2e_ejk_ip1 failed')
+        ejk_sum = np.zeros((mol.natm, 3), dtype=np.float64)
+        ejk_aux_sum = np.zeros((mol.natm, 3), dtype=np.float64)
+        for st in tile_states:
+            with cp.cuda.Device(st['d']):
+                ejk_sum += st['ejk'].get()
+                ejk_aux_sum += st['ejk_aux'].get()
+        ejk = cp.asarray(ejk_sum)
+        ejk_aux = cp.asarray(ejk_aux_sum)
+    else:
+        aux0 = aux1 = 0
+        buf = cp.empty((nao_pair*batch_size), dtype=np.float64)
+        buf1 = cp.empty((blksize, nao, nao), dtype=_kgrad_dt)
+        # Only non-Hermitian densities reuse this buffer for an AO-sized transpose.
+        buf2 = cp.empty((blksize, nocc if hermi == 1 else nao, nao), dtype=_kgrad_dt)
+        buf3 = cp.empty((blksize, nocc, nao), dtype=_kgrad_dt)
+        if _use_kgrad_f32:
+            dfl_k = cp.ascontiguousarray(dm_factor_l, dtype=np.float32)
+            dfr_k = dfl_k if (dm_factor_l is dm_factor_r) else cp.ascontiguousarray(dm_factor_r, dtype=np.float32)
+            dm_oo_rij = cp.ascontiguousarray(dm_oo if (dm_factor_l is dm_factor_r) else dm_oo.transpose(0, 2, 1), dtype=np.float32)
+            mkl_k = cp.cuda.cublas._onemkl()
+            if _use_kgrad_sfp16:
+                dfl_hi = cp.empty(dfl_k.shape, dtype=np.uint16); dfl_lo = cp.empty(dfl_k.shape, dtype=np.uint16)
+                _split_fp16_k(dfl_k, dfl_hi, dfl_lo)
+                if dm_factor_l is dm_factor_r:
+                    dfr_hi, dfr_lo = dfl_hi, dfl_lo
+                else:
+                    dfr_hi = cp.empty(dfr_k.shape, dtype=np.uint16); dfr_lo = cp.empty(dfr_k.shape, dtype=np.uint16)
+                    _split_fp16_k(dfr_k, dfr_hi, dfr_lo)
+                dmoo_hi_buf = cp.empty((blksize, nocc, nocc), dtype=np.uint16)
+                dmoo_lo_buf = cp.empty((blksize, nocc, nocc), dtype=np.uint16)
+                t_hi_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
+                t_lo_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
+            elif _use_kgrad_stf32:
+                dfl_hi = cp.empty_like(dfl_k); dfl_lo = cp.empty_like(dfl_k)
+                _split_tf32_k(dfl_k, dfl_hi, dfl_lo)
+                if dm_factor_l is dm_factor_r:
+                    dfr_hi, dfr_lo = dfl_hi, dfl_lo
+                else:
+                    dfr_hi = cp.empty_like(dfr_k); dfr_lo = cp.empty_like(dfr_k)
+                    _split_tf32_k(dfr_k, dfr_hi, dfr_lo)
+                dmoo_hi_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)
+                dmoo_lo_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)
+        else:
+            dfl_k = dm_factor_l
+            dfr_k = dm_factor_r
+            dm_oo_rij = dm_oo if (dm_factor_l is dm_factor_r) else cp.ascontiguousarray(dm_oo.transpose(0, 2, 1))
+            mkl_k = None
+        ejk = cp.zeros((mol.natm, 3))
+        ejk_aux = cp.zeros((mol.natm, 3))
+        pair_addr_i32 = cp.asarray(pair_addresses, dtype=np.int32)
+        for kbatch, kend in zip(aux_splits[:-1], aux_splits[1:]):
+            naux_in_batch = aux_offsets[kend] - aux_offsets[kbatch]
+            aux_ao_offset = aux_loc[ksh_offsets_cpu[kbatch]]
+            compressed = ndarray((nao_pair, naux_in_batch), buffer=buf)
+            for k0, k1 in lib.prange(0, naux_in_batch, blksize):
+                dk = k1 - k0
+                aux0, aux1 = aux1, aux1 + dk
+                dm_tensor = ndarray((nao,nao,dk), dtype=_kgrad_dt, buffer=buf1)
+                tmp = ndarray((nocc,nao,dk), dtype=_kgrad_dt, buffer=buf2)
+                tmp_riq = ndarray((dk, nocc, nao), dtype=_kgrad_dt, buffer=buf3)
+                if _use_kgrad_sfp16:
+                    inv_s = 1.0 / 2048.0
+                    sl_k = dm_oo_rij[aux0:aux1]
+                    s_hi = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=dmoo_hi_buf)
+                    s_lo = ndarray((dk, nocc, nocc), dtype=np.uint16, buffer=dmoo_lo_buf)
+                    _split_fp16_k(sl_k, s_hi, s_lo)
+                    dfl_hi_p, dfl_lo_p = int(dfl_hi.data.ptr), int(dfl_lo.data.ptr)
+                    s_hi_p, s_lo_p = int(s_hi.data.ptr), int(s_lo.data.ptr)
+                    tr_p = int(tmp_riq.data.ptr)
+                    mkl_k.onemkl_hgemm_f32(1, 0, nao, dk * nocc, nocc, 1.0, dfl_hi_p, nocc, s_hi_p, nocc, 0.0, tr_p, nao)
+                    mkl_k.onemkl_hgemm_f32(1, 0, nao, dk * nocc, nocc, inv_s, dfl_lo_p, nocc, s_hi_p, nocc, 1.0, tr_p, nao)
+                    mkl_k.onemkl_hgemm_f32(1, 0, nao, dk * nocc, nocc, inv_s, dfl_hi_p, nocc, s_lo_p, nocc, 1.0, tr_p, nao)
+                    tmp[:] = tmp_riq.transpose(1, 2, 0)
+                    t_hi = ndarray((nocc, nao, dk), dtype=np.uint16, buffer=t_hi_buf)
+                    t_lo = ndarray((nocc, nao, dk), dtype=np.uint16, buffer=t_lo_buf)
+                    _split_fp16_k(tmp, t_hi, t_lo)
+                    t_hi_p, t_lo_p = int(t_hi.data.ptr), int(t_lo.data.ptr)
+                    dfr_hi_p, dfr_lo_p = int(dfr_hi.data.ptr), int(dfr_lo.data.ptr)
+                    dmt_p = int(dm_tensor.data.ptr)
+                    alpha_k = float(-.5 * k_factor)
+                    mkl_k.onemkl_hgemm_f32(0, 0, nao * dk, nao, nocc, alpha_k, t_hi_p, nao * dk, dfr_hi_p, nocc, 0.0, dmt_p, nao * dk)
+                    mkl_k.onemkl_hgemm_f32(0, 0, nao * dk, nao, nocc, alpha_k * inv_s, t_lo_p, nao * dk, dfr_hi_p, nocc, 1.0, dmt_p, nao * dk)
+                    mkl_k.onemkl_hgemm_f32(0, 0, nao * dk, nao, nocc, alpha_k * inv_s, t_hi_p, nao * dk, dfr_lo_p, nocc, 1.0, dmt_p, nao * dk)
+                elif _use_kgrad_stf32:
+                    sl_k = dm_oo_rij[aux0:aux1]
+                    s_hi = ndarray((dk, nocc, nocc), dtype=np.float32, buffer=dmoo_hi_buf)
+                    s_lo = ndarray((dk, nocc, nocc), dtype=np.float32, buffer=dmoo_lo_buf)
+                    _split_tf32_k(sl_k, s_hi, s_lo)
+                    dfl_hi_p, dfl_lo_p = int(dfl_hi.data.ptr), int(dfl_lo.data.ptr)
+                    s_hi_p, s_lo_p = int(s_hi.data.ptr), int(s_lo.data.ptr)
+                    tr_p = int(tmp_riq.data.ptr)
+                    mkl_k.onemkl_sgemm(1, 0, nao, dk * nocc, nocc, 1.0, dfl_hi_p, nocc, s_hi_p, nocc, 0.0, tr_p, nao, 1)
+                    mkl_k.onemkl_sgemm(1, 0, nao, dk * nocc, nocc, 1.0, dfl_lo_p, nocc, s_hi_p, nocc, 1.0, tr_p, nao, 1)
+                    mkl_k.onemkl_sgemm(1, 0, nao, dk * nocc, nocc, 1.0, dfl_hi_p, nocc, s_lo_p, nocc, 1.0, tr_p, nao, 1)
+                    tmp[:] = tmp_riq.transpose(1, 2, 0)
+                    t_lo = ndarray((nocc, nao, dk), dtype=np.float32, buffer=buf3)
+                    _split_tf32_k(tmp, tmp, t_lo)
+                    t_hi_p, t_lo_p = int(tmp.data.ptr), int(t_lo.data.ptr)
+                    dfr_hi_p, dfr_lo_p = int(dfr_hi.data.ptr), int(dfr_lo.data.ptr)
+                    dmt_p = int(dm_tensor.data.ptr)
+                    alpha_k = float(-.5 * k_factor)
+                    mkl_k.onemkl_sgemm(0, 0, nao * dk, nao, nocc, alpha_k, t_hi_p, nao * dk, dfr_hi_p, nocc, 0.0, dmt_p, nao * dk, 1)
+                    mkl_k.onemkl_sgemm(0, 0, nao * dk, nao, nocc, alpha_k, t_lo_p, nao * dk, dfr_hi_p, nocc, 1.0, dmt_p, nao * dk, 1)
+                    mkl_k.onemkl_sgemm(0, 0, nao * dk, nao, nocc, alpha_k, t_hi_p, nao * dk, dfr_lo_p, nocc, 1.0, dmt_p, nao * dk, 1)
+                elif _use_kgrad_f32:
+                    sl_k = dm_oo_rij[aux0:aux1]
+                    mkl_k.onemkl_sgemm(
+                        1, 0, nao, dk * nocc, nocc, 1.0,
+                        int(dfl_k.data.ptr), nocc,
+                        int(sl_k.data.ptr), nocc,
+                        0.0, int(tmp_riq.data.ptr), nao, _kgrad_smode)
+                    tmp[:] = tmp_riq.transpose(1, 2, 0)
+                    mkl_k.onemkl_sgemm(
+                        0, 0, nao * dk, nao, nocc, float(-.5 * k_factor),
+                        int(tmp.data.ptr), nao * dk,
+                        int(dfr_k.data.ptr), nocc,
+                        0.0, int(dm_tensor.data.ptr), nao * dk, _kgrad_smode)
+                else:
+                    beta = 0
+                    if j_factor != 0:
+                        cp.multiply(dm[:,:,None], auxvec[aux0:aux1], out=dm_tensor)
+                        beta = j_factor
+                    contract('rij,qj->riq', dm_oo_rij[aux0:aux1], dfl_k, out=tmp_riq)
+                    tmp[:] = tmp_riq.transpose(1, 2, 0)
+                    contract('iqr,pi->pqr', tmp, dfr_k, -.5*k_factor, beta, out=dm_tensor)
+                if _pack_sym is not None:
+                    _pack_sym(dm_tensor, pair_addr_i32, nao, sym_add=(hermi != 1),
+                              out=compressed[:,k0:k1])
+                elif hermi == 1:
+                    cp.take(dm_tensor.reshape(-1,dk), pair_addresses, axis=0,
+                            out=compressed[:,k0:k1])
+                else:
+                    dm_tensor1 = ndarray((nao,nao,dk), buffer=buf2)
+                    dm_tensor1[:] = dm_tensor.transpose(1,0,2)
+                    dm_tensor1[:] += dm_tensor
+                    cp.take(dm_tensor1.reshape(-1,dk), pair_addresses, axis=0,
+                            out=compressed[:,k0:k1])
+            err = kern(
+                ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
+                ctypes.cast(ejk_aux.data.ptr, ctypes.c_void_p),
+                ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
+                lib.c_null_ptr(),
+                ctypes.c_int(1),
+                ctypes.byref(int3c2e_envs), ctypes.byref(rys),
+                ctypes.c_int(shm_size_max),
+                ctypes.c_int(len(shl_pair_offsets) - 1),
+                ctypes.c_int(kend-kbatch),
+                ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
+                ctypes.cast(ksh_offsets_gpu[kbatch:].data.ptr, ctypes.c_void_p),
+                ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
+                ctypes.cast(ao_pair_loc.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(aux_ao_offset),
+                ctypes.c_int(nao), ctypes.c_int(nao_pair),
+                ctypes.c_int(naux_in_batch), ctypes.c_int(mol.natm),
+                ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+            if err != 0:
+                raise RuntimeError('int3c2e_ejk_ip1 failed')
+        buf = buf1 = buf2 = compressed = dm_tensor = tmp = None
     if hermi == 1:
         ejk *= 2
         ejk_aux *= 2
@@ -265,7 +838,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     ejk = ejk.get()
     return ejk
 
-def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose=None):
+def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose=None, dfobj_j=None):
     '''
     Computes the first-order derivatives of the Coulomb energy
     '''
@@ -274,22 +847,53 @@ def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
 
+    dm_orig = dm
     dm = mol.apply_C_mat_CT(dm)
     if hermi != 1:
         dm = transpose_sum(dm, inplace=True)
         dm[:] *= .5
-    auxvec = int3c2e_opt.contract_dm(dm, hermi=1)
-    naux = len(auxvec)
-    t0 = log.timer_debug1('contract dm', *t0)
-    j2c = int2c2e(auxmol)
-
-    auxvec = auxmol.CT_dot_mat(auxvec)
-    if mol.omega <= 0 and not auxmol.mol.cart:
-        auxvec = _gen_metric_solver(j2c, 'CD')(auxvec)
+    # Reuse SCF's fast multi-tile MD j_engine + cached j2c solver when available
+    # (~0.5s vs ~10.3s for single-tile Rys contract_dm + int2c2e + cholesky).
+    _j_eng = None
+    _cd_entry = None
+    if dfobj_j is not None:
+        if getattr(dfobj_j, 'j_auxbasis', None) is not None:
+            _j_eng = getattr(dfobj_j, '_j_engine_j', None)
+            _cd_entry = getattr(dfobj_j, '_cd_j2c_j', None)
+        else:
+            _j_eng = getattr(dfobj_j, 'j_engine', None)
+            _cd_entry = getattr(dfobj_j, '_cd_j2c', None)
+    if (_j_eng is not None and _cd_entry is not None and
+            _j_eng.auxmol.mol.nao == auxmol.mol.nao and
+            getattr(_j_eng.mol.mol, 'omega', 0) == getattr(mol.mol, 'omega', 0)):
+        dm_je = _j_eng.mol.apply_C_mat_CT(dm_orig)
+        if hermi != 1:
+            dm_je = transpose_sum(dm_je, inplace=True)
+            dm_je[:] *= .5
+        rhoj = _j_eng.contract_dm(dm_je, hermi=1)
+        rhoj = _j_eng.auxmol.apply_CT_dot(rhoj, axis=-1)
+        j2c_cd, tag = _cd_entry
+        if tag == 'cd':
+            rhoj = solve_triangular(j2c_cd, rhoj, lower=True)
+            rhoj = solve_triangular(j2c_cd.T, rhoj, lower=False)
+        else:
+            rhoj = rhoj.dot(j2c_cd).dot(j2c_cd.T)
+        auxvec = auxmol.C_dot_mat(rhoj)
+        naux = len(auxvec)
+        t0 = log.timer_debug1('contract dm (fast j_engine)', *t0)
     else:
-        auxvec = _gen_metric_solver(j2c, 'ED')(auxvec)
-    auxvec = auxmol.C_dot_mat(auxvec)
-    j2c = None
+        auxvec = int3c2e_opt.contract_dm(dm, hermi=1)
+        naux = len(auxvec)
+        t0 = log.timer_debug1('contract dm', *t0)
+        j2c = int2c2e(auxmol)
+
+        auxvec = auxmol.CT_dot_mat(auxvec)
+        if mol.omega <= 0 and not auxmol.mol.cart:
+            auxvec = _gen_metric_solver(j2c, 'CD')(auxvec)
+        else:
+            auxvec = _gen_metric_solver(j2c, 'ED')(auxvec)
+        auxvec = auxmol.C_dot_mat(auxvec)
+        j2c = None
 
     nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
         gout_width=54, deriv=(1,0,0))
@@ -298,44 +902,123 @@ def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose
     shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
     bas_ij_idx, shl_pair_offsets = mol.aggregate_shl_pairs(
         int3c2e_opt.bas_ij_cache, nsp_per_block[0]*16)
-    # Split auxbasis into small batches for load balance
+    # Larger ksh batches on 1 tile cut atomicAdd contention; smaller on multi-tile for balance
+    n_devs = multi_gpu.num_devices
+    _k_grp = 128 if (n_devs == 1 and getattr(cp, '__gpu4pyscf_cupy_facade__', False)) else 16
     _, aux_counts = _split_l_ctr_groups(
-        auxmol.uniq_l_ctr, auxmol.l_ctr_counts, [16]*(laux+1))
+        auxmol.uniq_l_ctr, auxmol.l_ctr_counts, [_k_grp]*(laux+1))
     ksh_offsets_cpu = np.append(0, np.cumsum(aux_counts))
     ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
     rys = _get_rys_table()
     kern = libvhf_rys.sum_ejk_int3c2e_ip1
-    ej = cp.zeros((mol.natm, 3))
-    if auxbasis_response:
-        ej_aux = cp.zeros_like(ej)
-        ej_aux_ptr = ctypes.cast(ej_aux.data.ptr, ctypes.c_void_p)
+    n_ksh_blocks = len(ksh_offsets_cpu) - 1
+    if n_devs > 1 and n_ksh_blocks >= n_devs and getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        # Shard J-gradient sum_ejk_int3c2e_ip1 across all PVC tiles using
+        # angular-momentum-weighted ksh splits so high-L aux shells balance cleanly.
+        from pyscf.gto.mole import ANG_OF
+        l_aux_sh = auxmol._bas[:, ANG_OF]
+        k_weights = np.array([
+            float(np.sum(l_aux_sh[k0:k1] + 1.5))
+            for k0, k1 in zip(ksh_offsets_cpu[:-1], ksh_offsets_cpu[1:])
+        ], dtype=np.float64)
+        k_cdf = np.cumsum(k_weights)
+        tot_kw = float(k_cdf[-1]) if len(k_cdf) > 0 else 0.0
+        if tot_kw > 0:
+            k_splits = [0] + [int(np.searchsorted(k_cdf, tot_kw * i / n_devs)) for i in range(1, n_devs)] + [n_ksh_blocks]
+        else:
+            k_splits = list(np.linspace(0, n_ksh_blocks, n_devs + 1, dtype=int))
+        dm_h = dm.get()
+        auxvec_h = auxvec.get()
+        sp_off_h = shl_pair_offsets.get()
+        bas_ij_h = bas_ij_idx.get()
+        ksh_off_h = ksh_offsets_gpu.get()
+        gout_h = gout_stride.get()
+        n_sp_blocks = len(sp_off_h) - 1
+        tile_handles = []
+        for d in range(n_devs):
+            kb0, kb1 = int(k_splits[d]), int(k_splits[d + 1])
+            if kb1 <= kb0:
+                continue
+            with cp.cuda.Device(d):
+                envs_d = int3c2e_envs if d == int3c2e_envs.device.id else int3c2e_envs.copy()
+                rys_d = _get_rys_table()
+                dm_d = cp.asarray(dm_h)
+                auxvec_d = cp.asarray(auxvec_h)
+                sp_off_d = cp.asarray(sp_off_h)
+                bas_ij_d = cp.asarray(bas_ij_h)
+                ksh_off_d = cp.asarray(ksh_off_h[kb0:kb1 + 1], dtype=np.int32)
+                gout_d = cp.asarray(gout_h)
+                ej_d = cp.zeros((mol.natm, 3))
+                if auxbasis_response:
+                    ej_aux_d = cp.zeros_like(ej_d)
+                    ej_aux_ptr_d = ctypes.cast(ej_aux_d.data.ptr, ctypes.c_void_p)
+                else:
+                    ej_aux_d = None
+                    ej_aux_ptr_d = lib.c_null_ptr()
+                err = kern(
+                    ctypes.cast(ej_d.data.ptr, ctypes.c_void_p), ej_aux_ptr_d,
+                    ctypes.cast(dm_d.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(auxvec_d.data.ptr, ctypes.c_void_p),
+                    ctypes.c_int(1),
+                    ctypes.byref(envs_d), ctypes.byref(rys_d),
+                    ctypes.c_int(shm_size_max),
+                    ctypes.c_int(n_sp_blocks),
+                    ctypes.c_int(kb1 - kb0),
+                    ctypes.cast(sp_off_d.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(bas_ij_d.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(ksh_off_d.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(gout_d.data.ptr, ctypes.c_void_p),
+                    lib.c_null_ptr(),
+                    ctypes.c_int(0),
+                    ctypes.c_int(0), ctypes.c_int(0),
+                    ctypes.c_int(naux), ctypes.c_int(mol.natm),
+                    ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                if err != 0:
+                    raise RuntimeError('int3c2e_ejk_ip1 failed')
+                tile_handles.append((d, ej_d, ej_aux_d, dm_d, auxvec_d, sp_off_d,
+                                     bas_ij_d, ksh_off_d, gout_d, envs_d, rys_d))
+        ej_sum = np.zeros((mol.natm, 3), dtype=np.float64)
+        ej_aux_sum = np.zeros((mol.natm, 3), dtype=np.float64)
+        for d, ej_d, ej_aux_d, *_rest in tile_handles:
+            with cp.cuda.Device(d):
+                ej_sum += ej_d.get()
+                if ej_aux_d is not None:
+                    ej_aux_sum += ej_aux_d.get()
+        ej = ej_sum * 2
+        if auxbasis_response:
+            ej_aux = cp.asarray(ej_aux_sum)
     else:
-        ej_aux_ptr = lib.c_null_ptr()
+        ej = cp.zeros((mol.natm, 3))
+        if auxbasis_response:
+            ej_aux = cp.zeros_like(ej)
+            ej_aux_ptr = ctypes.cast(ej_aux.data.ptr, ctypes.c_void_p)
+        else:
+            ej_aux_ptr = lib.c_null_ptr()
 
-    err = kern(
-        ctypes.cast(ej.data.ptr, ctypes.c_void_p), ej_aux_ptr,
-        ctypes.cast(dm.data.ptr, ctypes.c_void_p),
-        ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
-        ctypes.c_int(1),
-        ctypes.byref(int3c2e_envs), ctypes.byref(rys),
-        ctypes.c_int(shm_size_max),
-        ctypes.c_int(len(shl_pair_offsets) - 1),
-        ctypes.c_int(len(ksh_offsets_cpu) - 1),
-        ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-        ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
-        ctypes.cast(ksh_offsets_gpu.data.ptr, ctypes.c_void_p),
-        ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
-        lib.c_null_ptr(),
-        ctypes.c_int(0),
-        ctypes.c_int(0), ctypes.c_int(0),
-        ctypes.c_int(naux), ctypes.c_int(mol.natm),
-        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-    if err != 0:
-        raise RuntimeError('int3c2e_ejk_ip1 failed')
-    ej *= 2
-    ej = ej.get()
+        err = kern(
+            ctypes.cast(ej.data.ptr, ctypes.c_void_p), ej_aux_ptr,
+            ctypes.cast(dm.data.ptr, ctypes.c_void_p),
+            ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(1),
+            ctypes.byref(int3c2e_envs), ctypes.byref(rys),
+            ctypes.c_int(shm_size_max),
+            ctypes.c_int(len(shl_pair_offsets) - 1),
+            ctypes.c_int(len(ksh_offsets_cpu) - 1),
+            ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
+            ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
+            ctypes.cast(ksh_offsets_gpu.data.ptr, ctypes.c_void_p),
+            ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
+            lib.c_null_ptr(),
+            ctypes.c_int(0),
+            ctypes.c_int(0), ctypes.c_int(0),
+            ctypes.c_int(naux), ctypes.c_int(mol.natm),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+        if err != 0:
+            raise RuntimeError('int3c2e_ejk_ip1 failed')
+        ej *= 2
+        ej = ej.get()
     t0 = log.timer_debug1('contract int3c2e_ejk_ip1', *t0)
 
     # (d/dX P|Q) contributions
@@ -432,14 +1115,50 @@ class Gradients(rhf_grad.Gradients):
                     dm, j_factor, 0, hermi=hermi, verbose=verbose)
             return ejk
         mol = mf.with_df.mol
-        auxmol = mf.with_df.auxmol
-        mf.with_df.reset() # Release GPU memory
-        with mol.with_range_coulomb(omega), auxmol.with_range_coulomb(omega):
-            sorted_mol = SortedMole.from_mol(mol, decontract=True)
-            int3c2e_opt = Int3c2eOpt(sorted_mol, auxmol).build()
+        if k_factor == 0 and getattr(mf.with_df, 'j_auxbasis', None) is not None:
+            auxmol = getattr(mf.with_df, '_j_auxmol', None)
+            if auxmol is None:
+                from pyscf.df import addons as df_addons
+                auxmol = df_addons.make_auxmol(mol, mf.with_df.j_auxbasis)
+            df_cache = None
+        else:
+            # Check if SCF cached a matching cderi tensor we can reuse for dm_oo
+            df_cache = None
+            if k_factor != 0:
+                if omega is None or omega == 0:
+                    if getattr(mf.with_df, '_cderi', None) is not None:
+                        df_cache = mf.with_df
+                else:
+                    om_n, lr_n, sr_n = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
+                    lr_s = "%.6f" % lr_n if lr_n is not None else "None"
+                    sr_s = "%.6f" % sr_n if sr_n is not None else "None"
+                    key = 'omega_%.6f_lr_factor_%s_sr_factor_%s' % (om_n, lr_s, sr_s)
+                    cand = getattr(mf.with_df, '_rsh_df', {}).get(key)
+                    if cand is not None and getattr(cand, '_cderi', None) is not None:
+                        df_cache = cand
+            auxmol = (df_cache.auxmol if df_cache is not None else mf.with_df.auxmol)
+            if auxmol is None:
+                from pyscf.df import addons as df_addons
+                auxmol = df_addons.make_auxmol(mol, mf.with_df.auxbasis)
+            if df_cache is None and k_factor != 0:
+                mf.with_df.reset() # Release GPU memory only when no cache will be reused
+        grad_cutoff = getattr(mf.with_df, 'int3c2e_cutoff', 1e-14)
+        # Cache Int3c2eOpt across J-grad (omega=0) and RSH K-grad (lr_factor>0)
+        # when mol/auxmol/cutoff match, avoiding a redundant ~3.5s pair-list rebuild.
+        _opt_cache = getattr(self, '_int3c2e_opt_cache', None)
+        _opt_key = (id(mol), id(auxmol), grad_cutoff, 0.0 if (omega is None or omega == 0 or (lr_factor is not None and lr_factor > 0)) else float(omega))
+        if _opt_cache is not None and _opt_cache[0] == _opt_key:
+            int3c2e_opt = _opt_cache[1]
+        else:
+            _om_build = None if _opt_key[3] == 0.0 else omega
+            with mol.with_range_coulomb(_om_build), auxmol.with_range_coulomb(_om_build):
+                sorted_mol = SortedMole.from_mol(mol, decontract=True)
+                int3c2e_opt = Int3c2eOpt(sorted_mol, auxmol).build(cutoff=grad_cutoff)
+            self._int3c2e_opt_cache = (_opt_key, int3c2e_opt)
         return _jk_energy_per_atom(
             int3c2e_opt, dm, j_factor, k_factor, hermi=hermi,
             auxbasis_response=self.auxbasis_response, verbose=verbose,
-            omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
+            omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
+            dfobj_cache=df_cache, dfobj_j=(mf.with_df if k_factor == 0 else None))
 
 Grad = Gradients

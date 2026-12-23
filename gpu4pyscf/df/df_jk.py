@@ -15,6 +15,7 @@
 # Author: Qiming Sun <osirpt.sun@gmail.com>
 # Modified by Xiaojie Wu <wxj6000@gmail.com>
 
+import os
 import copy
 from concurrent.futures import ThreadPoolExecutor
 import cupy
@@ -345,7 +346,12 @@ class _DFHF:
                     log.debug('nelec with nlc grids = %s', n)
                 t0 = log.timer('vxc', *t0)
 
+                _dm_in = dm
                 dm_orig = dm = cupy.asarray(dm)
+                if hasattr(_dm_in, 'mo_coeff'):
+                    dm_orig = dm = tag_array(dm, mo_coeff=_dm_in.mo_coeff, mo_occ=_dm_in.mo_occ)
+                elif hasattr(_dm_in, 'factor_l'):
+                    dm_orig = dm = tag_array(dm, factor_l=_dm_in.factor_l, factor_r=_dm_in.factor_r)
                 if use_inc:
                     dm_last_arr = asarray(dm_last)
                     dm_eval = dm - dm_last_arr
@@ -410,7 +416,12 @@ class _DFHF:
                     log.debug('nelec with nlc grids = %s', n)
                 t0 = log.timer('vxc', *t0)
 
+                _dm_in = dm
                 dm_orig = dm = cupy.asarray(dm)
+                if hasattr(_dm_in, 'mo_coeff'):
+                    dm_orig = dm = tag_array(dm, mo_coeff=_dm_in.mo_coeff, mo_occ=_dm_in.mo_occ)
+                elif hasattr(_dm_in, 'factor_l'):
+                    dm_orig = dm = tag_array(dm, factor_l=_dm_in.factor_l, factor_r=_dm_in.factor_r)
                 if use_inc:
                     dm_last_arr = asarray(dm_last)
                     dm_eval = dm - dm_last_arr
@@ -621,13 +632,31 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
         multi_gpu.num_devices > 1
     )
+    cderi_dt0 = numpy.dtype(getattr(dfobj, 'cderi_compute_dtype', None) or (
+        numpy.float64 if dfobj._cderi[0].dtype == numpy.int16 else dfobj._cderi[0].dtype))
+    # occ-RI-K multiplies by C_o twice (B^T C_o and Q W^T); keep it FP64-only so
+    # near-linear-dependent bases never amplify FP32 rounding by kappa(C_o)^2.
+    _use_occ_ri_k = (
+        with_k and not with_j and
+        getattr(dfobj, 'occ_ri_k', False) and
+        cderi_dt0 == numpy.float64 and
+        dm_factor_mode == 0 and
+        nspin == 1 and n_dm in (1, 2) and
+        symmetrize == 0 and
+        hasattr(dms, 'mo_occ')
+    )
     dm_factor_l_host = dm_factor_l.get() if _is_sycl_multi else None
     dm_factor_r_host = (
         dm_factor_r.get() if (_is_sycl_multi and dm_factor_r is not None) else None
     )
+    if _is_sycl_multi and with_k and cderi_dt0 == numpy.float32:
+        dm_factor_l_host = numpy.ascontiguousarray(dm_factor_l_host, dtype=numpy.float32)
+        if dm_factor_r_host is not None:
+            dm_factor_r_host = numpy.ascontiguousarray(dm_factor_r_host, dtype=numpy.float32)
     dm_sparse_host = dm_sparse.get() if (_is_sycl_multi and with_j) else None
 
     def proc():
+        dev_id = cp.cuda.Device().id
         # Cross-device copies require C- or F-contiguous factors; staging once
         # on host for SYCL multi-tile prevents Device d from syncing Device 0.
         factor_l = cp.asarray(
@@ -645,31 +674,202 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 dm_sparse_host if dm_sparse_host is not None else dm_sparse)
             vj = cp.zeros_like(_dm_sparse)
 
-        blksize = dfobj.get_blksize(mem_fraction=0.4)
+        _raw_dt = dfobj._cderi[dev_id].dtype
+        cderi_dt = numpy.dtype(getattr(dfobj, 'cderi_compute_dtype', None) or (
+            numpy.float64 if _raw_dt == numpy.int16 else _raw_dt))
+        _use_split_fp16 = (
+            with_k and
+            cderi_dt == numpy.float32 and
+            _raw_dt in (numpy.float32, numpy.int16) and
+            isinstance(dfobj._cderi[dev_id], cp.ndarray) and
+            dm_factor_mode == 0 and
+            nocc <= max(64, nao // 3) and
+            not _use_occ_ri_k and
+            getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+            os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '0') == '1'
+        )
+        _use_split_tf32 = (
+            not _use_split_fp16 and
+            with_k and
+            cderi_dt == numpy.float32 and
+            _raw_dt in (numpy.float32, numpy.int16) and
+            isinstance(dfobj._cderi[dev_id], cp.ndarray) and
+            dm_factor_mode == 0 and
+            nocc <= max(64, nao // 3) and
+            not _use_occ_ri_k and
+            getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+            os.environ.get('GPU4PYSCF_K_SPLIT_TF32', '1') == '1'
+        )
+        # Reuse cached DF.loop unpack blksize on this device so work_full is
+        # never reallocated when cached buffers lower reported free HBM.
+        _max_blk = 64 if (_use_split_fp16 or _use_split_tf32) else 128
+        _loop_entry = getattr(dfobj, '_loop_work_fp16_by_dev' if _use_split_fp16 else '_loop_work_by_dev', None)
+        if _loop_entry is not None and dev_id in _loop_entry and (_use_split_fp16 or _loop_entry[dev_id][0].dtype == cderi_dt):
+            blksize = min(_loop_entry[dev_id][0].shape[2], _max_blk)
+        else:
+            blksize = min(dfobj.get_blksize(mem_fraction=0.30 if (_use_split_fp16 or _use_split_tf32) else 0.35), _max_blk)
         if with_k:
-            vk = cupy.zeros((nspin, n_dm, nao, nao))
+            if cderi_dt == numpy.float32 and factor_l.dtype != numpy.float32:
+                factor_l = factor_l.astype(numpy.float32)
+            if cderi_dt == numpy.float32 and factor_r is not None and factor_r.dtype != numpy.float32:
+                factor_r = factor_r.astype(numpy.float32)
+            if _use_occ_ri_k:
+                vk = cupy.zeros((nspin, n_dm, nao, nocc), dtype=cderi_dt)
+            else:
+                vk = cupy.zeros((nspin, n_dm, nao, nao), dtype=cderi_dt)
             mem_avail = get_avail_mem(exclude_memory_pool=True)
-            dm_batch_size = int(mem_avail * 0.6 / (blksize*nao*nocc * 8))
+            dm_batch_size = int(mem_avail * 0.6 / (blksize*nao*nocc * cderi_dt.itemsize))
             if dm_factor_mode == 1:
                 dm_batch_size = dm_batch_size // 2
-            dm_batch_size = min(dm_batch_size, n_dm)
+            dm_batch_size = max(1, min(dm_batch_size, n_dm))
             assert dm_batch_size > 0
             log.debug1('blksize=%d, dm_batch_size=%d', blksize, dm_batch_size)
 
             if dm_factor_mode == 0:
-                buf = cp.empty((dm_batch_size, blksize * nao*nocc))
+                buf_rows = dm_batch_size
             elif dm_factor_mode == 1:
-                buf = cp.empty((2 * dm_batch_size, blksize * nao*nocc))
+                buf_rows = 2 * dm_batch_size
             else:
-                buf = cp.empty((dm_batch_size+1, blksize * nao*nocc))
+                buf_rows = dm_batch_size + 1
+            buf_shape = (buf_rows, blksize * nao * nocc)
+            # Reuse per-device scratch buffer across SCF cycles so multi-GB
+            # allocations are not repeatedly created and deferred-freed.
+            buf_cache = getattr(dfobj, '_jk_buf_by_dev', None)
+            if buf_cache is None:
+                buf_cache = dfobj._jk_buf_by_dev = {}
+            cached_buf = buf_cache.get(dev_id)
+            if (cached_buf is None or cached_buf.dtype != cderi_dt or
+                    cached_buf.size < buf_rows * blksize * nao * nocc):
+                cached_buf = cp.empty(buf_shape, dtype=cderi_dt)
+                buf_cache[dev_id] = cached_buf
+            buf = ndarray(buf_shape, dtype=cderi_dt, buffer=cached_buf)
+            if dm_factor_mode >= 2:
                 buf1 = buf[-1]
+            m_occ_buf = None
+            if _use_occ_ri_k:
+                m_cache = getattr(dfobj, '_occ_rik_buf_by_dev', None)
+                if m_cache is None:
+                    m_cache = dfobj._occ_rik_buf_by_dev = {}
+                m_need = blksize * nocc * nocc
+                m_cached = m_cache.get(dev_id)
+                if m_cached is None or m_cached.dtype != cderi_dt or m_cached.size < m_need:
+                    m_cached = cp.empty(m_need, dtype=cderi_dt)
+                    m_cache[dev_id] = m_cached
+                m_occ_buf = m_cached
 
-        for cderi, cderi_tril in dfobj.loop(blksize=blksize, unpack=with_k):
+        _used_syrk = False
+        vk_cross = None
+        stf32_lo_buf = None
+        sfp16_hi_buf = None
+        sfp16_lo_buf = None
+        fl_hi_lo = None
+        if _use_split_fp16:
+            from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair as _split_fp16
+            vk_cross = cupy.zeros((nspin, n_dm, nao, nao), dtype=numpy.float32)
+            sfp16_cache = getattr(dfobj, '_sfp16_rhok_by_dev', None)
+            if sfp16_cache is None:
+                sfp16_cache = dfobj._sfp16_rhok_by_dev = {}
+            need_h = nao * nocc * blksize
+            entry_h = sfp16_cache.get(dev_id)
+            if entry_h is None or entry_h[0].size < need_h:
+                entry_h = (cp.empty(need_h, dtype=numpy.uint16),
+                           cp.empty(need_h, dtype=numpy.uint16))
+                sfp16_cache[dev_id] = entry_h
+            sfp16_hi_buf, sfp16_lo_buf = entry_h
+            fl_hi_lo = {}
+            for s in range(nspin):
+                for i0 in range(n_dm):
+                    fl_c = cp.ascontiguousarray(factor_l[s, i0], dtype=numpy.float32)
+                    fl_hi = cp.empty(fl_c.shape, dtype=numpy.uint16)
+                    fl_lo = cp.empty(fl_c.shape, dtype=numpy.uint16)
+                    _split_fp16(fl_c, fl_hi, fl_lo)
+                    fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
+        elif _use_split_tf32:
+            from gpu4pyscf.lib.dpnp_helper import split_to_tf32_pair as _split_tf32
+            vk_cross = cupy.zeros((nspin, n_dm, nao, nao), dtype=numpy.float32)
+            stf32_cache = getattr(dfobj, '_stf32_lo_by_dev', None)
+            if stf32_cache is None:
+                stf32_cache = dfobj._stf32_lo_by_dev = {}
+            need_lo = nao * nocc * blksize
+            c_lo_cached = stf32_cache.get(dev_id)
+            if c_lo_cached is None or c_lo_cached.size < need_lo:
+                c_lo_cached = cp.empty(need_lo, dtype=numpy.float32)
+                stf32_cache[dev_id] = c_lo_cached
+            stf32_lo_buf = c_lo_cached
+            fl_hi_lo = {}
+            for s in range(nspin):
+                for i0 in range(n_dm):
+                    fl_c = cp.ascontiguousarray(factor_l[s, i0], dtype=numpy.float32)
+                    fl_hi = cp.empty_like(fl_c)
+                    fl_lo = cp.empty_like(fl_c)
+                    _split_tf32(fl_c, fl_hi, fl_lo)
+                    fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
+
+        for cderi, cderi_tril in dfobj.loop(blksize=blksize, unpack=with_k,
+                                            unpack_tf32_pair=_use_split_tf32,
+                                            unpack_fp16_pair=_use_split_fp16):
             if with_j:
                 auxvec = contract('np,Lp->nL', _dm_sparse, cderi_tril)
                 contract('nL,Lp->np', auxvec, cderi_tril, beta=1, out=vj)
 
             if with_k:
+                if _use_split_fp16 and isinstance(cderi, tuple):
+                    c_hi, c_lo = cderi
+                    nL = c_hi.shape[2]
+                    mkl = cp.cuda.cublas._onemkl()
+                    c_hi_p = int(c_hi.data.ptr)
+                    c_lo_p = int(c_lo.data.ptr)
+                    n_iL = nao * nL
+                    k_dim = nL * nocc
+                    inv_s = 1.0 / 2048.0
+                    for s in range(nspin):
+                        for i0 in range(n_dm):
+                            fl_hi, fl_lo = fl_hi_lo[(s, i0)]
+                            fl_hi_p = int(fl_hi.data.ptr)
+                            fl_lo_p = int(fl_lo.data.ptr)
+                            rhok = ndarray((nao, nL, nocc), dtype=numpy.float32, buffer=buf)
+                            r_p = int(rhok.data.ptr)
+                            mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, 1.0, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
+                            mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
+                            mkl.onemkl_hgemm_f32(0, 1, nocc, n_iL, nao, inv_s, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc)
+                            r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
+                            r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
+                            _split_fp16(rhok, r_hi, r_lo)
+                            r_hi_p = int(r_hi.data.ptr)
+                            r_lo_p = int(r_lo.data.ptr)
+                            vk_p = int(vk[s, i0].data.ptr)
+                            vkc_p = int(vk_cross[s, i0].data.ptr)
+                            mkl.onemkl_hgemm_f32(1, 0, nao, nao, k_dim, 1.0, r_hi_p, k_dim, r_hi_p, k_dim, 1.0, vk_p, nao)
+                            mkl.onemkl_hgemm_f32(1, 0, nao, nao, k_dim, inv_s, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
+                    rhok = None
+                    continue
+                if _use_split_tf32 and isinstance(cderi, tuple):
+                    c_hi, c_lo = cderi
+                    nL = c_hi.shape[2]
+                    mkl = cp.cuda.cublas._onemkl()
+                    c_hi_p = int(c_hi.data.ptr)
+                    c_lo_p = int(c_lo.data.ptr)
+                    n_iL = nao * nL
+                    k_dim = nL * nocc
+                    for s in range(nspin):
+                        for i0 in range(n_dm):
+                            fl_hi, fl_lo = fl_hi_lo[(s, i0)]
+                            fl_hi_p = int(fl_hi.data.ptr)
+                            fl_lo_p = int(fl_lo.data.ptr)
+                            rhok = ndarray((nao, nL, nocc), dtype=numpy.float32, buffer=buf)
+                            r_p = int(rhok.data.ptr)
+                            mkl.onemkl_sgemm(0, 1, nocc, n_iL, nao, 1.0, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc, 1)
+                            mkl.onemkl_sgemm(0, 1, nocc, n_iL, nao, 1.0, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc, 1)
+                            mkl.onemkl_sgemm(0, 1, nocc, n_iL, nao, 1.0, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc, 1)
+                            r_lo = ndarray(rhok.shape, dtype=numpy.float32, buffer=stf32_lo_buf)
+                            _split_tf32(rhok, rhok, r_lo)
+                            r_lo_p = int(r_lo.data.ptr)
+                            vk_p = int(vk[s, i0].data.ptr)
+                            vkc_p = int(vk_cross[s, i0].data.ptr)
+                            mkl.onemkl_sgemm(1, 0, nao, nao, k_dim, 1.0, r_p, k_dim, r_p, k_dim, 1.0, vk_p, nao, 1)
+                            mkl.onemkl_sgemm(1, 0, nao, nao, k_dim, 1.0, r_lo_p, k_dim, r_p, k_dim, 1.0, vkc_p, nao, 1)
+                    rhok = None
+                    continue
                 nL = len(cderi)
                 from gpu4pyscf.lib import cutensor as _ct_mod
                 use_phys_dgemm = (
@@ -680,32 +880,80 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 if use_phys_dgemm:
                     # cderi was yielded as work[:, :, :nL].transpose(2, 0, 1) and is
                     # symmetric in (i, j); contracting in physical (nao, nao, nL) order
-                    # avoids a 3D transpose+copy and maps both steps to direct BLAS DGEMM.
+                    # avoids a 3D transpose+copy and maps both steps to direct BLAS GEMM/SYRK.
                     cderi_jiL = cderi.transpose(1, 2, 0)
+                    _use_syrk = (
+                        not _use_occ_ri_k and
+                        dm_factor_mode == 0 and
+                        getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+                        (cderi_dt == numpy.float64 or _ct_mod._SYCL_SGEMM_MODE == 0)
+                    )
                     for s in range(nspin):
                         if dm_factor_mode == 0:
                             for i0 in range(n_dm):
-                                rhok = ndarray((nao, nL, nocc), buffer=buf)
+                                rhok = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf)
                                 contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
-                                contract('iLk,jLk->ij', rhok, rhok, beta=1, out=vk[s, i0])
+                                if _use_occ_ri_k:
+                                    k_dim = nL * nocc
+                                    m_mat = ndarray((k_dim, nocc), dtype=cderi_dt, buffer=m_occ_buf)
+                                    fl_c = cp.ascontiguousarray(factor_l[s, i0])
+                                    if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+                                        mkl = cp.cuda.cublas._onemkl()
+                                        if cderi_dt == numpy.float64:
+                                            mkl.onemkl_dgemm(0, 1, nocc, k_dim, nao, 1.0,
+                                                             int(fl_c.data.ptr), nocc,
+                                                             int(rhok.data.ptr), k_dim,
+                                                             0.0, int(m_mat.data.ptr), nocc)
+                                            mkl.onemkl_dgemm(0, 0, nocc, nao, k_dim, 1.0,
+                                                             int(m_mat.data.ptr), nocc,
+                                                             int(rhok.data.ptr), k_dim,
+                                                             1.0, int(vk[s, i0].data.ptr), nocc)
+                                        else:
+                                            _smode = int(_ct_mod._SYCL_SGEMM_MODE)
+                                            mkl.onemkl_sgemm(0, 1, nocc, k_dim, nao, 1.0,
+                                                             int(fl_c.data.ptr), nocc,
+                                                             int(rhok.data.ptr), k_dim,
+                                                             0.0, int(m_mat.data.ptr), nocc, _smode)
+                                            mkl.onemkl_sgemm(0, 0, nocc, nao, k_dim, 1.0,
+                                                             int(m_mat.data.ptr), nocc,
+                                                             int(rhok.data.ptr), k_dim,
+                                                             1.0, int(vk[s, i0].data.ptr), nocc, _smode)
+                                    else:
+                                        rhok_2d = rhok.reshape(nao, k_dim)
+                                        cp.matmul(rhok_2d.T, fl_c, out=m_mat)
+                                        vk[s, i0] += cp.matmul(rhok_2d, m_mat)
+                                elif _use_syrk:
+                                    k_dim = nL * nocc
+                                    mkl = cp.cuda.cublas._onemkl()
+                                    if cderi_dt == numpy.float64:
+                                        mkl.onemkl_dsyrk(0, 1, nao, k_dim, 1.0,
+                                                         int(rhok.data.ptr), k_dim,
+                                                         1.0, int(vk[s, i0].data.ptr), nao)
+                                    else:
+                                        mkl.onemkl_ssyrk(0, 1, nao, k_dim, 1.0,
+                                                         int(rhok.data.ptr), k_dim,
+                                                         1.0, int(vk[s, i0].data.ptr), nao)
+                                    _used_syrk = True
+                                else:
+                                    contract('iLk,jLk->ij', rhok, rhok, beta=1, out=vk[s, i0])
                         elif dm_factor_mode == 1:
                             for i0 in range(n_dm):
-                                rhok, rhok1 = ndarray((2, nao, nL, nocc), buffer=buf)
+                                rhok, rhok1 = ndarray((2, nao, nL, nocc), dtype=cderi_dt, buffer=buf)
                                 contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
                                 contract('jiL,jk->iLk', cderi_jiL, factor_r[s, i0], out=rhok1)
                                 contract('iLk,jLk->ij', rhok, rhok1, beta=1, out=vk[s, i0])
                         elif dm_factor_mode == 2:
-                            rhok = ndarray((nao, nL, nocc), buffer=buf1)
+                            rhok = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf1)
                             contract('jiL,jk->iLk', cderi_jiL, factor_l[s, 0], out=rhok)
                             for i0 in range(n_dm):
-                                rhok1 = ndarray((nao, nL, nocc), buffer=buf)
+                                rhok1 = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf)
                                 contract('jiL,jk->iLk', cderi_jiL, factor_r[s, i0], out=rhok1)
                                 contract('iLk,jLk->ij', rhok, rhok1, beta=1, out=vk[s, i0])
                         else:
-                            rhok1 = ndarray((nao, nL, nocc), buffer=buf1)
+                            rhok1 = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf1)
                             contract('jiL,jk->iLk', cderi_jiL, factor_r[s, 0], out=rhok1)
                             for i0 in range(n_dm):
-                                rhok = ndarray((nao, nL, nocc), buffer=buf)
+                                rhok = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf)
                                 contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
                                 contract('iLk,jLk->ij', rhok, rhok1, beta=1, out=vk[s, i0])
                     rhok1 = rhok = None
@@ -713,30 +961,49 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     for s in range(nspin):
                         if dm_factor_mode == 0:
                             for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                                rhok = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
+                                rhok = ndarray((i1-i0,nao,nocc,nL), dtype=cderi_dt, buffer=buf)
                                 contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
-                                contract('nikL,njkL->nij', rhok, rhok, beta=1, out=vk[s,i0:i1])
+                                if _use_occ_ri_k:
+                                    for _k in range(i1 - i0):
+                                        r2 = rhok[_k].reshape(nao, nocc * nL)
+                                        m_tmp = cp.matmul(r2.T, factor_l[s, i0 + _k])
+                                        vk[s, i0 + _k] += cp.matmul(r2, m_tmp)
+                                else:
+                                    contract('nikL,njkL->nij', rhok, rhok, beta=1, out=vk[s,i0:i1])
                         elif dm_factor_mode == 1:
                             for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                                rhok, rhok1 = ndarray((2,i1-i0,nao,nocc,nL), buffer=buf)
+                                rhok, rhok1 = ndarray((2,i1-i0,nao,nocc,nL), dtype=cderi_dt, buffer=buf)
                                 contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
                                 contract('Lij,njk->nikL', cderi, factor_r[s,i0:i1], out=rhok1)
                                 contract('nikL,njkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
                         elif dm_factor_mode == 2:
-                            rhok = ndarray((nao,nocc,nL), buffer=buf1)
+                            rhok = ndarray((nao,nocc,nL), dtype=cderi_dt, buffer=buf1)
                             contract('Lij,jk->ikL', cderi, factor_l[s,0], out=rhok)
                             for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                                rhok1 = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
+                                rhok1 = ndarray((i1-i0,nao,nocc,nL), dtype=cderi_dt, buffer=buf)
                                 contract('Lij,njk->nikL', cderi, factor_r[s,i0:i1], out=rhok1)
                                 contract('ikL,njkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
                         else:
-                            rhok1 = ndarray((nao,nocc,nL), buffer=buf1)
+                            rhok1 = ndarray((nao,nocc,nL), dtype=cderi_dt, buffer=buf1)
                             contract('Lij,jk->ikL', cderi, factor_r[s,0], out=rhok1)
                             for i0, i1 in lib.prange(0, n_dm, dm_batch_size):
-                                rhok = ndarray((i1-i0,nao,nocc,nL), buffer=buf)
+                                rhok = ndarray((i1-i0,nao,nocc,nL), dtype=cderi_dt, buffer=buf)
                                 contract('Lij,njk->nikL', cderi, factor_l[s,i0:i1], out=rhok)
                                 contract('nikL,jkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
                     rhok1 = rhok = None
+        if with_k:
+            if vk_cross is not None:
+                vk = vk.astype(numpy.float64)
+                vkc64 = vk_cross.astype(numpy.float64)
+                vk += vkc64 + vkc64.transpose(0, 1, 3, 2)
+                vk_cross = vkc64 = None
+            elif cderi_dt != numpy.float64:
+                vk = vk.astype(numpy.float64)
+            if _used_syrk:
+                from gpu4pyscf.lib.cupy_helper import hermi_triu
+                for s in range(nspin):
+                    for i0 in range(n_dm):
+                        hermi_triu(vk[s, i0], hermi=1, inplace=True)
         return vj, vk
 
     results = multi_gpu.run(proc, non_blocking=True)
@@ -751,6 +1018,29 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
     if with_k:
         vk = multi_gpu.array_reduce([x[1] for x in results], inplace=True)
+        if _use_occ_ri_k:
+            ovlp = getattr(dfobj, '_ovlp_gpu', None)
+            if ovlp is None:
+                ovlp = cp.asarray(dfobj.mol.intor_symmetric('int1e_ovlp'))
+                dfobj._ovlp_gpu = ovlp
+            mo_occ_arr = cp.asarray(dms.mo_occ)
+            if n_dm == 1:
+                occ_vals = mo_occ_arr[mo_occ_arr > 0][None, :]
+            else:
+                occ_mask = (mo_occ_arr > 0).any(axis=0)
+                occ_vals = mo_occ_arr[:, occ_mask]
+            inv_sqrt = cp.where(occ_vals > 0, 1.0 / cp.sqrt(cp.maximum(occ_vals, 1e-30)), 0.0)
+            fl_all = dm_factor_l.reshape(n_dm, nao, nocc)
+            vk_full = cp.empty((n_dm, nao, nao), dtype=numpy.float64)
+            for i0 in range(n_dm):
+                c_o = fl_all[i0] * inv_sqrt[i0]
+                w_c = vk[0, i0] * inv_sqrt[i0]
+                q = ovlp @ c_o
+                x = c_o.T @ w_c
+                qw = q @ w_c.T
+                vk_i = qw + qw.T - q @ (x @ q.T)
+                vk_full[i0] = 0.5 * (vk_i + vk_i.T)
+            vk = vk_full
         if symmetrize != 0:
             vk = transpose_sum(vk.reshape(-1,nao,nao), hermi=symmetrize)
         vk = vk.reshape(dms.shape)
@@ -761,33 +1051,83 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 def get_j(dfobj, dm, hermi=1):
     from gpu4pyscf.df.int3c2e_bdiv import int2c2e
     from gpu4pyscf.df import j_engine_3c2e
-    if dfobj.intopt is None:
-        dfobj.build(build_cderi=False)
+    from pyscf.df import addons as df_addons
 
-    if dfobj._cd_j2c is None:
-        j2c = int2c2e(dfobj.auxmol)
+    j_auxbasis = getattr(dfobj, 'j_auxbasis', None)
+    if j_auxbasis is not None:
+        j_auxmol = getattr(dfobj, '_j_auxmol', None)
+        if j_auxmol is None:
+            j_auxmol = dfobj._j_auxmol = df_addons.make_auxmol(dfobj.mol, j_auxbasis)
+        cd_attr = '_cd_j2c_j'
+        j_eng_attr = '_j_engine_j'
+    else:
+        if dfobj.intopt is None:
+            dfobj.build(build_cderi=False)
+        j_auxmol = dfobj.auxmol
+        cd_attr = '_cd_j2c'
+        j_eng_attr = 'j_engine'
+
+    if getattr(dfobj, cd_attr, None) is None:
+        j2c = int2c2e(j_auxmol)
+        setattr(dfobj, cd_attr + '_maxq', float(cp.sqrt(cp.max(cp.abs(cp.diag(j2c))))))
         try:
-            dfobj._cd_j2c = cholesky(j2c), 'cd'
+            setattr(dfobj, cd_attr, (cholesky(j2c), 'cd'))
         except RuntimeError:  # cusolver.LinAlgError and any backend equivalent both subclass RuntimeError
             from gpu4pyscf.df.df import LINEAR_DEP_THR
             w, v = cp.linalg.eigh(j2c)
             keep = cp.where(w > LINEAR_DEP_THR)[0]
-            dfobj._cd_j2c = v[:, keep] / cp.sqrt(w[keep]), 'eig'
+            setattr(dfobj, cd_attr, (v[:, keep] / cp.sqrt(w[keep]), 'eig'))
 
     dm_shape = dm.shape
-    intopt = dfobj.intopt
-    if dm.ndim == 2 or len(dm) == 1:
-        if dfobj.j_engine is None:
-            dfobj.j_engine = j_engine_3c2e.Int3c2eOpt(dfobj.mol, dfobj.auxmol).build()
-        intopt = dfobj.j_engine
+    intopt = getattr(dfobj, j_eng_attr, None)
+    use_j_engine = (dm.ndim == 2 or len(dm) == 1)
+    if use_j_engine:
+        if intopt is None:
+            j_cutoff = getattr(dfobj, 'int3c2e_cutoff', 1e-12)
+            if j_cutoff < 1e-12:
+                j_cutoff = 1e-12
+            intopt = j_engine_3c2e.Int3c2eOpt(dfobj.mol, j_auxmol).build(cutoff=j_cutoff)
+            setattr(dfobj, j_eng_attr, intopt)
+    else:
+        intopt = dfobj.intopt
+
+    # Incremental J with rigorous Cauchy-Schwarz pair screening (exact to 1e-13)
+    import math as _math
+    max_q_aux = getattr(dfobj, cd_attr + '_maxq', 20.0)
+    log_q_aux = _math.log(max(max_q_aux, 1.0))
+    _inc_on = (
+        use_j_engine and dm.ndim == 2 and hermi == 1 and
+        os.environ.get('GPU4PYSCF_INC_J', '1') == '1'
+    )
+    dm_orig = dm
+    vj_base = None
+    inc_count = 0
+    inc_key = (id(intopt), dm_shape, hermi)
+    if _inc_on:
+        cache = getattr(dfobj, '_inc_j_cache', None)
+        if cache is not None and cache[0] == inc_key and cache[1] is intopt:
+            _, _, dm_prev, vj_prev, prev_cnt = cache
+            ddm = dm_orig - dm_prev
+            ddm_max = float(cp.max(cp.abs(ddm)))
+            if ddm_max == 0.0:
+                return vj_prev.copy()
+            dm_max = float(cp.max(cp.abs(dm_orig)))
+            if prev_cnt < 12 and ddm_max < 0.25 * max(dm_max, 1e-12):
+                dm = ddm
+                vj_base = vj_prev
+                inc_count = prev_cnt + 1
 
     mol = intopt.mol
     auxmol = intopt.auxmol
     dm = mol.apply_C_mat_CT(dm)
-    rhoj = intopt.contract_dm(dm, hermi)
+    j_screen_tol = max(1e-13, min(1e-10, getattr(dfobj, 'int3c2e_cutoff', 1e-12) * 1e-2))
+    if use_j_engine and os.environ.get('GPU4PYSCF_INC_J', '1') == '1':
+        rhoj = intopt.contract_dm(dm, hermi, screen_tol=j_screen_tol, log_q_aux_max=log_q_aux)
+    else:
+        rhoj = intopt.contract_dm(dm, hermi)
     rhoj = auxmol.apply_CT_dot(rhoj, axis=-1)
 
-    j2c, tag = dfobj._cd_j2c
+    j2c, tag = getattr(dfobj, cd_attr)
     if tag == 'cd':
         if rhoj.ndim == 1:
             # 1-d: .T is a no-op, but dpnp deprecates .T on non-2D arrays
@@ -800,8 +1140,15 @@ def get_j(dfobj, dm, hermi=1):
         rhoj = rhoj.dot(j2c).dot(j2c.T)
 
     rhoj = auxmol.apply_C_dot(rhoj, axis=-1)
-    vj = intopt.contract_auxvec(rhoj)
+    if use_j_engine and os.environ.get('GPU4PYSCF_INC_J', '1') == '1':
+        vj = intopt.contract_auxvec(rhoj, screen_tol=j_screen_tol, max_q_aux=max_q_aux)
+    else:
+        vj = intopt.contract_auxvec(rhoj)
     vj = mol.apply_CT_mat_C(vj)
+    if vj_base is not None:
+        vj = vj_base + vj
+    if _inc_on:
+        dfobj._inc_j_cache = (inc_key, intopt, dm_orig.copy(), vj.copy(), inc_count)
     return vj.reshape(dm_shape)
 
 def factorize_dm(dm, hermi=0):

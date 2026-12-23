@@ -427,7 +427,7 @@ def unpack_sparse(cderi_sparse, row, col, p0, p1, nao, out=None, stream=None):
         DeprecationWarning, stacklevel=2)
     return fill_symmetric(cderi_sparse, row*nao+col, nao, p0, p1, out, stream)
 
-def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None):
+def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None, scales=None):
     '''
     Performs:
 
@@ -439,7 +439,8 @@ def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None)
         p1 = a.shape[1]
 
     if out is None:
-        out = dpnp.zeros([nao,nao,p1-p0], dtype=a.dtype)
+        out_dt = np.float64 if a.dtype == np.int16 else a.dtype
+        out = dpnp.zeros([nao,nao,p1-p0], dtype=out_dt)
     else:
         assert out.ndim == 3
 
@@ -448,6 +449,51 @@ def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None)
 
     pair_addresses = dpnp.asarray(pair_addresses, dtype=np.int32)
     out_stride = out.strides[-2] // out.itemsize
+    if a.dtype == np.int16:
+        assert scales is not None and out.dtype in (np.float64, np.float32)
+        nblk = scales.shape[1]
+        fn = (libdpnp_helper.decompress_and_transpose_i16_blk_to_f32
+              if out.dtype == np.float32
+              else libdpnp_helper.decompress_and_transpose_i16_blk_to_f64)
+        err = fn(
+            ctypes.cast(out.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(out_stride),
+            ctypes.cast(a.data.ptr, ctypes.c_void_p),
+            ctypes.cast(scales.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(len(pair_addresses)),
+            ctypes.c_int(nblk),
+            ctypes.c_int(nao),
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.c_int(1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
+        if err != 0:
+            raise RuntimeError('decompress_and_transpose_i16_blk failed')
+        return out
+    if a.dtype == np.float32:
+        if out.dtype == np.float32:
+            err = libdpnp_helper.decompress_and_transpose_f32(
+                ctypes.cast(out.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(out_stride), ctypes.cast(a.data.ptr, ctypes.c_void_p),
+                ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(len(pair_addresses)),
+                ctypes.c_int(nao),
+                ctypes.c_int(p0), ctypes.c_int(p1),
+                ctypes.c_int(1), ctypes.c_int(0),
+                ctypes.cast(stream.ptr, ctypes.c_void_p))
+        else:
+            err = libdpnp_helper.decompress_and_transpose_f32_to_f64(
+                ctypes.cast(out.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(out_stride), ctypes.cast(a.data.ptr, ctypes.c_void_p),
+                ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(len(pair_addresses)),
+                ctypes.c_int(nao),
+                ctypes.c_int(p0), ctypes.c_int(p1),
+                ctypes.c_int(1), ctypes.c_int(0),
+                ctypes.cast(stream.ptr, ctypes.c_void_p))
+        if err != 0:
+            raise RuntimeError('decompress_and_transpose_f32 failed')
+        return out
     if a.strides[-1] == 8: # a is in row major
         a_stride = a.strides[-2] // a.itemsize
         err = libdpnp_helper.decompress_and_fill(
@@ -474,6 +520,236 @@ def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None)
         ctypes.cast(stream.ptr, ctypes.c_void_p))
         if err != 0:
             raise RuntimeError('decompress_and_transpose failed')
+    return out
+
+
+def quantize_f64_to_i16_blk(q_out, scales_out, src, aux_off, naux_d,
+                            b0, nblk_batch, p_src_off, stream=None):
+    '''Quantize aligned 64-pair blocks of FP64 (n_p, naux_src) -> (naux_d, npairs_total) int16 + float32 scales.'''
+    assert src.ndim == 2 and src.dtype == np.float64 and src.flags.c_contiguous
+    assert q_out.dtype == np.int16 and scales_out.dtype == np.float32
+    if nblk_batch <= 0 or naux_d <= 0:
+        return
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    err = libdpnp_helper.quantize_f64_to_i16_blk(
+        ctypes.cast(q_out.data.ptr, ctypes.c_void_p),
+        ctypes.cast(scales_out.data.ptr, ctypes.c_void_p),
+        ctypes.cast(src.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(src.shape[1]),
+        ctypes.c_int(aux_off), ctypes.c_int(naux_d),
+        ctypes.c_int(q_out.shape[1]), ctypes.c_int(scales_out.shape[1]),
+        ctypes.c_int(b0), ctypes.c_int(nblk_batch),
+        ctypes.c_int(p_src_off), ctypes.c_int(src.shape[0]),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
+    if err != 0:
+        raise RuntimeError('quantize_f64_to_i16_blk failed')
+
+
+def cast_transpose_f64_to_f32_into(out, src, p0, aux0=0, naux_d=None, stream=None):
+    '''Coalesced SLM-tiled FP64 (n_p, naux_src) -> FP32 (naux_d, npairs_total)[:, p0:p0+n_p].'''
+    assert src.ndim == 2 and src.dtype == np.float64 and src.flags.c_contiguous
+    assert out.ndim == 2 and out.dtype == np.float32 and out.flags.c_contiguous
+    n_p, naux_src = src.shape
+    if naux_d is None:
+        naux_d = out.shape[0]
+    if n_p <= 0 or naux_d <= 0:
+        return
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    err = libdpnp_helper.cast_transpose_f64_to_f32_into(
+        ctypes.cast(out.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(out.shape[1]),
+        ctypes.cast(src.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(naux_src),
+        ctypes.c_int(p0), ctypes.c_int(n_p),
+        ctypes.c_int(aux0), ctypes.c_int(naux_d),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
+    if err != 0:
+        raise RuntimeError('cast_transpose_f64_to_f32_into failed')
+
+
+def copy_slice_f32_2d(out, src, p0, stream=None):
+    '''Coalesced 2D copy FP32 (naux_d, n_p) -> FP32 (naux_d, npairs_total)[:, p0:p0+n_p].'''
+    assert src.ndim == 2 and src.dtype == np.float32 and src.flags.c_contiguous
+    assert out.ndim == 2 and out.dtype == np.float32 and out.flags.c_contiguous
+    naux_d, n_p = src.shape
+    if n_p <= 0 or naux_d <= 0:
+        return
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    err = libdpnp_helper.copy_slice_f32_2d(
+        ctypes.cast(out.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(out.shape[1]),
+        ctypes.cast(src.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(n_p),
+        ctypes.c_int(p0), ctypes.c_int(n_p), ctypes.c_int(naux_d),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
+    if err != 0:
+        raise RuntimeError('copy_slice_f32_2d failed')
+
+
+def fill_symmetric_tf32_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, stream=None, scales=None):
+    '''Fused unpack + symmetric fill + exact TF32 (hi, lo) split directly into (nao, nao, daux) buffers.'''
+    assert a.ndim == 2 and out_hi.ndim == 3 and out_lo.ndim == 3
+    assert out_hi.dtype == np.float32 and out_lo.dtype == np.float32
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    pair_addresses = dpnp.asarray(pair_addresses, dtype=np.int32)
+    out_stride = out_hi.strides[-2] // out_hi.itemsize
+    if a.dtype == np.int16:
+        assert scales is not None
+        err = libdpnp_helper.decompress_and_transpose_i16_blk_to_tf32_pair(
+            ctypes.cast(out_hi.data.ptr, ctypes.c_void_p),
+            ctypes.cast(out_lo.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(out_stride),
+            ctypes.cast(a.data.ptr, ctypes.c_void_p),
+            ctypes.cast(scales.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(len(pair_addresses)),
+            ctypes.c_int(scales.shape[1]),
+            ctypes.c_int(nao),
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.c_int(1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
+    elif a.dtype == np.float32:
+        err = libdpnp_helper.decompress_and_transpose_f32_to_tf32_pair(
+            ctypes.cast(out_hi.data.ptr, ctypes.c_void_p),
+            ctypes.cast(out_lo.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(out_stride),
+            ctypes.cast(a.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(len(pair_addresses)),
+            ctypes.c_int(nao),
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.c_int(1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
+    else:
+        raise ValueError(f'fill_symmetric_tf32_pair unsupported dtype {a.dtype}')
+    if err != 0:
+        raise RuntimeError('fill_symmetric_tf32_pair failed')
+    return out_hi, out_lo
+
+
+def split_to_tf32_pair(src, hi, lo, stream=None):
+    '''Split contiguous float32 or float64 tensor into exact (TF32 hi, residual lo) float32 pair.'''
+    assert src.flags.c_contiguous and hi.flags.c_contiguous and lo.flags.c_contiguous
+    assert hi.dtype == np.float32 and lo.dtype == np.float32
+    n = int(src.size)
+    if n <= 0:
+        return hi, lo
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    fn = (libdpnp_helper.split_f32_to_tf32_pair
+          if src.dtype == np.float32
+          else libdpnp_helper.split_f64_to_tf32_pair)
+    err = fn(
+        ctypes.cast(hi.data.ptr, ctypes.c_void_p),
+        ctypes.cast(lo.data.ptr, ctypes.c_void_p),
+        ctypes.cast(src.data.ptr, ctypes.c_void_p),
+        ctypes.c_longlong(n),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
+    if err != 0:
+        raise RuntimeError('split_to_tf32_pair failed')
+    return hi, lo
+
+
+def fill_symmetric_fp16_pair(a, pair_addresses, nao, p0, p1, out_hi, out_lo, stream=None, scales=None):
+    '''Fused unpack + symmetric fill + 22-bit Split-FP16 (hi, 2048*lo) pair into uint16 buffers.'''
+    assert a.ndim == 2 and out_hi.ndim == 3 and out_lo.ndim == 3
+    assert out_hi.dtype == np.uint16 and out_lo.dtype == np.uint16
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    pair_addresses = dpnp.asarray(pair_addresses, dtype=np.int32)
+    out_stride = out_hi.strides[-2] // out_hi.itemsize
+    if a.dtype == np.int16:
+        assert scales is not None
+        err = libdpnp_helper.decompress_and_transpose_i16_blk_to_fp16_pair(
+            ctypes.cast(out_hi.data.ptr, ctypes.c_void_p),
+            ctypes.cast(out_lo.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(out_stride),
+            ctypes.cast(a.data.ptr, ctypes.c_void_p),
+            ctypes.cast(scales.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(len(pair_addresses)),
+            ctypes.c_int(scales.shape[1]),
+            ctypes.c_int(nao),
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.c_int(1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
+    elif a.dtype == np.float32:
+        err = libdpnp_helper.decompress_and_transpose_f32_to_fp16_pair(
+            ctypes.cast(out_hi.data.ptr, ctypes.c_void_p),
+            ctypes.cast(out_lo.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(out_stride),
+            ctypes.cast(a.data.ptr, ctypes.c_void_p),
+            ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(len(pair_addresses)),
+            ctypes.c_int(nao),
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.c_int(1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
+    else:
+        raise ValueError(f'fill_symmetric_fp16_pair unsupported dtype {a.dtype}')
+    if err != 0:
+        raise RuntimeError('fill_symmetric_fp16_pair failed')
+    return out_hi, out_lo
+
+
+def split_to_fp16_pair(src, hi, lo, stream=None):
+    '''Split contiguous float32 or float64 tensor into 22-bit Split-FP16 (hi, 2048*lo) uint16 pair.'''
+    assert src.flags.c_contiguous and hi.flags.c_contiguous and lo.flags.c_contiguous
+    assert hi.dtype == np.uint16 and lo.dtype == np.uint16
+    n = int(src.size)
+    if n <= 0:
+        return hi, lo
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    fn = (libdpnp_helper.split_f32_to_fp16_pair
+          if src.dtype == np.float32
+          else libdpnp_helper.split_f64_to_fp16_pair)
+    err = fn(
+        ctypes.cast(hi.data.ptr, ctypes.c_void_p),
+        ctypes.cast(lo.data.ptr, ctypes.c_void_p),
+        ctypes.cast(src.data.ptr, ctypes.c_void_p),
+        ctypes.c_longlong(n),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
+    if err != 0:
+        raise RuntimeError('split_to_fp16_pair failed')
+    return hi, lo
+
+
+def pack_symmetric(a, pair_addresses, nao, sym_add=False, out=None, stream=None):
+    '''
+    Gather (nao, nao, dk) -> (npairs, dk) along pair_addresses = i * nao + j.
+    Supports float64 -> float64 and float32 -> float64 directly in-kernel.
+    If sym_add is True, computes a[i, j, :] + a[j, i, :] in-kernel.
+    '''
+    assert a.ndim == 3 and a.dtype in (np.float64, np.float32) and a.flags.c_contiguous
+    dk = a.shape[2]
+    pair_addresses = dpnp.asarray(pair_addresses, dtype=np.int32)
+    npairs = len(pair_addresses)
+    if out is None:
+        out = dpnp.empty((npairs, dk), dtype=np.float64)
+    if stream is None:
+        stream = cupy.cuda.get_current_stream()
+    out_stride = out.strides[0] // out.itemsize
+    in_stride = a.strides[1] // a.itemsize
+    fn = (libdpnp_helper.pack_symmetric_f32_to_f64
+          if a.dtype == np.float32 else libdpnp_helper.pack_symmetric)
+    err = fn(
+        ctypes.cast(out.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(out_stride),
+        ctypes.cast(a.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(in_stride),
+        ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
+        ctypes.c_int(npairs),
+        ctypes.c_int(nao),
+        ctypes.c_int(dk),
+        ctypes.c_int(1 if sym_add else 0),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
+    if err != 0:
+        raise RuntimeError('pack_symmetric failed')
     return out
 
 def add_sparse(a, b, indices):

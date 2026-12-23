@@ -18,7 +18,7 @@ import numpy as np
 import cupy as cp
 from pyscf.gto.mole import ANG_OF, ATOM_OF, PTR_EXP, PTR_COORD, conc_env
 from gpu4pyscf.lib import logger
-from gpu4pyscf.lib.cupy_helper import asarray, transpose_sum
+from gpu4pyscf.lib.cupy_helper import asarray, transpose_sum, condense
 from gpu4pyscf.gto.mole import SortedGTO, PTR_BAS_COORD, RysIntEnvVars
 from gpu4pyscf.scf.jk import _scale_sp_ctr_coeff, _nearest_power2, SHM_SIZE
 from gpu4pyscf.df.int3c2e_bdiv import _conc_locs, LMAX, L_AUX_MAX, THREADS
@@ -84,18 +84,115 @@ class Int3c2eOpt:
             mol.natm, mol.nbas, _atm, _bas, _env, ao_loc)
 
         shl_pair_idx = [x[0].get() for x in self.bas_pair_cache.values()]
-        # the bas_ij_idx offset for each blockIdx.x
-        self.shl_pair_offsets = np.cumsum(
-            [0] + [len(x) for x in shl_pair_idx], dtype=np.int32)
+        q_cond_list = [x[1].get() for x in self.bas_pair_cache.values()]
+        # Subdivide large (l_i, l_j) shell-pair classes into chunks of <= 1024 pairs so
+        # multi-tile sharding achieves exact load balance and both kernels saturate all XVEs.
+        _sp_chunk = 1024
+        sp_offsets = [0]
+        pair_class_spans = []
+        cur = 0
+        for arr in shl_pair_idx:
+            n_arr = len(arr)
+            if n_arr == 0:
+                continue
+            pair_class_spans.append((cur, cur + n_arr))
+            for o in range(_sp_chunk, n_arr, _sp_chunk):
+                sp_offsets.append(cur + o)
+            cur += n_arr
+            sp_offsets.append(cur)
+        self.shl_pair_offsets = np.asarray(sp_offsets, dtype=np.int32)
         self.shl_pair_idx = shl_pair_idx = np.hstack(shl_pair_idx)
+        self._q_cond_all = np.hstack(q_cond_list).astype(np.float32)
+        self._pair_class_spans = pair_class_spans
         ls = np.asarray(mol._bas[:,ANG_OF], dtype=np.int32)
         ll = ls[:,None] + ls
         ll = ll.ravel()[shl_pair_idx]
+        self._ll_all = ll
         xyz_size = (ll+1)*(ll+2)*(ll+3)//6
+        self._xyz_size_all = xyz_size
         self.pair_loc = np.cumsum(np.append(np.int32(0), xyz_size.ravel()), dtype=np.int32)
+        # Precompute work-weighted block split points for multi-tile load balancing:
+        # Hermite expansion cost per shell-pair block scales with sum(nf3_ij * (l_ij + 1)).
+        sp_weights = np.diff(self.pair_loc[self.shl_pair_offsets]).astype(np.float64)
+        sp_l = ll[self.shl_pair_offsets[:-1]].astype(np.float64)
+        self._sp_block_cdf = np.cumsum(sp_weights * (1.0 + sp_l))
+
+        # Precompute static GPU index tables once per geometry instead of every SCF cycle.
+        l_aux = auxmol._bas[:,ANG_OF]
+        nf3_aux = (l_aux+1)*(l_aux+2)*(l_aux+3)//6
+        self.aux_xyz_loc = np.asarray(np.append(0, np.cumsum(nf3_aux)), dtype=np.int32)
+        ksh_offsets = []
+        k0 = k1 = mol.nbas
+        for n in auxmol.l_ctr_counts:
+            k0, k1 = k1, k1 + n
+            ksh_offsets.append(np.arange(k0, k1, 16, dtype=np.int32))
+        ksh_offsets.append(np.int32(k1))
+        self.ksh_offsets = np.hstack(ksh_offsets).astype(np.int32)
+        self._gpu_cache = {}
         return self
 
-    def contract_dm(self, dm, hermi=0):
+    def _get_gpu_tables(self):
+        dev_id = cp.cuda.Device().id
+        tbl = self._gpu_cache.get(dev_id)
+        if tbl is not None:
+            return tbl
+        nsp_dm, shm_dm = _int3c2e_dm_scheme()
+        nsp_aux, shm_aux = _int3c2e_auxvec_scheme()
+        envs = self.int3c2e_envs if dev_id == self.int3c2e_envs.device.id else self.int3c2e_envs.copy()
+        tbl = {
+            'envs': envs,
+            'shl_pair_idx': cp.asarray(self.shl_pair_idx, dtype=np.int32),
+            'pair_ij_offsets': cp.asarray(self.shl_pair_offsets, dtype=np.int32),
+            'pair_loc': cp.asarray(self.pair_loc, dtype=np.int32),
+            'ksh_offsets': cp.asarray(self.ksh_offsets, dtype=np.int32),
+            'aux_loc': cp.asarray(self.auxmol.ao_loc, dtype=np.int32),
+            'aux_xyz_loc': cp.asarray(self.aux_xyz_loc, dtype=np.int32),
+            'nsp_dm': nsp_dm,
+            'shm_dm': shm_dm,
+            'nsp_aux': nsp_aux,
+            'shm_aux': shm_aux,
+        }
+        self._gpu_cache[dev_id] = tbl
+        return tbl
+
+    def _filter_active_pairs(self, keep_mask):
+        '''Compact shell pairs to only active entries while preserving (li, lj) homogeneity.'''
+        n_tot = len(keep_mask)
+        n_act = int(np.count_nonzero(keep_mask))
+        if n_act == 0:
+            return 'empty'
+        if n_act > int(0.80 * n_tot):
+            return None
+        _sp_chunk = 1024
+        idx_parts = []
+        ll_parts = []
+        xyz_parts = []
+        sp_offsets = [0]
+        cur = 0
+        for c0, c1 in self._pair_class_spans:
+            m = keep_mask[c0:c1]
+            sub = self.shl_pair_idx[c0:c1][m]
+            n_sub = len(sub)
+            if n_sub == 0:
+                continue
+            idx_parts.append(sub)
+            ll_parts.append(self._ll_all[c0:c1][m])
+            xyz_parts.append(self._xyz_size_all[c0:c1][m])
+            for o in range(_sp_chunk, n_sub, _sp_chunk):
+                sp_offsets.append(cur + o)
+            cur += n_sub
+            sp_offsets.append(cur)
+        act_idx = np.hstack(idx_parts).astype(np.int32)
+        act_ll = np.hstack(ll_parts)
+        act_xyz = np.hstack(xyz_parts)
+        act_offsets = np.asarray(sp_offsets, dtype=np.int32)
+        act_pair_loc = np.cumsum(np.append(np.int32(0), act_xyz), dtype=np.int32)
+        sp_w = np.diff(act_pair_loc[act_offsets]).astype(np.float64)
+        sp_l = act_ll[act_offsets[:-1]].astype(np.float64)
+        act_cdf = np.cumsum(sp_w * (1.0 + sp_l))
+        return act_idx, act_offsets, act_pair_loc, act_cdf
+
+    def contract_dm(self, dm, hermi=0, screen_tol=None, log_q_aux_max=4.0):
         if self.int3c2e_envs is None:
             self.build()
         log = logger.new_logger(self.mol)
@@ -115,35 +212,113 @@ class Int3c2eOpt:
         if hermi != 1:
             dm = transpose_sum(dm)
 
-        nsp_lookup, shm_size =  _int3c2e_dm_scheme()
-        shl_pair_idx = asarray(self.shl_pair_idx, dtype=np.int32)
-        pair_ij_offsets = cp.asarray(self.shl_pair_offsets, dtype=np.int32)
-        sp_blocks = len(pair_ij_offsets) - 1
+        tbl = self._get_gpu_tables()
+        nsp_lookup, shm_size = tbl['nsp_dm'], tbl['shm_dm']
+        shl_pair_idx = tbl['shl_pair_idx']
+        pair_ij_offsets = tbl['pair_ij_offsets']
+        pair_loc = tbl['pair_loc']
+        int3c2e_envs = tbl['envs']
+        shl_pair_offsets_h = self.shl_pair_offsets
+        pair_loc_h = self.pair_loc
+        sp_cdf = self._sp_block_cdf
+        act_pair_tables = None
+
+        if screen_tol is not None and n_dm == 1 and len(self.shl_pair_idx) > 0:
+            dm_sh = condense('absmax', dm[0], ao_loc)
+            dm_p = dm_sh.ravel()[shl_pair_idx].get()
+            keep = (self._q_cond_all + np.log(np.maximum(dm_p, 1e-300)) + log_q_aux_max) >= math.log(screen_tol)
+            act = self._filter_active_pairs(keep)
+            if act == 'empty':
+                vj_aux = cp.zeros((1, naux))
+                return vj_aux[0] if dm_ndim == 2 else vj_aux
+            if act is not None:
+                act_idx_h, act_off_h, act_ploc_h, act_cdf = act
+                shl_pair_idx = cp.asarray(act_idx_h, dtype=np.int32)
+                pair_ij_offsets = cp.asarray(act_off_h, dtype=np.int32)
+                pair_loc = cp.asarray(act_ploc_h, dtype=np.int32)
+                shl_pair_offsets_h = act_off_h
+                pair_loc_h = act_ploc_h
+                sp_cdf = act_cdf
+                act_pair_tables = (act_idx_h, act_off_h, act_ploc_h)
+
+        sp_blocks = len(shl_pair_offsets_h) - 1
         log.debug1('sp_blocks = %d, shm_size = %d B', sp_blocks, shm_size)
 
-        dm_xyz_size = int(self.pair_loc[-1])
-        pair_loc = cp.asarray(self.pair_loc, dtype=np.int32)
-        dm_xyz = cp.empty(dm_xyz_size)
+        dm_xyz_size = int(pair_loc_h[-1])
         omega = mol.omega
-        int3c2e_envs = self.int3c2e_envs
-        vj_aux = cp.zeros((n_dm, naux))
-        for i_dm in range(n_dm):
-            _dm_to_Rt(mol, dm[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz)
-            err = libvhf_md.contract_int3c2e_dm(
-                ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
-                ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
-                ctypes.c_int(1), ctypes.c_int(naux),
-                ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
-                ctypes.c_int(sp_blocks),
-                ctypes.c_int(auxmol.nbas),
-                ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-                ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-                ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(omega),
-                ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-            if err != 0:
-                raise RuntimeError('contract_int3c2e_dm kernel failed')
+        from gpu4pyscf.lib import multi_gpu
+        n_devs = multi_gpu.num_devices
+        if n_devs > 1 and sp_blocks >= n_devs and n_dm == 1:
+            # Shard sp_blocks across all devices for near-linear multi-tile scaling.
+            dm_xyz_0 = cp.empty(dm_xyz_size)
+            _dm_to_Rt(mol, dm[0], shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz_0)
+            dm_xyz_h = dm_xyz_0.get()
+            del dm_xyz_0
+            # Work-weighted contiguous split balances high-L (dd/df/ff) blocks across tiles
+            cdf = sp_cdf
+            tot_w = float(cdf[-1]) if len(cdf) > 0 else 0.0
+            if tot_w > 0:
+                splits = [0] + [int(np.searchsorted(cdf, tot_w * i / n_devs)) for i in range(1, n_devs)] + [sp_blocks]
+            else:
+                splits = list(np.linspace(0, sp_blocks, n_devs + 1, dtype=int))
+            partials = []
+            for d in range(n_devs):
+                sb0, sb1 = int(splits[d]), int(splits[d + 1])
+                if sb1 <= sb0:
+                    continue
+                with cp.cuda.Device(d):
+                    td = self._get_gpu_tables()
+                    dm_xyz_d = cp.asarray(dm_xyz_h)
+                    vj_d = cp.zeros(naux)
+                    if act_pair_tables is not None:
+                        sp_idx_d = cp.asarray(act_pair_tables[0], dtype=np.int32)
+                        off_d = cp.asarray(act_pair_tables[1][sb0:sb1 + 1], dtype=np.int32)
+                        ploc_d = cp.asarray(act_pair_tables[2], dtype=np.int32)
+                    else:
+                        sp_idx_d = td['shl_pair_idx']
+                        off_d = td['pair_ij_offsets'][sb0:sb1 + 1]
+                        ploc_d = td['pair_loc']
+                    err = libvhf_md.contract_int3c2e_dm(
+                        ctypes.cast(vj_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(dm_xyz_d.data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(1), ctypes.c_int(naux),
+                        ctypes.byref(td['envs']), ctypes.c_int(td['shm_dm']),
+                        ctypes.c_int(sb1 - sb0),
+                        ctypes.c_int(auxmol.nbas),
+                        ctypes.cast(off_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(sp_idx_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(ploc_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['nsp_dm'].data.ptr, ctypes.c_void_p),
+                        ctypes.c_double(omega),
+                        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                    if err != 0:
+                        raise RuntimeError('contract_int3c2e_dm kernel failed')
+                    partials.append((d, vj_d, dm_xyz_d, off_d, sp_idx_d, ploc_d))
+            vj_sum = np.zeros(naux, dtype=np.float64)
+            for d, vj_d, *_rest in partials:
+                with cp.cuda.Device(d):
+                    vj_sum += vj_d.get()
+            vj_aux = cp.asarray(vj_sum)[None]
+        else:
+            dm_xyz = cp.empty(dm_xyz_size)
+            vj_aux = cp.zeros((n_dm, naux))
+            for i_dm in range(n_dm):
+                _dm_to_Rt(mol, dm[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz)
+                err = libvhf_md.contract_int3c2e_dm(
+                    ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
+                    ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
+                    ctypes.c_int(1), ctypes.c_int(naux),
+                    ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
+                    ctypes.c_int(sp_blocks),
+                    ctypes.c_int(auxmol.nbas),
+                    ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
+                    ctypes.c_double(omega),
+                    ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                if err != 0:
+                    raise RuntimeError('contract_int3c2e_dm kernel failed')
         if hermi == 1:
             vj_aux *= 2
         if dm_ndim == 2:
@@ -151,81 +326,161 @@ class Int3c2eOpt:
         log.timer_debug1('processing contract_int3c2e_dm', *t0)
         return vj_aux
 
-    def contract_auxvec(self, auxvec):
+    def contract_auxvec(self, auxvec, screen_tol=None, max_q_aux=20.0):
         if self.int3c2e_envs is None:
             self.build()
         log = logger.new_logger(self.mol)
         t0 = log.init_timer()
         mol = self.mol
         auxmol = self.auxmol
-        aux_loc = auxmol.ao_loc
-        naux = aux_loc[-1]
+        naux = auxmol.ao_loc[-1]
         assert auxvec.shape[-1] == naux
 
         auxvec_ndim = auxvec.ndim
         auxvec = cp.asarray(auxvec.reshape(-1,naux), order='C')
         n_dm = len(auxvec)
 
-        l = auxmol._bas[:,ANG_OF]
-        nf3 = (l+1)*(l+2)*(l+3)//6
-        aux_xyz_loc = np.asarray(np.append(0, np.cumsum(nf3)), dtype=np.int32)
+        tbl = self._get_gpu_tables()
+        nsp_lookup, shm_size = tbl['nsp_aux'], tbl['shm_aux']
+        shl_pair_idx = tbl['shl_pair_idx']
+        pair_ij_offsets = tbl['pair_ij_offsets']
+        ksh_offsets = tbl['ksh_offsets']
+        aux_loc = tbl['aux_loc']
+        aux_xyz_loc = tbl['aux_xyz_loc']
+        pair_loc = tbl['pair_loc']
+        int3c2e_envs = tbl['envs']
+        shl_pair_offsets_h = self.shl_pair_offsets
+        pair_loc_h = self.pair_loc
+        sp_cdf = self._sp_block_cdf
+        act_pair_tables = None
 
-        nsp_lookup, shm_size = _int3c2e_auxvec_scheme()
-        shl_pair_idx = asarray(self.shl_pair_idx, dtype=np.int32)
-        pair_ij_offsets = asarray(self.shl_pair_offsets, dtype=np.int32)
-        sp_blocks = len(pair_ij_offsets) - 1
+        nao = mol.nao
+        if screen_tol is not None and n_dm == 1 and len(self.shl_pair_idx) > 0:
+            s_aux = max_q_aux * float(cp.sum(cp.abs(auxvec[0])))
+            if s_aux <= 0.0:
+                vj = cp.zeros((1, nao, nao))
+                return vj[0] if auxvec_ndim == 1 else vj
+            q_thr = math.log(screen_tol) - math.log(s_aux)
+            keep = self._q_cond_all >= q_thr
+            act = self._filter_active_pairs(keep)
+            if act == 'empty':
+                vj = cp.zeros((1, nao, nao))
+                return vj[0] if auxvec_ndim == 1 else vj
+            if act is not None:
+                act_idx_h, act_off_h, act_ploc_h, act_cdf = act
+                shl_pair_idx = cp.asarray(act_idx_h, dtype=np.int32)
+                pair_ij_offsets = cp.asarray(act_off_h, dtype=np.int32)
+                pair_loc = cp.asarray(act_ploc_h, dtype=np.int32)
+                shl_pair_offsets_h = act_off_h
+                pair_loc_h = act_ploc_h
+                sp_cdf = act_cdf
+                act_pair_tables = (act_idx_h, act_off_h, act_ploc_h)
 
-        # Split auxbasis into small batches for load balance
-        ksh_offsets = []
-        k0 = k1 = mol.nbas
-        for n in auxmol.l_ctr_counts:
-            k0, k1 = k1, k1 + n
-            ksh_offsets.append(np.arange(k0, k1, 16, dtype=np.int32))
-        ksh_offsets.append(np.int32(k1))
-        ksh_offsets = asarray(np.hstack(ksh_offsets, dtype=np.int32))
-        ksh_blocks = len(ksh_offsets) - 1
+        sp_blocks = len(shl_pair_offsets_h) - 1
+        ksh_blocks = len(self.ksh_offsets) - 1
 
         log.debug1('sp_blocks = %d, ksh_blocks = %d, shm_size = %d B',
                    sp_blocks, ksh_blocks, shm_size)
 
-        nao = mol.nao
         omega = mol.omega
-        aux_xyz = cp.empty(aux_xyz_loc[-1])
-        vj_xyz_size = self.pair_loc[-1]
-        vj_xyz = cp.zeros((n_dm, vj_xyz_size))
-        vj = cp.empty((n_dm, nao, nao))
-        int3c2e_envs = self.int3c2e_envs
-        aux_loc = asarray(aux_loc)
-        aux_xyz_loc = asarray(aux_xyz_loc)
-        pair_loc = asarray(self.pair_loc)
-        stream = cp.cuda.get_current_stream()
-        for i_dm in range(n_dm):
+        vj_xyz_size = int(pair_loc_h[-1])
+        from gpu4pyscf.lib import multi_gpu
+        n_devs = multi_gpu.num_devices
+        if n_devs > 1 and sp_blocks >= n_devs and n_dm == 1:
+            aux_xyz_0 = cp.empty(int(self.aux_xyz_loc[-1]))
             libvhf_md.aux_to_Rt(
-                ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
-                ctypes.cast(auxvec[i_dm].data.ptr, ctypes.c_void_p),
+                ctypes.cast(aux_xyz_0.data.ptr, ctypes.c_void_p),
+                ctypes.cast(auxvec[0].data.ptr, ctypes.c_void_p),
                 ctypes.byref(int3c2e_envs),
                 ctypes.cast(aux_loc.data.ptr, ctypes.c_void_p),
                 ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
                 ctypes.c_int(auxmol.nbas),
-                ctypes.c_void_p(stream.ptr))
-            err = libvhf_md.contract_int3c2e_auxvec(
-                ctypes.cast(vj_xyz[i_dm].data.ptr, ctypes.c_void_p),
-                ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
-                ctypes.c_int(1), ctypes.c_int(naux),
-                ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
-                ctypes.c_int(sp_blocks),
-                ctypes.c_int(ksh_blocks),
-                ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.cast(ksh_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-                ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-                ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
-                ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(omega),
-                ctypes.c_void_p(stream.ptr))
-            if err != 0:
-                raise RuntimeError('contract_int3c2e_auxvec kernel failed')
-            _Rt_to_dm(mol, vj_xyz[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=vj[i_dm])
+                ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+            aux_xyz_h = aux_xyz_0.get()
+            del aux_xyz_0
+            # Work-weighted sp_blocks split: each tile computes a disjoint slice
+            # vj_xyz[lo:hi], balancing high-L blocks and cutting D2H transfer by n_devs.
+            cdf = sp_cdf
+            tot_w = float(cdf[-1]) if len(cdf) > 0 else 0.0
+            if tot_w > 0:
+                splits = [0] + [int(np.searchsorted(cdf, tot_w * i / n_devs)) for i in range(1, n_devs)] + [sp_blocks]
+            else:
+                splits = list(np.linspace(0, sp_blocks, n_devs + 1, dtype=int))
+            partials = []
+            for d in range(n_devs):
+                sb0, sb1 = int(splits[d]), int(splits[d + 1])
+                if sb1 <= sb0:
+                    continue
+                lo = int(pair_loc_h[shl_pair_offsets_h[sb0]])
+                hi = int(pair_loc_h[shl_pair_offsets_h[sb1]])
+                with cp.cuda.Device(d):
+                    td = self._get_gpu_tables()
+                    aux_xyz_d = cp.asarray(aux_xyz_h)
+                    vj_xyz_d = cp.zeros(vj_xyz_size)
+                    if act_pair_tables is not None:
+                        sp_idx_d = cp.asarray(act_pair_tables[0], dtype=np.int32)
+                        off_d = cp.asarray(act_pair_tables[1][sb0:sb1 + 1], dtype=np.int32)
+                        ploc_d = cp.asarray(act_pair_tables[2], dtype=np.int32)
+                    else:
+                        sp_idx_d = td['shl_pair_idx']
+                        off_d = td['pair_ij_offsets'][sb0:sb1 + 1]
+                        ploc_d = td['pair_loc']
+                    err = libvhf_md.contract_int3c2e_auxvec(
+                        ctypes.cast(vj_xyz_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(aux_xyz_d.data.ptr, ctypes.c_void_p),
+                        ctypes.c_int(1), ctypes.c_int(naux),
+                        ctypes.byref(td['envs']), ctypes.c_int(td['shm_aux']),
+                        ctypes.c_int(sb1 - sb0),
+                        ctypes.c_int(ksh_blocks),
+                        ctypes.cast(off_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['ksh_offsets'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(sp_idx_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(ploc_d.data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['aux_xyz_loc'].data.ptr, ctypes.c_void_p),
+                        ctypes.cast(td['nsp_aux'].data.ptr, ctypes.c_void_p),
+                        ctypes.c_double(omega),
+                        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+                    if err != 0:
+                        raise RuntimeError('contract_int3c2e_auxvec kernel failed')
+                    partials.append((d, lo, hi, vj_xyz_d, aux_xyz_d, off_d, sp_idx_d, ploc_d))
+            vj_xyz_out = np.empty(vj_xyz_size, dtype=np.float64)
+            for d, lo, hi, vj_xyz_d, *_rest in partials:
+                with cp.cuda.Device(d):
+                    vj_xyz_out[lo:hi] = vj_xyz_d[lo:hi].get()
+            vj = cp.zeros((1, nao, nao))
+            _Rt_to_dm(mol, cp.asarray(vj_xyz_out), shl_pair_idx, pair_loc, int3c2e_envs, out=vj[0])
+        else:
+            aux_xyz = cp.empty(int(self.aux_xyz_loc[-1]))
+            vj_xyz = cp.zeros((n_dm, vj_xyz_size))
+            vj = cp.zeros((n_dm, nao, nao))
+            stream = cp.cuda.get_current_stream()
+            for i_dm in range(n_dm):
+                libvhf_md.aux_to_Rt(
+                    ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(auxvec[i_dm].data.ptr, ctypes.c_void_p),
+                    ctypes.byref(int3c2e_envs),
+                    ctypes.cast(aux_loc.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
+                    ctypes.c_int(auxmol.nbas),
+                    ctypes.c_void_p(stream.ptr))
+                err = libvhf_md.contract_int3c2e_auxvec(
+                    ctypes.cast(vj_xyz[i_dm].data.ptr, ctypes.c_void_p),
+                    ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
+                    ctypes.c_int(1), ctypes.c_int(naux),
+                    ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
+                    ctypes.c_int(sp_blocks),
+                    ctypes.c_int(ksh_blocks),
+                    ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(ksh_offsets.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
+                    ctypes.c_double(omega),
+                    ctypes.c_void_p(stream.ptr))
+                if err != 0:
+                    raise RuntimeError('contract_int3c2e_auxvec kernel failed')
+                _Rt_to_dm(mol, vj_xyz[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=vj[i_dm])
         log.timer_debug1('processing contract_int3c2e_auxvec', *t0)
 
         if auxvec_ndim == 1:

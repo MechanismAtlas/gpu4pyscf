@@ -79,6 +79,16 @@ def energy_ee(ks_grad, mol=None, dm=None, verbose=None):
 
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
     with_k = ni.libxc.is_hybrid_xc(mf.xc)
+    range_separated_mode = getattr(mf, 'range_separated_mode', 'mix_outside_kernel')
+    if (with_k and omega != 0 and alpha != 0 and hyb != 0 and
+            range_separated_mode == 'mix_inside_kernel' and
+            hasattr(mf, 'with_df') and mf.with_df is not None and
+            not getattr(mf, 'only_dfj', False)):
+        exc1 += ks_grad.jk_energy_per_atom(dm, 1., 0., verbose=log)
+        exc1 += ks_grad.jk_energy_per_atom(
+            dm, 0., 1., omega=omega, lr_factor=alpha, sr_factor=hyb, verbose=log)
+        return exc1
+
     j_factor = 1.
     k_factor = 0.
     if with_k:
@@ -239,12 +249,106 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     mo_coeff = opt.sort_orbitals(mo_coeff, axis=[1])
 
     cupy.cuda.get_current_stream().synchronize()
-    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and num_devices > 1:
+        dms_h = dms.get() if hasattr(dms, 'get') else dms
+        mo_coeff_h = mo_coeff.get() if hasattr(mo_coeff, 'get') else mo_coeff
+        mo_occ_h = mo_occ.get() if hasattr(mo_occ, 'get') else mo_occ
+        xctype = ni._xc_type(xc_code)
+        _sorted_mol = opt._sorted_mol
+        nao = mol.nao
+        ngrids_glob = grids.coords.shape[0]
+        nocc = int(max(numpy.count_nonzero(mo_occ_h[0] > 0), numpy.count_nonzero(mo_occ_h[1] > 0)))
+        ao_deriv = 1 if xctype == 'LDA' else 2
+        ncomp = 1 if xctype == 'LDA' else (4 if xctype == 'GGA' else 5)
+        if xctype == 'NLC':
+            raise NotImplementedError('NLC')
+        if getattr(grids, '_coords_host_ref', None) is not grids.coords:
+            grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else numpy.asarray(grids.coords)
+            grids._coords_host_ref = grids.coords
+        if getattr(grids, '_weights_host_ref', None) is not grids.weights:
+            grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else numpy.asarray(grids.weights)
+            grids._weights_host_ref = grids.weights
+        states = []
+        for device_id in range(num_devices):
+            grid_start, grid_end = numint.gen_grid_range(ngrids_glob, device_id)
+            with cupy.cuda.Device(device_id):
+                exc1_d = cupy.zeros((nao, 3))
+                if grid_end <= grid_start:
+                    states.append({'dev': device_id, 'exc1': exc1_d, 'iter': None})
+                    continue
+                dms_d = cupy.asarray(dms_h)
+                mo_c_d = cupy.asarray(mo_coeff_h)
+                mo_o_d = cupy.asarray(mo_occ_h)
+                rho_buf = cupy.empty(2 * ncomp * MIN_BLK_SIZE)
+                mo_buf = cupy.empty_like(mo_c_d[0])
+                vtmp_buf = cupy.empty((3, nao, nao))
+                dm_mask_buf = cupy.empty(nao * nao)
+                if xctype == 'LDA':
+                    aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao, nocc))
+                else:
+                    aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 2 * nocc))
+                blk_iter = iter(ni.block_loop(
+                    _sorted_mol, grids, nao, ao_deriv, None,
+                    grid_range=(grid_start, grid_end)))
+                states.append({
+                    'dev': device_id, 'exc1': exc1_d, 'iter': blk_iter,
+                    'dms_d': dms_d, 'mo_c_d': mo_c_d, 'mo_o_d': mo_o_d,
+                    'rho_buf': rho_buf, 'mo_buf': mo_buf, 'vtmp_buf': vtmp_buf,
+                    'dm_mask_buf': dm_mask_buf, 'aow_buf': aow_buf,
+                })
+        active = [st for st in states if st['iter'] is not None]
+        while active:
+            next_active = []
+            for st in active:
+                with cupy.cuda.Device(st['dev']):
+                    blk = next(st['iter'], None)
+                    if blk is None:
+                        continue
+                    next_active.append(st)
+                    ao_mask, idx, weight, _ = blk
+                    blk_size = len(weight)
+                    nao_sub = len(idx)
+                    if nao_sub == 0:
+                        continue
+                    rho = ndarray((2, ncomp, blk_size), buffer=st['rho_buf'])
+                    ao_in = ao_mask[0] if xctype == 'LDA' else ao_mask[:4]
+                    mo_coeff_mask = cupy.take(st['mo_c_d'][0], idx, axis=0, out=st['mo_buf'][:nao_sub])
+                    eval_rho2(_sorted_mol, ao_in, mo_coeff_mask, st['mo_o_d'][0], None, xctype, buf=st['aow_buf'], out=rho[0])
+                    mo_coeff_mask = cupy.take(st['mo_c_d'][1], idx, axis=0, out=st['mo_buf'][:nao_sub])
+                    eval_rho2(_sorted_mol, ao_in, mo_coeff_mask, st['mo_o_d'][1], None, xctype, buf=st['aow_buf'], out=rho[1])
+                    if xctype == 'LDA':
+                        vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype=xctype, spin=1)[1][:, 0]
+                        wv = cupy.multiply(weight, vxc, out=vxc)
+                        for s in (0, 1):
+                            aow = numint._scale_ao(ao_mask[0], wv[s], out=st['aow_buf'])
+                            vtmp = rks_grad._d1_dot_(ao_mask[1:4], aow.T, out=st['vtmp_buf'])
+                            dm_mask = take_last2d(st['dms_d'][s], idx, out=st['dm_mask_buf'])
+                            st['exc1'][idx] += cupy.einsum('nij,ij->ni', vtmp, dm_mask).T
+                    elif xctype == 'GGA':
+                        vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype=xctype, spin=1)[1]
+                        wv = cupy.multiply(weight, vxc, out=vxc)
+                        wv[:, 0] *= .5
+                        for s in (0, 1):
+                            vtmp = rks_grad._gga_grad_sum_(ao_mask, wv[s], buf=st['aow_buf'], out=st['vtmp_buf'])
+                            dm_mask = take_last2d(st['dms_d'][s], idx, out=st['dm_mask_buf'])
+                            st['exc1'][idx] += cupy.einsum('nij,ij->ni', vtmp, dm_mask).T
+                    else:
+                        vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype=xctype, spin=1)[1]
+                        wv = cupy.multiply(weight, vxc, out=vxc)
+                        wv[:, 0] *= .5
+                        wv[:, 4] *= .5
+                        for s in (0, 1):
+                            vtmp = rks_grad._gga_grad_sum_(ao_mask, wv[s], buf=st['aow_buf'], out=st['vtmp_buf'])
+                            vtmp = rks_grad._tau_grad_dot_(ao_mask, wv[s, 4], accumulate=True, buf=st['aow_buf'], out=vtmp)
+                            dm_mask = take_last2d(st['dms_d'][s], idx, out=st['dm_mask_buf'])
+                            st['exc1'][idx] += cupy.einsum('nij,ij->ni', vtmp, dm_mask).T
+            active = next_active
+        vmat_dist = [st['exc1'] for st in states]
+    elif num_devices == 1:
         vmat_dist = [
             _get_exc_task(
                 ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
-                verbose=verbose, device_id=device_id)
-            for device_id in range(num_devices)
+                verbose=verbose, device_id=0)
         ]
     else:
         futures = []

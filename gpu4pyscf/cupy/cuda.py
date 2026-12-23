@@ -93,6 +93,16 @@ _DEFER_FREE_BATCH = 64
 # so tail buffers are not pinned indefinitely without flushing a host task
 # on every single allocation.
 _DEFER_FREE_FLUSH_STRIDE = 128
+# Non-blocking reap runs on every flush/stride; blocking reap only fires when
+# un-reaped tagged buffers on a device exceed this high-water mark (default 8 GiB),
+# preventing main-thread stalls that serialize multi-tile SYCL execution.
+_DEFER_FREE_REAP_HIGH_WATER = int(
+    float(os.environ.get("GPU4PYSCF_DEFER_REAP_GB", "24")) * 1024 * 1024 * 1024
+)
+_DEFER_FREE_LOW_MEM_FLOOR = int(
+    float(os.environ.get("GPU4PYSCF_DEFER_LOW_MEM_GB", "6")) * 1024 * 1024 * 1024
+)
+_DEFER_FREE_FLUSH_BYTES = 256 * 1024 * 1024
 # All flush/barrier/wait paths must run on the thread that imported the
 # module (the libsycl scheduler rwlock deadlock otherwise).
 _DEFER_FREE_MAIN_THREAD_ONLY = True
@@ -135,7 +145,7 @@ if _state is None:
         #   "batch"       -> list[_Memory] pending queue-ordered release
         #   "tagged"      -> list[(SyclEvent, list[_Memory])] awaiting completion
         #   "alloc_count" -> int, throttles partial-batch flushing
-        "defer_free_lock":    threading.Lock(),
+        "defer_free_lock":    threading.RLock(),
         "pending_frees":      {},
         # Thread that imported this module. Layer 4 only ever touches the
         # SYCL scheduler (submit_barrier / queue.wait) from this thread --
@@ -147,7 +157,7 @@ if _state is None:
 # Reload-safety: a pre-existing _state (from an earlier load of this
 # module under a different dotted name) may predate the Layer 4 keys.
 if "defer_free_lock" not in _state:
-    _state["defer_free_lock"] = threading.Lock()
+    _state["defer_free_lock"] = threading.RLock()
 if "pending_frees" not in _state:
     _state["pending_frees"] = {}
 if "owner_thread_id" not in _state:
@@ -456,7 +466,13 @@ def _dev_free_state(dev_id):
     devs = _pending_frees.setdefault("by_dev", {})
     st = devs.get(dev_id)
     if st is None:
-        st = {"batch": [], "bytes": 0, "tagged": [], "alloc_count": 0}
+        st = {
+            "batch": [],
+            "bytes": 0,
+            "tagged": [],
+            "tagged_bytes": 0,
+            "alloc_count": 0,
+        }
         devs[dev_id] = st
     return st
 
@@ -481,6 +497,7 @@ def _flush_deferred_frees_locked(device_id=None):
         if not ds or not ds["batch"]:
             continue
         batch = ds["batch"]
+        bbytes = ds["bytes"]
         ds["batch"] = []
         ds["bytes"] = 0
         try:
@@ -488,16 +505,27 @@ def _flush_deferred_frees_locked(device_id=None):
             if q is None:
                 q = _master_queue(did)
             ev = q.submit_barrier()
-            ds["tagged"].append((ev, batch))
+            ds["tagged"].append((ev, batch, bbytes))
+            ds["tagged_bytes"] = ds.get("tagged_bytes", 0) + bbytes
         except Exception:
             pass
 
 
-def _reap_completed_locked(device_id=None):
-    """Release tagged deferred-free batches after waiting on their device barrier.
+_EVENT_COMPLETE = getattr(
+    getattr(dpctl, "event_status_type", None), "complete", None
+)
 
-    Caller must hold _defer_free_lock. When device_id is specified, ONLY that
-    device's barrier events are waited on so other tiles stay fully asynchronous.
+
+def _reap_completed_locked(device_id=None, blocking=True, target_bytes=0):
+    """Release tagged deferred-free batches once their device barrier completes.
+
+    Caller must hold _defer_free_lock.
+    - When ``blocking=False`` (hot path): polls ``ev.execution_status``
+      non-blockingly and drops completed batches without ever stalling the
+      main thread (critical so multi-tile SYCL loops enqueue all tiles in
+      parallel).
+    - When ``blocking=True``: waits on oldest tagged batches until
+      ``tagged_bytes <= target_bytes`` (0 drains all).
     """
     if not _on_scheduler_safe_thread():
         return
@@ -505,41 +533,108 @@ def _reap_completed_locked(device_id=None):
     if not devs:
         return
     target_ids = list(devs.keys()) if device_id is None else [device_id]
+
+    if not blocking and _EVENT_COMPLETE is not None:
+        to_drop = []
+        for did in target_ids:
+            ds = devs.get(did)
+            if not ds or not ds["tagged"]:
+                continue
+            still_pending = []
+            pending_bytes = 0
+            for item in ds["tagged"]:
+                ev, batch, bbytes = item
+                try:
+                    done = (ev.execution_status == _EVENT_COMPLETE)
+                except Exception:
+                    done = False
+                if done:
+                    to_drop.append(batch)
+                else:
+                    still_pending.append(item)
+                    pending_bytes += bbytes
+            ds["tagged"] = still_pending
+            ds["tagged_bytes"] = pending_bytes
+        if to_drop:
+            _defer_free_lock.release()
+            try:
+                to_drop.clear()
+            finally:
+                _defer_free_lock.acquire()
+        return
+
     to_wait = []
     for did in target_ids:
         ds = devs.get(did)
-        if ds and ds["tagged"]:
+        if not ds or not ds["tagged"]:
+            continue
+        if target_bytes <= 0:
             to_wait.append((did, ds["tagged"]))
             ds["tagged"] = []
+            ds["tagged_bytes"] = 0
+        else:
+            popped = []
+            cur_bytes = ds.get("tagged_bytes", 0)
+            tagged = ds["tagged"]
+            idx = 0
+            while idx < len(tagged) and cur_bytes > target_bytes:
+                item = tagged[idx]
+                popped.append(item)
+                cur_bytes -= item[2]
+                idx += 1
+            if popped:
+                ds["tagged"] = tagged[idx:]
+                ds["tagged_bytes"] = max(0, cur_bytes)
+                to_wait.append((did, popped))
     if not to_wait:
         return
     _defer_free_lock.release()
     try:
         for _did, tagged in to_wait:
-            for ev, _batch in tagged:
+            for ev, _batch, _bbytes in tagged:
                 ev.wait()
     finally:
         _defer_free_lock.acquire()
+
+
+_mem_live_views = {}
 
 
 def _deferred_release(mem):
     """Finalizer body: queue the freed USM `_Memory` on its owning device."""
     if _state.get("shutting_down"):
         return
-    dev_id = _mem_device_id(mem)
+    k = id(mem)
     with _defer_free_lock:
+        rem = _mem_live_views.get(k, 1) - 1
+        if rem > 0:
+            _mem_live_views[k] = rem
+            return
+        _mem_live_views.pop(k, None)
+        dev_id = _mem_device_id(mem)
         ds = _dev_free_state(dev_id)
         batch = ds["batch"]
         batch.append(mem)
         pbytes = ds["bytes"] + int(getattr(mem, "nbytes", 0))
         ds["bytes"] = pbytes
-        # Flush and reap on THIS device only when object count or 512 MB byte
-        # budget is exceeded, preventing large temporaries from pinning HBM.
-        if len(batch) >= _DEFER_FREE_BATCH or pbytes >= 512 * 1024 * 1024:
+        # Flush into barrier-tagged list and non-blockingly reap any already-done
+        # batches. Only block if un-reaped tagged bytes exceed the high-water mark.
+        if len(batch) >= _DEFER_FREE_BATCH or pbytes >= _DEFER_FREE_FLUSH_BYTES:
             if _on_scheduler_safe_thread():
                 _flush_deferred_frees_locked(dev_id)
-                if pbytes >= 512 * 1024 * 1024:
-                    _reap_completed_locked(dev_id)
+                _reap_completed_locked(dev_id, blocking=False)
+                tbytes = ds.get("tagged_bytes", 0)
+                need_block = tbytes >= _DEFER_FREE_REAP_HIGH_WATER
+                if not need_block and tbytes >= _DEFER_FREE_FLUSH_BYTES:
+                    try:
+                        if dev_id == int(libgpu.sycl_get_device_id()):
+                            need_block = libgpu.sycl_get_free_memory() < _DEFER_FREE_LOW_MEM_FLOOR
+                    except Exception:
+                        pass
+                if need_block:
+                    _reap_completed_locked(
+                        dev_id, blocking=True,
+                        target_bytes=0 if tbytes <= _DEFER_FREE_FLUSH_BYTES * 2 else min(tbytes // 2, _DEFER_FREE_REAP_HIGH_WATER // 2))
             elif len(batch) >= _DEFER_FREE_OFFTHREAD_CAP:
                 del batch[:-_DEFER_FREE_BATCH]
                 ds["bytes"] = sum(int(getattr(m, "nbytes", 0)) for m in batch)
@@ -547,6 +642,10 @@ def _deferred_release(mem):
 
 def _register_deferred_free(arr):
     """Register a per-device queue-ordered finalizer on a freshly created dpnp array."""
+    if isinstance(arr, tuple):
+        for item in arr:
+            _register_deferred_free(item)
+        return arr
     try:
         get_array = getattr(arr, "get_array", None)
         if get_array is None:
@@ -556,16 +655,31 @@ def _register_deferred_free(arr):
         nbytes = getattr(mem, "nbytes", 0)
         if nbytes < _DEFER_FREE_MIN_BYTES:
             return arr
-        dev_id = int(libgpu.sycl_get_device_id())
-        if _on_scheduler_safe_thread():
+        k = id(mem)
+        with _defer_free_lock:
+            prev_views = _mem_live_views.get(k, 0)
+            _mem_live_views[k] = prev_views + 1
+            weakref.finalize(usm, _deferred_release, mem)
+        if prev_views == 0 and _on_scheduler_safe_thread():
+            dev_id = int(libgpu.sycl_get_device_id())
             ds = _dev_free_state(dev_id)
             cnt = ds["alloc_count"] + 1
             ds["alloc_count"] = cnt
             if (cnt % _DEFER_FREE_FLUSH_STRIDE) == 0:
                 with _defer_free_lock:
                     _flush_deferred_frees_locked(dev_id)
-                    _reap_completed_locked(dev_id)
-        weakref.finalize(usm, _deferred_release, mem)
+                    _reap_completed_locked(dev_id, blocking=False)
+                    tbytes = ds.get("tagged_bytes", 0)
+                    need_block = tbytes >= _DEFER_FREE_REAP_HIGH_WATER
+                    if not need_block and tbytes >= _DEFER_FREE_FLUSH_BYTES:
+                        try:
+                            need_block = libgpu.sycl_get_free_memory() < _DEFER_FREE_LOW_MEM_FLOOR
+                        except Exception:
+                            pass
+                    if need_block:
+                        _reap_completed_locked(
+                            dev_id, blocking=True,
+                            target_bytes=0 if tbytes <= _DEFER_FREE_FLUSH_BYTES * 2 else min(tbytes // 2, _DEFER_FREE_REAP_HIGH_WATER // 2))
     except Exception:
         return arr
     return arr
@@ -579,8 +693,9 @@ _DPNP_ARRAY_PRODUCERS = (
     "__pow__", "__rpow__", "__matmul__", "__rmatmul__",
     # unary
     "__neg__", "__pos__", "__abs__",
-    # dtype / layout conversions that allocate
+    # dtype / layout conversions that allocate or return views that may outlive their base
     "astype", "conj", "conjugate",
+    "reshape", "transpose", "swapaxes", "squeeze",
     "dot", "matmul", "copy", "flatten", "ravel", "repeat",
     "diagonal", "trace",
     "sum", "mean", "prod", "cumsum", "cumprod",
@@ -982,7 +1097,7 @@ def _bootstrap():
                     if (
                             res is not self and
                             getattr(res, "get_array", None) is not None and
-                            res.data.ptr != self.data.ptr):
+                            res.get_array().usm_data._pointer != self.get_array().usm_data._pointer):
                         return _register_deferred_free(res)
                 except Exception:
                     pass
@@ -1437,6 +1552,34 @@ class _Cublas:
                 ctypes.c_void_p, ctypes.c_long,
                 ctypes.c_double, ctypes.c_void_p, ctypes.c_long]
             lib.onemkl_dgemm.restype = None
+            lib.onemkl_sgemm.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long, ctypes.c_int]
+            lib.onemkl_sgemm.restype = None
+            lib.onemkl_hgemm_f32.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long]
+            lib.onemkl_hgemm_f32.restype = None
+            lib.onemkl_bfgemm_f32.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long]
+            lib.onemkl_bfgemm_f32.restype = None
+            lib.onemkl_dsyrk.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long,
+                ctypes.c_double, ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_double, ctypes.c_void_p, ctypes.c_long]
+            lib.onemkl_dsyrk.restype = None
+            lib.onemkl_ssyrk.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long,
+                ctypes.c_float, ctypes.c_void_p, ctypes.c_long]
+            lib.onemkl_ssyrk.restype = None
             cls._lib = lib
         return cls._lib
 

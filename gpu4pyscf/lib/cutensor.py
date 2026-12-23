@@ -130,11 +130,19 @@ def _canonicalize_contiguous(arr, subs):
     return tuple(shape[i] for i in perm), ''.join(subs[i] for i in perm)
 
 
+# Optional FP32 GEMM compute mode on SYCL (0 = standard FP32, 1 = TF32 XMX, 2 = BF16 XMX).
+_SYCL_SGEMM_MODE = 0
+
+def set_sycl_sgemm_mode(mode: int):
+    global _SYCL_SGEMM_MODE
+    _SYCL_SGEMM_MODE = int(mode)
+
 def _try_onemkl_dgemm(pattern, a, b, alpha, beta, out):
-    if (a.dtype != np.float64 or b.dtype != np.float64 or
+    if (a.dtype != b.dtype or a.dtype not in (np.float64, np.float32) or
             a.size == 0 or b.size == 0 or
             not isinstance(a, cupy.ndarray) or not isinstance(b, cupy.ndarray)):
         return None
+    dtype = a.dtype
     subs = pattern.replace(' ', '')
     if subs.count(',') != 1 or '->' not in subs or '.' in subs:
         return None
@@ -162,10 +170,10 @@ def _try_onemkl_dgemm(pattern, a, b, alpha, beta, out):
         return None
     out_shape = tuple(dim_map[ch] for ch in str_c)
     if out is None:
-        out = cupy.empty(out_shape, dtype=np.float64, order='C')
+        out = cupy.empty(out_shape, dtype=dtype, order='C')
         beta = 0.0
     else:
-        if (not isinstance(out, cupy.ndarray) or out.dtype != np.float64 or
+        if (not isinstance(out, cupy.ndarray) or out.dtype != dtype or
                 out.shape != out_shape or not out.flags.c_contiguous):
             return None
         if out.data.ptr == a.data.ptr or out.data.ptr == b.data.ptr:
@@ -199,12 +207,20 @@ def _try_onemkl_dgemm(pattern, a, b, alpha, beta, out):
         b_trans = False
     lda = M if a_trans else K
     ldb = K if b_trans else N
-    cupy.cuda.cublas._onemkl().onemkl_dgemm(
-        int(b_trans), int(a_trans), int(N), int(M), int(K),
-        float(alpha), int(b.data.ptr), int(ldb),
-        int(a.data.ptr), int(lda),
-        float(beta), int(out.data.ptr), int(N),
-    )
+    if dtype == np.float64:
+        cupy.cuda.cublas._onemkl().onemkl_dgemm(
+            int(b_trans), int(a_trans), int(N), int(M), int(K),
+            float(alpha), int(b.data.ptr), int(ldb),
+            int(a.data.ptr), int(lda),
+            float(beta), int(out.data.ptr), int(N),
+        )
+    else:
+        cupy.cuda.cublas._onemkl().onemkl_sgemm(
+            int(b_trans), int(a_trans), int(N), int(M), int(K),
+            float(alpha), int(b.data.ptr), int(ldb),
+            int(a.data.ptr), int(lda),
+            float(beta), int(out.data.ptr), int(N), int(_SYCL_SGEMM_MODE),
+        )
     return out
 
 

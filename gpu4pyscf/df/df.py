@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import os
 import ctypes
 import contextlib
 import cupy
@@ -48,9 +49,15 @@ class DF(lib.StreamObject):
     # When gpu memory is sufficient, cderi is cached in GPU memory. Otherwise,
     # transfer to the host memory
     use_gpu_memory = None
+    int3c2e_cutoff = 1e-14
+    cderi_dtype = np.float64
+    cderi_compute_dtype = None
+    j_auxbasis = None
+    occ_ri_k = False
 
     _keys = {'intopt', 'j_engine', 'nao', 'naux', 'cd_low', 'mol', 'auxmol',
-             'use_gpu_memory'}
+             'use_gpu_memory', 'int3c2e_cutoff', 'cderi_dtype',
+             'cderi_compute_dtype', 'j_auxbasis', 'occ_ri_k'}
 
     # These attributes are not available in PySCF. When accessing them from an
     # object created by to_gpu(), they may not be available.
@@ -69,6 +76,9 @@ class DF(lib.StreamObject):
         self.auxmol = None
         self._cderi = None
         self._cderi_idx = None
+        self._cderi_scales = None
+        self._loop_work_by_dev = None
+        self._jk_buf_by_dev = None
         self._cd_j2c = None
         self._rsh_df = {}
         self._rsh_parameters = None
@@ -107,13 +117,15 @@ class DF(lib.StreamObject):
 
         self.intopt = intopt = int3c2e_bdiv.Int3c2eOpt(mol, auxmol)
         intopt.mol = SortedMole.from_mol(mol, decontract=True)
-        intopt.build()
+        intopt.build(cutoff=self.int3c2e_cutoff)
         if build_cderi:
             log.debug(f"Building cderi for omega={omega}, lr_factor={lr_factor}, sr_factor={sr_factor}")
             self._rsh_parameters = (omega, lr_factor, sr_factor)
-            self._cderi, self._cderi_idx = _cholesky_eri(
+            res = _cholesky_eri(
                 intopt, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
-                use_gpu_memory=self.use_gpu_memory)
+                use_gpu_memory=self.use_gpu_memory, cderi_dtype=self.cderi_dtype,
+                return_aux_coef=True)
+            self._cderi, self._cderi_idx, self._aux_coef_host, self._aux_sorting, self._cderi_scales = res
             log.timer_debug1('cholesky_eri', *t0)
         return self
 
@@ -212,13 +224,23 @@ class DF(lib.StreamObject):
         blksize = word_avail // (nao*nao + extra)
         if blksize > ALIGNED:
             blksize = blksize // ALIGNED * ALIGNED
-        blksize = min(blksize, MIN_BLK_SIZE, naux_slice)
+        # Cap blksize on large bases so cached unpack scratch stays moderate
+        # (~5.8 GB at nao=3384, blksize=64) while still saturating GEMM/SYRK.
+        max_blk = 64 if nao >= 2000 else MIN_BLK_SIZE
+        blksize = min(blksize, max_blk, naux_slice)
+        # If a loop work buffer is already cached for this device, reuse its
+        # exact blksize so every block stays C-contiguous (no strided slicing).
+        cache = getattr(self, '_loop_work_by_dev', None)
+        if cache is not None and device_id in cache:
+            cached_full = cache[device_id][0]
+            if cached_full is not None and cached_full.shape[0] == nao and cached_full.shape[1] == nao:
+                blksize = min(cached_full.shape[2], naux_slice)
         logger.debug1(self.mol, f"{mem_avail/1e9:.3f} GB memory available on"
                       f"Device {device_id}, block size = {blksize}")
         assert blksize > 0
         return blksize
 
-    def loop(self, blksize=None, unpack=True):
+    def loop(self, blksize=None, unpack=True, unpack_tf32_pair=False, unpack_fp16_pair=False):
         ''' loop over cderi for the current device
             and unpack the CDERI in (Lij) format
         '''
@@ -237,9 +259,68 @@ class DF(lib.StreamObject):
             return
 
         on_gpu = isinstance(cderi_sparse, cp.ndarray)
+        cderi_dt = cderi_sparse.dtype
+        default_work_dt = np.float64 if cderi_dt == np.int16 else cderi_dt
+        work_dt = np.dtype(getattr(self, 'cderi_compute_dtype', None) or default_work_dt)
+        cderi_scales = getattr(self, '_cderi_scales', None)
+        dev_scales = cderi_scales[device_id] if (cderi_scales is not None and device_id < len(cderi_scales)) else None
+        _fused_fp16 = bool(
+            unpack and unpack_fp16_pair and on_gpu and
+            work_dt == np.float32 and cderi_dt in (np.float32, np.int16)
+        )
+        _fused_tf32 = bool(
+            not _fused_fp16 and unpack and unpack_tf32_pair and on_gpu and
+            work_dt == np.float32 and cderi_dt in (np.float32, np.int16)
+        )
 
         if unpack:
-            work = cp.zeros((nao, nao, blksize))
+            # Cache zero-initialized C-contiguous unpack buffers per device:
+            # one for full blksize blocks and one for the tail remainder block
+            # (if naux_slice % blksize != 0). Every yielded tensor is therefore
+            # strictly C-contiguous in (nao, nao, nL), preventing strided slices
+            # from triggering the slow dpnp.einsum fallback in df_jk.get_jk.
+            rem = naux_slice % blksize
+            _full_shape = (nao, nao, blksize)
+            _rem_shape = (nao, nao, rem)
+            if _fused_fp16:
+                cache_h = getattr(self, '_loop_work_fp16_by_dev', None)
+                if cache_h is None:
+                    cache_h = self._loop_work_fp16_by_dev = {}
+                entry_h = cache_h.get(device_id)
+                if (entry_h is None or entry_h[0].shape != _full_shape or
+                        (rem > 0 and (entry_h[1] is None or entry_h[1].shape != _rem_shape))):
+                    hi_full = cp.zeros(_full_shape, dtype=np.uint16)
+                    hi_rem = cp.zeros(_rem_shape, dtype=np.uint16) if rem > 0 else None
+                    lo_full = cp.zeros(_full_shape, dtype=np.uint16)
+                    lo_rem = cp.zeros(_rem_shape, dtype=np.uint16) if rem > 0 else None
+                    entry_h = (hi_full, hi_rem, lo_full, lo_rem)
+                    cache_h[device_id] = entry_h
+                work_full, work_rem, lo_full, lo_rem = entry_h
+            else:
+                cache = getattr(self, '_loop_work_by_dev', None)
+                if cache is None:
+                    cache = self._loop_work_by_dev = {}
+                entry = cache.get(device_id)
+                if (entry is None or entry[0].dtype != work_dt or
+                        entry[0].shape != _full_shape or
+                        (rem > 0 and (entry[1] is None or entry[1].shape != _rem_shape))):
+                    work_full = cp.zeros(_full_shape, dtype=work_dt)
+                    work_rem = cp.zeros(_rem_shape, dtype=work_dt) if rem > 0 else None
+                    entry = (work_full, work_rem)
+                    cache[device_id] = entry
+                work_full, work_rem = entry
+                if _fused_tf32:
+                    cache_lo = getattr(self, '_loop_work_lo_by_dev', None)
+                    if cache_lo is None:
+                        cache_lo = self._loop_work_lo_by_dev = {}
+                    entry_lo = cache_lo.get(device_id)
+                    if (entry_lo is None or entry_lo[0].shape != _full_shape or
+                            (rem > 0 and (entry_lo[1] is None or entry_lo[1].shape != _rem_shape))):
+                        lo_full = cp.zeros(_full_shape, dtype=np.float32)
+                        lo_rem = cp.zeros(_rem_shape, dtype=np.float32) if rem > 0 else None
+                        entry_lo = (lo_full, lo_rem)
+                        cache_lo[device_id] = entry_lo
+                    lo_full, lo_rem = entry_lo
 
         src_idx = self._cderi_idx[0]
         if device_id == 0:
@@ -258,17 +339,38 @@ class DF(lib.StreamObject):
                 self._pair_idx_by_dev[device_id] = pair_idx
         npairs = len(pair_idx)
         if on_gpu:
+            if _fused_fp16:
+                from gpu4pyscf.lib.dpnp_helper import fill_symmetric_fp16_pair
+            elif _fused_tf32:
+                from gpu4pyscf.lib.dpnp_helper import fill_symmetric_tf32_pair
             for p0, p1 in lib.prange(0, naux_slice, blksize):
                 cderi_blk = cderi_sparse[p0:p1]
                 if not unpack:
                     yield None, cderi_blk
+                elif _fused_fp16:
+                    w_hi = work_full if (p1 - p0) == blksize else work_rem
+                    w_lo = lo_full if (p1 - p0) == blksize else lo_rem
+                    fill_symmetric_fp16_pair(cderi_sparse.T, pair_idx, nao, p0, p1,
+                                             w_hi, w_lo, scales=dev_scales)
+                    yield (w_hi, w_lo), cderi_blk
+                elif _fused_tf32:
+                    w_hi = work_full if (p1 - p0) == blksize else work_rem
+                    w_lo = lo_full if (p1 - p0) == blksize else lo_rem
+                    fill_symmetric_tf32_pair(cderi_sparse.T, pair_idx, nao, p0, p1,
+                                             w_hi, w_lo, scales=dev_scales)
+                    yield (w_hi, w_lo), cderi_blk
                 else:
-                    out = fill_symmetric(cderi_sparse.T, pair_idx, nao, p0, p1,
-                                         out=work[:,:,:p1-p0])
+                    w_out = work_full if (p1 - p0) == blksize else work_rem
+                    if dev_scales is not None:
+                        out = fill_symmetric(cderi_sparse.T, pair_idx, nao, p0, p1,
+                                             out=w_out, scales=dev_scales)
+                    else:
+                        out = fill_symmetric(cderi_sparse.T, pair_idx, nao, p0, p1,
+                                             out=w_out)
                     yield out.transpose(2,0,1), cderi_blk
 
         else:
-            buf = cp.empty((blksize, npairs))
+            buf = cp.empty((blksize, npairs), dtype=cderi_dt)
             buf_prefetch = cp.empty_like(buf)
 
             comput_stream = cp.cuda.get_current_stream()
@@ -302,8 +404,9 @@ class DF(lib.StreamObject):
                 if not unpack:
                     yield None, cderi_blk
                 else:
+                    w_out = work_full if (p1 - p0) == blksize else work_rem
                     out = fill_symmetric(cderi_blk.T, pair_idx, nao, 0, p1-p0,
-                                         out=work[:,:,:p1-p0])
+                                         out=w_out)
                     yield out.transpose(2,0,1), cderi_blk
 
     def ao2mo(self, mo_coeffs, compact=True):
@@ -369,9 +472,21 @@ class DF(lib.StreamObject):
             self.auxmol = None
             self.intopt = None
             self.j_engine = None
+            self._j_engine_j = None
+            self._j_auxmol = None
         self._cderi = None
         self._cderi_idx = None
+        self._cderi_scales = None
+        self._loop_work_by_dev = None
+        self._loop_work_lo_by_dev = None
+        self._loop_work_fp16_by_dev = None
+        self._jk_buf_by_dev = None
+        self._stf32_lo_by_dev = None
+        self._sfp16_rhok_by_dev = None
+        self._occ_rik_buf_by_dev = None
         self._cd_j2c = None
+        self._cd_j2c_j = None
+        self._inc_j_cache = None
         self._rsh_df = {}
         self._rsh_parameters = None
         return self
@@ -597,10 +712,15 @@ def _cderi_task(intopt, cd_low, task_list, _cderi, aux_blksize,
     return
 
 def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
-                  use_gpu_memory=None):
+                  use_gpu_memory=None, cderi_dtype=np.float64,
+                  return_aux_coef=False):
     assert isinstance(intopt, int3c2e_bdiv.Int3c2eOpt)
     if intopt._int3c2e_envs is None:
         intopt.build()
+    cderi_dtype = np.dtype(cderi_dtype)
+    is_i16 = (cderi_dtype == np.int16)
+    cderi_itemsize = 2.0625 if is_i16 else cderi_dtype.itemsize
+    cderi_scales = None
     sorted_mol = intopt.mol
     mol = sorted_mol.mol
     log = logger.new_logger(mol)
@@ -616,10 +736,15 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     mem_avail = get_avail_mem(exclude_memory_pool=True)
     word_avail = mem_avail // 8
     batch_size = int(word_avail * .2) // naux_sorted
+    if num_devices == 1 and (cderi_dtype == np.float32 or is_i16):
+        # Keep scratch buffers compact (~2-4 GB) so large float32/int16 cderi
+        # tensors stay 100% HBM-resident on a single GPU tile.
+        batch_size = max(4096, min(batch_size, 32768))
 
+    _is_sycl_build = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
     current_device = cp.cuda.device.get_device_id()
     eval_j3c, aux_sorting, ao_pair_offsets, _, clone_context = intopt.int3c2e_evaluator(
-        ao_pair_batch_size=batch_size, reorder_aux=True,
+        ao_pair_batch_size=batch_size, reorder_aux=not _is_sycl_build,
         return_clone_context=True,
         omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
     cderi_batch_size = int(max(ao_pair_offsets[1:] - ao_pair_offsets[:-1]))
@@ -650,7 +775,9 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
         pair_addresses = cp.asarray(pair_addresses, dtype=np.int32)
         cderi_idx = (pair_addresses, diag_addrs)
 
-    aux_coef, tag = _decompose_j2c(auxmol, aux_sorting, omega, lr_factor, sr_factor)
+    aux_coef, tag, inv_lt = _decompose_j2c(
+        auxmol, aux_sorting, omega, lr_factor, sr_factor,
+        return_inv_lt=_is_sycl_build)
     if num_devices > 1:
         # cupy cannot copy non-contiguous array aux_coef[:,aux0:aux1] between
         # devices. This slicing is a contiguous array in the F-order storage.
@@ -663,31 +790,36 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     word_avail -= batch_size * naux_sorted
     if needs_recontraction:
         word_avail -= batch_size * naux_per_device
+    if cderi_dtype == np.float32 or is_i16:
+        word_avail -= batch_size * naux_per_device
 
     # Put cderi on GPU whenever possible
     on_gpu = True
     if use_gpu_memory is False:
         on_gpu = False
-    elif cderi_npairs * naux > word_avail * 0.95 * num_devices:
+    elif cderi_npairs * naux * (cderi_itemsize / 8.0) > word_avail * 0.95 * num_devices:
         if use_gpu_memory:
-            cderi_size = cderi_npairs * naux / num_devices * 8e-9
+            cderi_size = cderi_npairs * naux / num_devices * cderi_itemsize * 1e-9
             raise MemoryError(f'Not enough GPU memory. cderi size = {cderi_size:.2f} GB')
         on_gpu = False
-    log.debug1('mem_avail=%.3f MB on_gpu=%s, nao_pairs=%d, naux_per_device=%d, batch_size=%d, num_batches=%d',
-               mem_avail, on_gpu, cderi_npairs, naux_per_device, batch_size, num_batches)
+    log.debug1('mem_avail=%.3f MB on_gpu=%s, dtype=%s, nao_pairs=%d, naux_per_device=%d, batch_size=%d, num_batches=%d',
+               mem_avail, on_gpu, cderi_dtype.name, cderi_npairs, naux_per_device, batch_size, num_batches)
+
+    aux_coef_host_ret = aux_coef.get() if return_aux_coef else None
 
     if not on_gpu:
         mapped_cpu = True
         try:
-            cderi_cpu = empty_mapped((naux, cderi_npairs))
+            cderi_cpu = empty_mapped((naux, cderi_npairs), dtype=cderi_dtype)
         except Exception:
             # Large host-USM allocations can exceed driver single-buffer limits
             # (e.g. >64 GB on Intel PVC); fall back to pageable host NumPy.
             mapped_cpu = False
-            cderi_cpu = np.empty((naux, cderi_npairs), dtype=np.float64)
+            cderi_cpu = np.empty((naux, cderi_npairs), dtype=cderi_dtype)
 
         _is_sycl = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
-        aux_coef_host = aux_coef.get() if (_is_sycl and num_devices > 1) else None
+        aux_coef_host = aux_coef_host_ret if aux_coef_host_ret is not None else (
+            aux_coef.get() if (_is_sycl and num_devices > 1) else None)
 
         def proc(batch_iter):
             device_id = cp.cuda.device.get_device_id()
@@ -713,7 +845,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     cderi_gpu = recontract(batch_id, cderi_gpu, out=work1)
 
                 p0, p1 = cderi_offsets[batch_id:batch_id+2]
-                if mapped_cpu:
+                if mapped_cpu and cderi_dtype == np.float64:
                     # TODO: async-write to host memory in another stream
                     err = libvhf_rys.transpose_write(
                         cderi_cpu.ctypes,
@@ -724,6 +856,8 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     if err != 0:
                         raise RuntimeError('transpose_write cderi_cpu failed')
                 else:
+                    if cderi_dtype != np.float64:
+                        cderi_gpu = cderi_gpu.astype(cderi_dtype)
                     cderi_cpu[:, p0:p1] = cderi_gpu.get().T
 
         batch_iter = iter(range(num_batches))
@@ -736,52 +870,433 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
 
     else:
         _is_sycl = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
-        aux_coef_host = aux_coef.get() if (_is_sycl and num_devices > 1) else None
+        aux_coef_host = aux_coef_host_ret if aux_coef_host_ret is not None else (
+            aux_coef.get() if (_is_sycl and num_devices > 1) else None)
 
-        def proc():
-            device_id = cp.cuda.device.get_device_id()
-            aux0 = naux_per_device * device_id
-            aux1 = min(naux, aux0 + naux_per_device)
-            if aux_coef_host is not None:
-                c = cp.asarray(aux_coef_host[:,aux0:aux1], order='F')
+        if _is_sycl and num_devices > 1:
+            # Non-redundant multi-tile build: partition ao_pair batches across tiles
+            # so each tile evaluates only 1/num_devices of int3c2e, contracts with
+            # full aux_coef, and scatters each auxiliary shard via direct GPU-to-GPU
+            # Xe-Link sycl_memcpy (avoiding host RAM bounce and CPU transposes).
+            # Keep j3c.dot(c) in FP64 (aux_coef = L^-T is ill-conditioned) and cast
+            # or block-quantize the well-conditioned cderi result afterward.
+            use_f32_gemm = False
+            gemm_dt = np.float64
+            nblk_total = (cderi_npairs + 63) // 64
+            if is_i16:
+                from gpu4pyscf.lib.dpnp_helper import quantize_f64_to_i16_blk as _q_i16
+            out_devs = []
+            scale_devs = []
+            c_devs = []
+            eval_devs = []
+            work_devs = []
+            tmp_devs = []
+            recontract_devs = []
+            stage_devs = []
+            stage_scale_devs = []
+            bnd_blks = {}  # block_id -> np.ndarray(64, naux) float64 for batch-boundary blocks
+            from gpu4pyscf.lib.dpnp_helper import (
+                cast_transpose_f64_to_f32_into as _ct_f64_f32,
+                copy_slice_f32_2d as _cp_f32_2d,
+            )
+            _use_trgemm = (
+                tag == 'cd' and inv_lt is not None and
+                isinstance(aux_sorting, slice)
+            )
+            inv_lt_host = inv_lt.get() if _use_trgemm else None
+            sph_devs = []
+            for d in range(num_devices):
+                with cp.cuda.Device(d):
+                    aux0 = naux_per_device * d
+                    aux1 = min(naux, aux0 + naux_per_device)
+                    naux_d = aux1 - aux0
+                    if is_i16:
+                        out_devs.append(cp.empty((naux_d, cderi_npairs), dtype=np.int16))
+                        scale_devs.append(cp.empty((naux_d, nblk_total), dtype=np.float32))
+                        max_blk_b = (cderi_batch_size + 63) // 64 + 1
+                        stage_devs.append(cp.empty((max(1, naux_d), max_blk_b * 64), dtype=np.int16))
+                        stage_scale_devs.append(cp.empty((max(1, naux_d), max_blk_b), dtype=np.float32))
+                    elif cderi_dtype == np.float32:
+                        out_devs.append(cp.empty((naux_d, cderi_npairs), dtype=np.float32))
+                        scale_devs.append(None)
+                        stage_devs.append(cp.empty((max(1, naux_d), cderi_batch_size), dtype=np.float32))
+                        stage_scale_devs.append(None)
+                    else:
+                        out_devs.append(cp.empty((cderi_npairs, naux_d), dtype=np.float64))
+                        scale_devs.append(None)
+                        stage_devs.append(None)
+                        stage_scale_devs.append(None)
+                    if _use_trgemm:
+                        c_devs.append(cp.asarray(inv_lt_host, dtype=np.float64, order='C'))
+                        sph_devs.append(cp.empty(naux * batch_size, dtype=np.float64))
+                    else:
+                        c_devs.append(cp.asarray(aux_coef_host, dtype=gemm_dt, order='C'))
+                        sph_devs.append(None)
+                    if d == current_device:
+                        eval_devs.append(eval_j3c)
+                    else:
+                        eval_devs.append(intopt.int3c2e_evaluator(
+                            reorder_aux=not _is_sycl_build, clone_context=clone_context,
+                            omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)[0])
+                    work_devs.append(cp.empty(naux_sorted * batch_size))
+                    tmp_devs.append(cp.empty(naux * batch_size, dtype=gemm_dt))
+                    recontract_devs.append(
+                        cp.empty(naux * cderi_batch_size) if needs_recontraction else None)
+
+            for wave_start in range(0, num_batches, num_devices):
+                wave_res = []
+                for d in range(num_devices):
+                    batch_id = wave_start + d
+                    if batch_id >= num_batches:
+                        continue
+                    with cp.cuda.Device(d):
+                        j3c = eval_devs[d](shl_pair_batch_id=batch_id, out=work_devs[d])
+                        if _use_trgemm:
+                            j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_devs[d])
+                            res = _trgemm_p8(c_devs[d], j3c_sph, tmp_devs[d])
+                        else:
+                            res = ndarray((j3c.shape[0], naux), dtype=gemm_dt, buffer=tmp_devs[d])
+                            j3c_in = j3c.astype(np.float32) if use_f32_gemm else j3c
+                            res = j3c_in.dot(c_devs[d], out=res)
+                        if needs_recontraction:
+                            res = recontract(batch_id, res, out=recontract_devs[d])
+                        p0, p1 = int(cderi_offsets[batch_id]), int(cderi_offsets[batch_id + 1])
+                        aux0_d = naux_per_device * d
+                        aux1_d = min(naux, aux0_d + naux_per_device)
+
+                        if is_i16:
+                            b_start = (p0 + 63) // 64
+                            b_end = nblk_total if p1 == cderi_npairs else (p1 // 64)
+                            if b_end < b_start:
+                                b_end = b_start
+                            nblk_int = b_end - b_start
+                            # Defer boundary sliver D2H reads until after all tiles finish the wave
+                            # so calling .get() on tile 0 never stalls launching tiles 1..N-1.
+                            bnd_views = []
+                            p_head_end = min(p1, b_start * 64)
+                            if p_head_end > p0:
+                                b_h = p0 // 64
+                                bnd_views.append((b_h, p0 - b_h * 64, p_head_end - b_h * 64,
+                                                  res[:p_head_end - p0].copy()))
+                            p_tail_start = max(p_head_end, b_end * 64)
+                            if p1 > p_tail_start:
+                                b_t = p_tail_start // 64
+                                bnd_views.append((b_t, p_tail_start - b_t * 64, p1 - b_t * 64,
+                                                  res[p_tail_start - p0:p1 - p0].copy()))
+                            # Quantize interior aligned blocks directly on source GPU d
+                            if nblk_int > 0 and aux1_d > aux0_d:
+                                _q_i16(out_devs[d], scale_devs[d], res, aux0_d, aux1_d - aux0_d,
+                                       b_start, nblk_int, b_start * 64 - p0)
+                            remote_slices = []
+                            if nblk_int > 0:
+                                q_len = min(b_end * 64, cderi_npairs) - b_start * 64
+                                for dst in range(num_devices):
+                                    if dst == d:
+                                        continue
+                                    aux0_s = naux_per_device * dst
+                                    aux1_s = min(naux, aux0_s + naux_per_device)
+                                    naux_s = aux1_s - aux0_s
+                                    if naux_s <= 0:
+                                        continue
+                                    q_sl = cp.empty((naux_s, q_len), dtype=np.int16)
+                                    sc_sl = cp.empty((naux_s, nblk_int), dtype=np.float32)
+                                    _q_i16(q_sl, sc_sl, res, aux0_s, naux_s,
+                                           0, nblk_int, b_start * 64 - p0)
+                                    remote_slices.append((dst, (q_sl, sc_sl, b_start, nblk_int, b_start * 64, b_start * 64 + q_len)))
+                            wave_res.append((d, p0, p1, remote_slices, bnd_views))
+                        else:
+                            if cderi_dtype == np.float32:
+                                if res.dtype == np.float64:
+                                    if aux1_d > aux0_d:
+                                        _ct_f64_f32(out_devs[d], res, p0, aux0=aux0_d, naux_d=aux1_d - aux0_d)
+                                else:
+                                    if aux1_d > aux0_d:
+                                        _cp_f32_2d(out_devs[d], cp.ascontiguousarray(res[:, aux0_d:aux1_d].T), p0)
+                                remote_slices = []
+                                for dst in range(num_devices):
+                                    if dst == d:
+                                        continue
+                                    aux0_s = naux_per_device * dst
+                                    aux1_s = min(naux, aux0_s + naux_per_device)
+                                    if aux1_s <= aux0_s:
+                                        continue
+                                    if res.dtype == np.float64:
+                                        sl = cp.empty((aux1_s - aux0_s, p1 - p0), dtype=np.float32)
+                                        _ct_f64_f32(sl, res, 0, aux0=aux0_s, naux_d=aux1_s - aux0_s)
+                                    else:
+                                        sl = cp.ascontiguousarray(res[:, aux0_s:aux1_s].T)
+                                    remote_slices.append((dst, sl))
+                            else:
+                                if aux1_d > aux0_d:
+                                    out_devs[d][p0:p1] = res[:, aux0_d:aux1_d]
+                                remote_slices = []
+                                for dst in range(num_devices):
+                                    if dst == d:
+                                        continue
+                                    aux0_s = naux_per_device * dst
+                                    aux1_s = min(naux, aux0_s + naux_per_device)
+                                    if aux1_s <= aux0_s:
+                                        continue
+                                    sl = cp.ascontiguousarray(res[:, aux0_s:aux1_s])
+                                    remote_slices.append((dst, sl))
+                            wave_res.append((d, p0, p1, remote_slices, None))
+
+                # Ensure source tiles finish preparing remote slices before P2P reads
+                for d, _p0, _p1, _rs, bnd_views in wave_res:
+                    cp.cuda.Device(d).synchronize()
+                    if bnd_views:
+                        with cp.cuda.Device(d):
+                            for b_idx, o0, o1, v_gpu in bnd_views:
+                                arr = bnd_blks.setdefault(b_idx, np.zeros((64, naux), dtype=np.float64))
+                                arr[o0:o1] = v_gpu.get()
+
+                # Direct Xe-Link GPU-to-GPU scatter across tiles
+                for d, p0, p1, remote_slices, _bv in wave_res:
+                    n_p = p1 - p0
+                    for dst, sl in remote_slices:
+                        with cp.cuda.Device(dst):
+                            if is_i16:
+                                q_sl, sc_sl, b_st, nb_in, qp0, qp1 = sl
+                                stg_q = ndarray(q_sl.shape, dtype=np.int16, buffer=stage_devs[dst])
+                                stg_sc = ndarray(sc_sl.shape, dtype=np.float32, buffer=stage_scale_devs[dst])
+                                cp.cuda.runtime.memcpy(
+                                    stg_q.data.ptr, q_sl.data.ptr, q_sl.nbytes,
+                                    cp.cuda.runtime.memcpyDeviceToDevice)
+                                cp.cuda.runtime.memcpy(
+                                    stg_sc.data.ptr, sc_sl.data.ptr, sc_sl.nbytes,
+                                    cp.cuda.runtime.memcpyDeviceToDevice)
+                                out_devs[dst][:, qp0:qp1] = stg_q
+                                scale_devs[dst][:, b_st:b_st + nb_in] = stg_sc
+                            elif cderi_dtype == np.float32:
+                                stg_c = ndarray((sl.shape[0], n_p), dtype=np.float32, buffer=stage_devs[dst])
+                                cp.cuda.runtime.memcpy(
+                                    stg_c.data.ptr, sl.data.ptr, sl.nbytes,
+                                    cp.cuda.runtime.memcpyDeviceToDevice)
+                                _cp_f32_2d(out_devs[dst], stg_c, p0)
+                            else:
+                                dst_view = out_devs[dst][p0:p1]
+                                cp.cuda.runtime.memcpy(
+                                    dst_view.data.ptr, sl.data.ptr, sl.nbytes,
+                                    cp.cuda.runtime.memcpyDeviceToDevice)
+                # Ensure destination tiles finish reading remote_slices before next wave overwrites
+                for dst in range(num_devices):
+                    cp.cuda.Device(dst).synchronize()
+                wave_res = None
+
+            if is_i16 and bnd_blks:
+                # Quantize the ~10-20 tiny batch-boundary 64-pair blocks on CPU (<1 ms)
+                for b_id, blk_f64 in bnd_blks.items():
+                    bp0 = b_id * 64
+                    bp1 = min(bp0 + 64, cderi_npairs)
+                    blen = bp1 - bp0
+                    vals = blk_f64[:blen].T  # (naux, blen)
+                    max_abs = np.max(np.abs(vals), axis=1)
+                    sc_h = np.where(max_abs > 0.0, max_abs / 32767.0, 1.0).astype(np.float32)
+                    inv_sc = np.where(max_abs > 0.0, 1.0 / sc_h.astype(np.float64), 0.0)
+                    q_h = np.clip(np.rint(vals * inv_sc[:, None]), -32767, 32767).astype(np.int16)
+                    for d in range(num_devices):
+                        aux0_d = naux_per_device * d
+                        aux1_d = min(naux, aux0_d + naux_per_device)
+                        if aux1_d <= aux0_d:
+                            continue
+                        with cp.cuda.Device(d):
+                            out_devs[d][:, bp0:bp1] = cp.asarray(q_h[aux0_d:aux1_d])
+                            scale_devs[d][:, b_id] = cp.asarray(sc_h[aux0_d:aux1_d])
+
+            c_devs = c_hi_devs = c_lo_devs = j_hi_devs = j_lo_devs = res_f32_devs = sph_devs = None
+            eval_devs = work_devs = tmp_devs = recontract_devs = stage_devs = stage_scale_devs = None
+            multi_gpu.synchronize()
+            if is_i16:
+                cderi = out_devs
+                cderi_scales = scale_devs
+            elif cderi_dtype == np.float32:
+                cderi = out_devs
             else:
-                c = cp.asarray(aux_coef[:,aux0:aux1])
-
-            _eval_j3c = eval_j3c
-            if device_id != current_device:
-                _eval_j3c = intopt.int3c2e_evaluator(
-                    reorder_aux=True, clone_context=clone_context,
-                    omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)[0]
-
-            out = cp.empty((cderi_npairs, aux1-aux0))
-            work = cp.empty(naux_sorted * batch_size)
-            if needs_recontraction:
-                work1 = cp.empty(naux_per_device * batch_size)
-
-            for batch_id in range(num_batches):
-                j3c = _eval_j3c(batch_id, out=work)
-                p0, p1 = cderi_offsets[batch_id:batch_id+2]
-                if needs_recontraction:
-                    tmp = ndarray((j3c.shape[0], aux1-aux0), buffer=work1)
-                    tmp = j3c.dot(c, out=tmp)
-                    recontract(batch_id, tmp, out=out[p0:p1])
+                cderi = [out.T for out in out_devs]
+        else:
+            scale_list = [None] * num_devices
+            if is_i16:
+                from gpu4pyscf.lib.dpnp_helper import quantize_f64_to_i16_blk as _q_i16
+            _is_sycl_1 = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+            if _is_sycl_1:
+                from gpu4pyscf.lib.dpnp_helper import (
+                    cast_transpose_f64_to_f32_into as _ct_f64_f32,
+                )
+            _use_1t_trgemm = (
+                _is_sycl_1 and num_devices == 1 and
+                tag == 'cd' and inv_lt is not None and
+                isinstance(aux_sorting, slice)
+            )
+            nblk_total = (cderi_npairs + 63) // 64
+            def proc():
+                device_id = cp.cuda.device.get_device_id()
+                aux0 = naux_per_device * device_id
+                aux1 = min(naux, aux0 + naux_per_device)
+                naux_d = aux1 - aux0
+                gemm_dt = np.float64
+                if _use_1t_trgemm:
+                    c = cp.ascontiguousarray(inv_lt, dtype=np.float64)
+                elif aux_coef_host is not None:
+                    c = cp.asarray(aux_coef_host[:,aux0:aux1], dtype=gemm_dt, order='F')
                 else:
-                    j3c.dot(c, out=out[p0:p1])
-            return out.T
+                    c = cp.asarray(aux_coef[:,aux0:aux1], dtype=gemm_dt)
 
-        cderi = multi_gpu.run(proc, non_blocking=True)
+                _eval_j3c = eval_j3c
+                if device_id != current_device:
+                    _eval_j3c = intopt.int3c2e_evaluator(
+                        reorder_aux=not _is_sycl_build, clone_context=clone_context,
+                        omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)[0]
+
+                if is_i16:
+                    out = cp.empty((naux_d, cderi_npairs), dtype=np.int16)
+                    out_sc = cp.empty((naux_d, nblk_total), dtype=np.float32)
+                    bnd_views_1t = []
+                elif cderi_dtype == np.float32:
+                    out = cp.empty((naux_d, cderi_npairs), dtype=np.float32)
+                    out_sc = None
+                else:
+                    out = cp.empty((cderi_npairs, naux_d), dtype=np.float64)
+                    out_sc = None
+                work = cp.empty(naux_sorted * batch_size)
+                sph_buf = cp.empty(naux_d * batch_size, dtype=np.float64) if _use_1t_trgemm else None
+                work2 = cp.empty(naux_d * batch_size, dtype=gemm_dt) if (cderi_dtype == np.float32 or is_i16) else None
+                if needs_recontraction:
+                    work1 = cp.empty(naux_per_device * batch_size)
+                    work_rec = cp.empty(naux_d * cderi_batch_size, dtype=gemm_dt) if is_i16 else None
+
+                for batch_id in range(num_batches):
+                    j3c = _eval_j3c(batch_id, out=work)
+                    p0, p1 = int(cderi_offsets[batch_id]), int(cderi_offsets[batch_id+1])
+                    if needs_recontraction:
+                        if _use_1t_trgemm:
+                            j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
+                            tmp = _trgemm_p8(c, j3c_sph, work1)
+                        else:
+                            tmp = ndarray((j3c.shape[0], naux_d), buffer=work1)
+                            tmp = j3c.dot(c, out=tmp)
+                        if is_i16:
+                            rec = recontract(batch_id, tmp, out=work_rec)
+                        elif cderi_dtype == np.float32:
+                            rec = recontract(batch_id, tmp)
+                            if _is_sycl_1:
+                                _ct_f64_f32(out, rec, p0, aux0=0, naux_d=naux_d)
+                            else:
+                                out[:, p0:p1] = rec.astype(np.float32).T
+                        else:
+                            recontract(batch_id, tmp, out=out[p0:p1])
+                    else:
+                        if is_i16:
+                            if _use_1t_trgemm:
+                                j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
+                                rec = _trgemm_p8(c, j3c_sph, work2)
+                            else:
+                                rec = ndarray((j3c.shape[0], naux_d), dtype=np.float64, buffer=work2)
+                                j3c.dot(c, out=rec)
+                        elif cderi_dtype == np.float32:
+                            if _use_1t_trgemm:
+                                j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
+                                tmp = _trgemm_p8(c, j3c_sph, work2)
+                            else:
+                                tmp = ndarray((j3c.shape[0], naux_d), dtype=np.float64, buffer=work2)
+                                j3c.dot(c, out=tmp)
+                            if _is_sycl_1:
+                                _ct_f64_f32(out, tmp, p0, aux0=0, naux_d=naux_d)
+                            else:
+                                n_rows = tmp.shape[0]
+                                for r0 in range(0, n_rows, 8192):
+                                    r1 = min(r0 + 8192, n_rows)
+                                    out[:, p0 + r0:p0 + r1] = tmp[r0:r1].astype(np.float32).T
+                        else:
+                            if _use_1t_trgemm:
+                                j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
+                                _trgemm_p8(c, j3c_sph, out[p0:p1])
+                            else:
+                                j3c.dot(c, out=out[p0:p1])
+                    if is_i16:
+                        b_start = (p0 + 63) // 64
+                        b_end = nblk_total if p1 == cderi_npairs else (p1 // 64)
+                        if b_end < b_start:
+                            b_end = b_start
+                        nblk_int = b_end - b_start
+                        p_head_end = min(p1, b_start * 64)
+                        if p_head_end > p0:
+                            b_h = p0 // 64
+                            bnd_views_1t.append((b_h, p0 - b_h * 64, p_head_end - b_h * 64,
+                                                 rec[:p_head_end - p0].copy()))
+                        p_tail_start = max(p_head_end, b_end * 64)
+                        if p1 > p_tail_start:
+                            b_t = p_tail_start // 64
+                            bnd_views_1t.append((b_t, p_tail_start - b_t * 64, p1 - b_t * 64,
+                                                 rec[p_tail_start - p0:p1 - p0].copy()))
+                        if nblk_int > 0:
+                            _q_i16(out, out_sc, rec, 0, naux_d,
+                                   b_start, nblk_int, b_start * 64 - p0)
+                if is_i16 and bnd_views_1t:
+                    bnd_local = {}
+                    for b_idx, o0, o1, v_gpu in bnd_views_1t:
+                        arr = bnd_local.setdefault(b_idx, np.zeros((64, naux_d), dtype=np.float64))
+                        arr[o0:o1] = v_gpu.get()
+                    for b_id, blk_f64 in bnd_local.items():
+                        bp0 = b_id * 64
+                        bp1 = min(bp0 + 64, cderi_npairs)
+                        blen = bp1 - bp0
+                        vals = blk_f64[:blen].T  # (naux_d, blen)
+                        max_abs = np.max(np.abs(vals), axis=1)
+                        sc_h = np.where(max_abs > 0.0, max_abs / 32767.0, 1.0).astype(np.float32)
+                        inv_sc = np.where(max_abs > 0.0, 1.0 / sc_h.astype(np.float64), 0.0)
+                        q_h = np.clip(np.rint(vals * inv_sc[:, None]), -32767, 32767).astype(np.int16)
+                        out[:, bp0:bp1] = cp.asarray(q_h)
+                        out_sc[:, b_id] = cp.asarray(sc_h)
+                scale_list[device_id] = out_sc
+                return out if (cderi_dtype == np.float32 or is_i16) else out.T
+
+            cderi = multi_gpu.run(proc, non_blocking=True)
+            if is_i16:
+                cderi_scales = scale_list
+    if return_aux_coef:
+        return cderi, cderi_idx, aux_coef_host_ret, aux_sorting, cderi_scales
     return cderi, cderi_idx
 
+def _trgemm_p8(inv_lt, j3c_sph, out_buf, panels=8):
+    '''Exact FP64 block-triangular GEMM: j3c_sph (n_p, naux) @ inv_lt (naux, naux, upper tri).
+
+    In column-major layout, inv_lt is lower triangular (naux, naux) so strip c0:c1
+    only multiplies rows 0:c1 of j3c_sph^T, cutting FLOPs nearly in half at full DGEMM peak.
+    '''
+    n_p, naux = j3c_sph.shape
+    res = ndarray((n_p, naux), dtype=np.float64, buffer=out_buf)
+    mkl = cp.cuda.cublas._onemkl()
+    a_base = int(inv_lt.data.ptr)
+    b_ptr = int(j3c_sph.data.ptr)
+    c_base = int(res.data.ptr)
+    step = max(64, (naux + panels - 1) // panels)
+    for c0 in range(0, naux, step):
+        c1 = min(c0 + step, naux)
+        nc = c1 - c0
+        mkl.onemkl_dgemm(0, 0, nc, n_p, c1, 1.0,
+                         a_base + c0 * 8, naux,
+                         b_ptr, naux,
+                         0.0, c_base + c0 * 8, naux)
+    return res
+
+
 def _decompose_j2c(auxmol, aux_sorting=None,
-                   omega=None, lr_factor=None, sr_factor=None):
+                   omega=None, lr_factor=None, sr_factor=None,
+                   return_inv_lt=False):
     j2c = int3c2e_bdiv.int2c2e(auxmol, omega=omega, lr_factor=lr_factor,
                                sr_factor=sr_factor)
-
+    inv_lt = None
     try:
         cd_low = cholesky(j2c)
-        aux_coef = auxmol.ctr_coeff
-        aux_coef = solve_triangular(
-            cd_low, aux_coef.T, lower=True, overwrite_b=True).T
+        if return_inv_lt:
+            naux = j2c.shape[0]
+            inv_lt = cp.ascontiguousarray(
+                solve_triangular(cd_low, cp.eye(naux), lower=True, overwrite_b=True).T)
+            aux_coef = auxmol.apply_C_dot(inv_lt, axis=0)
+        else:
+            aux_coef = auxmol.ctr_coeff
+            aux_coef = solve_triangular(
+                cd_low, aux_coef.T, lower=True, overwrite_b=True).T
         tag = 'cd'
     except RuntimeError:
         w, v = eigh_std(j2c)
@@ -792,7 +1307,9 @@ def _decompose_j2c(auxmol, aux_sorting=None,
         aux_coef = auxmol.apply_C_dot(v, axis=0)
         tag = 'ed'
 
-    if aux_sorting is not None:
+    if aux_sorting is not None and not isinstance(aux_sorting, slice):
         aux_coef, tmp = cp.empty_like(aux_coef), aux_coef
         aux_coef[aux_sorting] = tmp
+    if return_inv_lt:
+        return aux_coef, tag, inv_lt
     return aux_coef, tag

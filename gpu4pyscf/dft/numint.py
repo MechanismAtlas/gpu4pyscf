@@ -196,9 +196,16 @@ def _eval_rho2(ao, cpos, xctype, with_lapl=False, buf=None, rho=None):
     if xctype == 'LDA' or xctype == 'HF':
         _, ngrids = ao.shape
         nvar = 1
-    else:
+    elif xctype in ('GGA', 'NLC'):
         _, ngrids = ao[0].shape
         nvar = 2
+    else:
+        _, ngrids = ao[0].shape
+        nvar = 4 if (not with_lapl and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and
+                     cpos.flags.c_contiguous and ao.flags.c_contiguous and
+                     (rho is None or rho.flags.c_contiguous) and
+                     cpos.dtype == np.float64 and ao.dtype == np.float64 and
+                     buf is not None and buf.size >= 4 * cpos.shape[1] * ngrids) else 2
 
     nmo = cpos.shape[1]
     buf = ndarray((nvar,nmo,ngrids), dtype=cpos.dtype, buffer=buf)
@@ -220,6 +227,23 @@ def _eval_rho2(ao, cpos, xctype, with_lapl=False, buf=None, rho=None):
             c1 = cupy.dot(cpos.T, ao[i], out=buf[1])
             _contract_rho(c0, c1, rho=rho[i])
         rho[1:] *= 2
+    elif nvar == 4:
+        # Fast SYCL path: 4 direct onemkl_dgemm calls + 1 fused GDFTcontract_rho_mgga
+        # avoids 17 per-block dpnp Python wrapper calls (~5x lower CPU dispatch overhead).
+        nao_sub = cpos.shape[0]
+        mkl = cupy.cuda.cublas._onemkl()
+        cpos_ptr = int(cpos.data.ptr)
+        ao_base = int(ao.data.ptr)
+        buf_base = int(buf.data.ptr)
+        ao_step = nao_sub * ngrids * 8
+        buf_step = nmo * ngrids * 8
+        for i in range(4):
+            mkl.onemkl_dgemm(
+                0, 1, ngrids, nmo, nao_sub,
+                1.0, ao_base + i * ao_step, ngrids,
+                cpos_ptr, nmo,
+                0.0, buf_base + i * buf_step, ngrids)
+        _contract_rho_mgga(buf, buf, rho=rho)
     else: # meta-GGA
         assert not with_lapl
         tau_idx = 4
@@ -525,10 +549,9 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
     ''' nr_rks task on given device
     '''
     with cupy.cuda.Device(device_id):
-        if isinstance(dm, cupy.ndarray):
-            assert dm.ndim == 2
-            # Ensure dm allocated on each device
+        if dm is not None:
             dm = cupy.asarray(dm)
+            assert dm.ndim == 2
         if mo_coeff is not None: mo_coeff = cupy.asarray(mo_coeff)
         if mo_occ is not None: mo_occ = cupy.asarray(mo_occ)
         assert isinstance(verbose, int)
@@ -550,94 +573,73 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         if ngrids_local <= 0:
             return cupy.zeros((nao, nao)), 0, 0
 
-        weights = cupy.empty([ngrids_local])
-        if xctype == 'LDA':
-            rho_tot = cupy.empty([1,ngrids_local])
-        elif xctype == 'GGA':
-            rho_tot = cupy.empty([4,ngrids_local])
-        else:
-            rho_tot = cupy.empty([5,ngrids_local])
-
         if mo_coeff is None:
-            buf = cupy.empty(MIN_BLK_SIZE * nao)
+            buf = cupy.empty(MIN_BLK_SIZE * max(nao, 10))
             dm_mask_buf = cupy.empty(nao*nao)
         else:
             mo_coeff = cupy.asarray(mo_coeff[:,mo_occ>0], order='C')
             mo_coeff *= mo_occ[mo_occ>0]**.5
             nocc = mo_coeff.shape[1]
             mo_buf = cupy.empty(nao*nocc)
-            buf = cupy.empty(MIN_BLK_SIZE * max(2*nocc, nao))
+            buf = cupy.empty(MIN_BLK_SIZE * max(4*nocc, nao, 10))
 
-        p0 = p1 = 0
+        vtmp_buf = cupy.empty(nao*nao)
+        vmat = cupy.zeros((nao, nao))
+        xc_work = cupy.empty((10, MIN_BLK_SIZE))
+        nelec = cupy.zeros((), dtype=np.float64)
+        excsum = cupy.zeros((), dtype=np.float64)
+
+        # Single-pass fused block loop: evaluate AO once per block instead of twice.
         for ao_mask, idx, weight, _ in ni.block_loop(
                 _sorted_mol, grids, nao, ao_deriv, max_memory=None,
                 grid_range=(grid_start, grid_end)):
-            p0, p1 = p1, p1 + weight.size
             nao_sub = len(idx)
-            #TODO: If AO is sparse enough, use density matrix to calculate rho
+            if nao_sub == 0:
+                continue
             if mo_coeff is None:
                 dm_mask = dm_mask_buf[:nao_sub**2].reshape(nao_sub,nao_sub)
                 dm_mask = take_last2d(dm, idx, out=dm_mask)
-                rho_tot[:,p0:p1] = eval_rho(_sorted_mol, ao_mask, dm_mask,
-                                            xctype=xctype, hermi=hermi,
-                                            with_lapl=with_lapl, buf=buf)
+                rho = eval_rho(_sorted_mol, ao_mask, dm_mask,
+                               xctype=xctype, hermi=hermi,
+                               with_lapl=with_lapl, buf=buf)
             else:
                 assert hermi == 1
                 cpos = mo_buf[:nao_sub*nocc].reshape(nao_sub,nocc)
                 cpos = cupy.take(mo_coeff, idx, axis=0, out=cpos)
-                rho_tot[:,p0:p1] = _eval_rho2(ao_mask, cpos, xctype, with_lapl, buf=buf)
-        t0 = log.timer_debug1(f'eval rho on Device {device_id}', *t0)
-        dm_mask_buf = mo_buf = mo_coeff = None
+                rho = _eval_rho2(ao_mask, cpos, xctype, with_lapl, buf=buf)
 
-        if device_id != 0 and getattr(grids, '_weights_host_ref', None) is grids.weights:
-            weights = cupy.asarray(grids._weights_host[grid_start:grid_end])
-        else:
-            weights = cupy.asarray(grids.weights[grid_start:grid_end])
-        excsum = 0.0
-        den = rho_tot[0] * weights
-        nelec = den.sum()
-        # libxc calls are still running on default stream
-        if xctype != 'HF':
-            exc, vxc = ni.eval_xc_eff(xc_code, rho_tot, deriv=1, xctype=xctype, spin=0)[:2]
-            vxc = cupy.asarray(vxc, order='C')
-            exc = cupy.asarray(exc, order='C')
-            excsum = cupy.dot(den, exc)
+            den = (rho if rho.ndim == 1 else rho[0]) * weight
+            nelec += den.sum()
+            if xctype == 'HF':
+                continue
+            exc, vxc = ni.eval_xc_eff(xc_code, rho, deriv=1, xctype=xctype,
+                                      spin=0, work=xc_work)[:2]
+            excsum += cupy.dot(den, exc)
             wv = vxc
-            wv *= weights
+            wv *= weight
             if xctype == 'GGA':
                 wv[0] *= .5
-            if xctype == 'MGGA':
-                wv[[0,4]] *= .5
-        exc = den = vxc = rho_tot = weights = None
-        t0 = log.timer_debug1(f'eval vxc on Device {device_id}', *t0)
+            elif xctype == 'MGGA':
+                wv[0] *= .5
+                wv[4] *= .5
 
-        vtmp_buf = cupy.empty(nao*nao)
-        vmat = cupy.zeros((nao, nao))
-        p0 = p1 = 0
-        for ao_mask, idx, weight, _ in ni.block_loop(
-                _sorted_mol, grids, nao, ao_deriv, max_memory=None,
-                grid_range=(grid_start, grid_end)):
-            p1 = p0 + weight.size
-            nao_sub = len(idx)
             vtmp = cupy.ndarray((nao_sub, nao_sub), memptr=vtmp_buf.data)
             if xctype == 'LDA':
-                aow = _scale_ao(ao_mask, wv[0,p0:p1], out=buf)
+                aow = _scale_ao(ao_mask, wv[0], out=buf)
                 add_sparse(vmat, ao_mask.dot(aow.T, out=vtmp), idx)
             elif xctype == 'GGA':
-                aow = _scale_ao(ao_mask, wv[:,p0:p1], out=buf)
+                aow = _scale_ao(ao_mask, wv, out=buf)
                 add_sparse(vmat, ao_mask[0].dot(aow.T, out=vtmp), idx)
             elif xctype == 'NLC':
                 raise NotImplementedError('NLC')
             elif xctype == 'MGGA':
-                vtmp = _tau_dot(ao_mask, ao_mask, wv[4,p0:p1], buf=buf, out=vtmp)
-                aow = _scale_ao(ao_mask, wv[:4,p0:p1], out=buf)
+                vtmp = _tau_dot(ao_mask, ao_mask, wv[4], buf=buf, out=vtmp)
+                aow = _scale_ao(ao_mask, wv[:4], out=buf)
                 vtmp = contract('ig,jg->ij', ao_mask[0], aow, beta=1., out=vtmp)
                 add_sparse(vmat, vtmp, idx)
-            elif xctype == 'HF':
-                pass
             else:
                 raise NotImplementedError(f'numint.nr_rks for functional {xc_code}')
-            p0 = p1
+        dm_mask_buf = mo_buf = mo_coeff = xc_work = None
         t0 = log.timer_debug1(f'eval integration on {device_id}', *t0)
     return vmat, nelec, excsum
 
@@ -663,25 +665,121 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 
     release_gpu_stack()
     cupy.cuda.get_current_stream().synchronize()
-    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
-        if num_devices > 1:
-            if mo_coeff is not None and hasattr(mo_coeff, 'get'):
-                mo_coeff = mo_coeff.get()
-            if mo_occ is not None and hasattr(mo_occ, 'get'):
-                mo_occ = mo_occ.get()
-            if dms is not None and hasattr(dms, 'get'):
-                dms = dms.get()
-            if getattr(grids, '_coords_host_ref', None) is not grids.coords:
-                grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else np.asarray(grids.coords)
-                grids._coords_host_ref = grids.coords
-            if getattr(grids, '_weights_host_ref', None) is not grids.weights:
-                grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else np.asarray(grids.weights)
-                grids._weights_host_ref = grids.weights
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and num_devices > 1:
+        mo_pos_h = None
+        dms_h = None
+        if mo_coeff is not None:
+            mo_c_h = mo_coeff.get() if hasattr(mo_coeff, 'get') else np.asarray(mo_coeff)
+            mo_o_h = mo_occ.get() if hasattr(mo_occ, 'get') else np.asarray(mo_occ)
+            pos = mo_o_h > 0
+            mo_pos_h = np.ascontiguousarray(mo_c_h[:, pos] * np.sqrt(mo_o_h[pos]))
+        else:
+            dms_h = dms.get() if hasattr(dms, 'get') else np.asarray(dms)
+        if getattr(grids, '_coords_host_ref', None) is not grids.coords:
+            grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else np.asarray(grids.coords)
+            grids._coords_host_ref = grids.coords
+        if getattr(grids, '_weights_host_ref', None) is not grids.weights:
+            grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else np.asarray(grids.weights)
+            grids._weights_host_ref = grids.weights
+
+        _sorted_mol = opt._sorted_mol
+        nao = _sorted_mol.nao
+        ao_deriv = 0 if xctype in ['LDA', 'HF'] else 1
+        ngrids_glob = grids.coords.shape[0]
+        nocc = mo_pos_h.shape[1] if mo_pos_h is not None else 0
+        # Interleave 1 grid block per tile round-robin from the main thread so
+        # all PVC tiles execute concurrently while keeping libsycl single-threaded.
+        states = []
+        for device_id in range(num_devices):
+            grid_start, grid_end = gen_grid_range(ngrids_glob, device_id)
+            with cupy.cuda.Device(device_id):
+                vmat_d = cupy.zeros((nao, nao))
+                nelec_d = cupy.zeros((), dtype=np.float64)
+                excsum_d = cupy.zeros((), dtype=np.float64)
+                if grid_end <= grid_start:
+                    states.append({'dev': device_id, 'vmat': vmat_d, 'nelec': nelec_d, 'excsum': excsum_d, 'iter': None})
+                    continue
+                if mo_pos_h is not None:
+                    mo_d = cupy.asarray(mo_pos_h)
+                    dm_d = dm_mask_buf = None
+                    mo_buf = cupy.empty(nao * nocc)
+                    buf = cupy.empty(MIN_BLK_SIZE * max(4 * nocc, nao, 10))
+                else:
+                    mo_d = mo_buf = None
+                    dm_d = cupy.asarray(dms_h)
+                    dm_mask_buf = cupy.empty(nao * nao)
+                    buf = cupy.empty(MIN_BLK_SIZE * max(nao, 10))
+                vtmp_buf = cupy.empty(nao * nao)
+                xc_work = cupy.empty((10, MIN_BLK_SIZE))
+                blk_iter = iter(ni.block_loop(
+                    _sorted_mol, grids, nao, ao_deriv, max_memory=None,
+                    grid_range=(grid_start, grid_end)))
+                states.append({
+                    'dev': device_id, 'vmat': vmat_d, 'nelec': nelec_d, 'excsum': excsum_d,
+                    'iter': blk_iter, 'mo_d': mo_d, 'dm_d': dm_d,
+                    'mo_buf': mo_buf, 'dm_mask_buf': dm_mask_buf,
+                    'buf': buf, 'vtmp_buf': vtmp_buf, 'xc_work': xc_work,
+                })
+        active = [st for st in states if st['iter'] is not None]
+        while active:
+            next_active = []
+            for st in active:
+                with cupy.cuda.Device(st['dev']):
+                    blk = next(st['iter'], None)
+                    if blk is None:
+                        continue
+                    next_active.append(st)
+                    ao_mask, idx, weight, _ = blk
+                    nao_sub = len(idx)
+                    if nao_sub == 0:
+                        continue
+                    if st['mo_d'] is None:
+                        dm_mask = st['dm_mask_buf'][:nao_sub**2].reshape(nao_sub, nao_sub)
+                        dm_mask = take_last2d(st['dm_d'], idx, out=dm_mask)
+                        rho = eval_rho(_sorted_mol, ao_mask, dm_mask,
+                                       xctype=xctype, hermi=hermi,
+                                       with_lapl=False, buf=st['buf'])
+                    else:
+                        cpos = st['mo_buf'][:nao_sub * nocc].reshape(nao_sub, nocc)
+                        cpos = cupy.take(st['mo_d'], idx, axis=0, out=cpos)
+                        rho = _eval_rho2(ao_mask, cpos, xctype, False, buf=st['buf'])
+                    den = (rho if rho.ndim == 1 else rho[0]) * weight
+                    st['nelec'] += den.sum()
+                    if xctype == 'HF':
+                        continue
+                    exc, vxc = ni.eval_xc_eff(xc_code, rho, deriv=1, xctype=xctype,
+                                              spin=0, work=st['xc_work'])[:2]
+                    st['excsum'] += cupy.dot(den, exc)
+                    wv = vxc
+                    wv *= weight
+                    if xctype == 'GGA':
+                        wv[0] *= .5
+                    elif xctype == 'MGGA':
+                        wv[0] *= .5
+                        wv[4] *= .5
+                    vtmp = cupy.ndarray((nao_sub, nao_sub), memptr=st['vtmp_buf'].data)
+                    if xctype == 'LDA':
+                        aow = _scale_ao(ao_mask, wv[0], out=st['buf'])
+                        add_sparse(st['vmat'], ao_mask.dot(aow.T, out=vtmp), idx)
+                    elif xctype == 'GGA':
+                        aow = _scale_ao(ao_mask, wv, out=st['buf'])
+                        add_sparse(st['vmat'], ao_mask[0].dot(aow.T, out=vtmp), idx)
+                    elif xctype == 'NLC':
+                        raise NotImplementedError('NLC')
+                    elif xctype == 'MGGA':
+                        vtmp = _tau_dot(ao_mask, ao_mask, wv[4], buf=st['buf'], out=vtmp)
+                        aow = _scale_ao(ao_mask, wv[:4], out=st['buf'])
+                        vtmp = contract('ig,jg->ij', ao_mask[0], aow, beta=1., out=vtmp)
+                        add_sparse(st['vmat'], vtmp, idx)
+                    else:
+                        raise NotImplementedError(f'numint.nr_rks for functional {xc_code}')
+            active = next_active
+        results = [(st['vmat'], st['nelec'], st['excsum']) for st in states]
+    elif num_devices == 1:
         results = [
             _nr_rks_task(
                 ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
-                verbose=log.verbose, device_id=device_id, hermi=hermi)
-            for device_id in range(num_devices)
+                verbose=log.verbose, device_id=0, hermi=hermi)
         ]
     else:
         futures = []
@@ -1040,7 +1138,13 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                     _eval_rho2(ao_mask, cpos_beta, xctype, with_lapl, buf=buf, rho=rho_tot[1, i, :, p0:p1])
         t0 = log.timer_debug1(f'eval rho on Device {device_id}', *t0)
         dm_mask_buf = mo_buf = mo_coeff = None
-        weights = cupy.asarray(grids.weights[grid_start:grid_end])
+        weights_src = grids.weights
+        if device_id != 0 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
+            if getattr(grids, '_weights_host_ref', None) is not weights_src:
+                grids._weights_host = weights_src.get() if hasattr(weights_src, 'get') else np.asarray(weights_src)
+                grids._weights_host_ref = weights_src
+            weights_src = grids._weights_host
+        weights = cupy.asarray(weights_src[grid_start:grid_end])
         nelec = rho_tot[:,:,0].dot(weights) # 'sng,g->sn'
         exc = cupy.empty((nset, ngrids_local))
         if xctype == 'LDA':
@@ -1058,7 +1162,8 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             if xctype == 'GGA':
                 wv[:,:,0] *= .5
             if xctype == 'MGGA':
-                wv[:,:,[0,4]] *= .5
+                wv[:,:,0] *= .5
+                wv[:,:,4] *= .5
         else:
             excsum = np.zeros(nset)
         exc = vxc = rho_tot = weights = None
@@ -1129,12 +1234,28 @@ def nr_uks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 
     release_gpu_stack()
     cupy.cuda.get_current_stream().synchronize()
-    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) or num_devices == 1:
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and num_devices > 1:
+        dma_h = dma.get() if hasattr(dma, 'get') else np.asarray(dma)
+        dmb_h = dmb.get() if hasattr(dmb, 'get') else np.asarray(dmb)
+        mo_c_h = mo_coeff.get() if (mo_coeff is not None and hasattr(mo_coeff, 'get')) else mo_coeff
+        mo_o_h = mo_occ.get() if (mo_occ is not None and hasattr(mo_occ, 'get')) else mo_occ
+        if getattr(grids, '_coords_host_ref', None) is not grids.coords:
+            grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else np.asarray(grids.coords)
+            grids._coords_host_ref = grids.coords
+        if getattr(grids, '_weights_host_ref', None) is not grids.weights:
+            grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else np.asarray(grids.weights)
+            grids._weights_host_ref = grids.weights
+        results = [
+            _nr_uks_task(
+                ni, mol, grids, xc_code, (dma_h, dmb_h), mo_c_h, mo_o_h,
+                verbose=log.verbose, device_id=device_id, hermi=hermi)
+            for device_id in range(num_devices)
+        ]
+    elif num_devices == 1:
         results = [
             _nr_uks_task(
                 ni, mol, grids, xc_code, (dma,dmb), mo_coeff, mo_occ,
-                verbose=log.verbose, device_id=device_id, hermi=hermi)
-            for device_id in range(num_devices)
+                verbose=log.verbose, device_id=0, hermi=hermi)
         ]
     else:
         futures = []
@@ -1803,7 +1924,8 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     '''
     if vv10_emulation_mode is None:
         vv10_emulation_mode = VV10EmulationMode.FULL_DOUBLE
-        if ni.mixed_precision and __config__.BACKEND == 'cuda':
+        if (ni.mixed_precision and __config__.BACKEND in ('cuda', 'sycl') and
+                hasattr(libgdft, 'VXC_vv10nlc_fock_eval_UWE_emulated_workspace_bytes')):
             vv10_emulation_mode = VV10EmulationMode.FFLOAT_CONSERVATIVE
 
     log = logger.new_logger(mol, verbose)
@@ -1831,19 +1953,70 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         mo_coeff = opt.sort_orbitals(mo_coeff, axis=[1])
 
     ao_deriv = 1
-    vvrho = []
-    for ao, idx, weight, coords \
-            in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory=max_memory):
-        if mo_coeff is None:
-            rho = eval_rho(_sorted_mol, ao, dms[idx[:,None],idx], xctype='GGA', hermi=1)
-        elif mo_coeff.ndim == 2:
-            rho = eval_rho2(_sorted_mol, ao, mo_coeff[idx,:], mo_occ, None, 'GGA')
-        else:
-            rho  = eval_rho2(_sorted_mol, ao, mo_coeff[0,idx,:], mo_occ[0], None, 'GGA')
-            rho += eval_rho2(_sorted_mol, ao, mo_coeff[1,idx,:], mo_occ[1], None, 'GGA')
-        vvrho.append(rho)
-
-    rho = cupy.hstack(vvrho)
+    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= MIN_BLK_SIZE * 2:
+        ngrids_nlc = grids.coords.shape[0]
+        if getattr(grids, '_coords_host_ref', None) is not grids.coords:
+            grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else np.asarray(grids.coords)
+            grids._coords_host_ref = grids.coords
+        if getattr(grids, '_weights_host_ref', None) is not grids.weights:
+            grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else np.asarray(grids.weights)
+            grids._weights_host_ref = grids.weights
+        mo_c_h = mo_coeff.get() if (mo_coeff is not None and hasattr(mo_coeff, 'get')) else mo_coeff
+        mo_o_h = mo_occ.get() if (mo_occ is not None and hasattr(mo_occ, 'get')) else mo_occ
+        dms_h = dms.get() if (mo_coeff is None and hasattr(dms, 'get')) else dms
+        # Pass 1: evaluate rho across all PVC tiles in round-robin
+        p1_states = []
+        for dev_id in range(num_devices):
+            gs, ge = gen_grid_range(ngrids_nlc, dev_id)
+            if ge <= gs:
+                p1_states.append({'dev': dev_id, 'rho_list': [], 'iter': None})
+                continue
+            with cupy.cuda.Device(dev_id):
+                mc_d = cupy.asarray(mo_c_h) if mo_c_h is not None else None
+                mo_d = cupy.asarray(mo_o_h) if mo_o_h is not None else None
+                dm_d = cupy.asarray(dms_h) if mo_c_h is None else None
+                it = iter(ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory=max_memory, grid_range=(gs, ge)))
+                p1_states.append({'dev': dev_id, 'rho_list': [], 'iter': it, 'mc': mc_d, 'mo': mo_d, 'dm': dm_d})
+        active = [st for st in p1_states if st['iter'] is not None]
+        while active:
+            nxt = []
+            for st in active:
+                with cupy.cuda.Device(st['dev']):
+                    blk = next(st['iter'], None)
+                    if blk is None:
+                        continue
+                    nxt.append(st)
+                    ao, idx, weight, coords = blk
+                    if st['mc'] is None:
+                        rho_b = eval_rho(_sorted_mol, ao, st['dm'][idx[:,None], idx], xctype='GGA', hermi=1)
+                    elif st['mc'].ndim == 2:
+                        rho_b = eval_rho2(_sorted_mol, ao, st['mc'][idx,:], st['mo'], None, 'GGA')
+                    else:
+                        rho_b = eval_rho2(_sorted_mol, ao, st['mc'][0,idx,:], st['mo'][0], None, 'GGA')
+                        rho_b += eval_rho2(_sorted_mol, ao, st['mc'][1,idx,:], st['mo'][1], None, 'GGA')
+                    st['rho_list'].append(rho_b)
+            active = nxt
+        rho_parts_h = []
+        for st in p1_states:
+            if not st['rho_list']:
+                continue
+            with cupy.cuda.Device(st['dev']):
+                rho_parts_h.append(cupy.hstack(st['rho_list']).get())
+        rho = cupy.asarray(np.hstack(rho_parts_h))
+        p1_states = rho_parts_h = None
+    else:
+        vvrho = []
+        for ao, idx, weight, coords \
+                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory=max_memory):
+            if mo_coeff is None:
+                rho = eval_rho(_sorted_mol, ao, dms[idx[:,None],idx], xctype='GGA', hermi=1)
+            elif mo_coeff.ndim == 2:
+                rho = eval_rho2(_sorted_mol, ao, mo_coeff[idx,:], mo_occ, None, 'GGA')
+            else:
+                rho  = eval_rho2(_sorted_mol, ao, mo_coeff[0,idx,:], mo_occ[0], None, 'GGA')
+                rho += eval_rho2(_sorted_mol, ao, mo_coeff[1,idx,:], mo_occ[1], None, 'GGA')
+            vvrho.append(rho)
+        rho = cupy.hstack(vvrho)
     t1 = log.timer_debug1('eval rho', *t0)
     exc = 0
     vxc = 0
@@ -1860,15 +2033,50 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     vv_vxc = xc_deriv.transform_vxc(rho, vxc, 'GGA', spin=0)
     t1 = log.timer_debug1('transform vxc', *t1)
 
-    vmat = cupy.zeros((nao,nao))
-    p1 = 0
-    for ao, mask, weight, coords \
-            in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory=max_memory):
-        p0, p1 = p1, p1 + weight.size
-        wv = vv_vxc[:,p0:p1] * weight
-        wv[0] *= .5
-        aow = _scale_ao(ao, wv)
-        add_sparse(vmat, ao[0].dot(aow.T), mask)
+    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= MIN_BLK_SIZE * 2:
+        ngrids_nlc = grids.coords.shape[0]
+        vv_vxc_h = vv_vxc.get()
+        p2_states = []
+        for dev_id in range(num_devices):
+            gs, ge = gen_grid_range(ngrids_nlc, dev_id)
+            with cupy.cuda.Device(dev_id):
+                vmat_d = cupy.zeros((nao, nao))
+                if ge <= gs:
+                    p2_states.append({'dev': dev_id, 'vmat': vmat_d, 'iter': None})
+                    continue
+                vv_d = cupy.asarray(vv_vxc_h[:, gs:ge])
+                it = iter(ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory=max_memory, grid_range=(gs, ge)))
+                p2_states.append({'dev': dev_id, 'vmat': vmat_d, 'vv': vv_d, 'p0': 0, 'iter': it})
+        active = [st for st in p2_states if st['iter'] is not None]
+        while active:
+            nxt = []
+            for st in active:
+                with cupy.cuda.Device(st['dev']):
+                    blk = next(st['iter'], None)
+                    if blk is None:
+                        continue
+                    nxt.append(st)
+                    ao, mask, weight, coords = blk
+                    p0 = st['p0']
+                    p1 = p0 + weight.size
+                    st['p0'] = p1
+                    wv = st['vv'][:, p0:p1] * weight
+                    wv[0] *= .5
+                    aow = _scale_ao(ao, wv)
+                    add_sparse(st['vmat'], ao[0].dot(aow.T), mask)
+            active = nxt
+        vmat = reduce_to_device([st['vmat'] for st in p2_states], inplace=True)
+        p2_states = None
+    else:
+        vmat = cupy.zeros((nao,nao))
+        p1 = 0
+        for ao, mask, weight, coords \
+                in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory=max_memory):
+            p0, p1 = p1, p1 + weight.size
+            wv = vv_vxc[:,p0:p1] * weight
+            wv[0] *= .5
+            aow = _scale_ao(ao, wv)
+            add_sparse(vmat, ao[0].dot(aow.T), mask)
     t1 = log.timer_debug1('integration', *t1)
 
     transpose_sum(vmat)
@@ -2666,6 +2874,22 @@ def _scale_ao(ao, wv, out=None):
 def _tau_dot(bra, ket, wv, buf=None, out=None):
     '''1/2 <nabla i| v | nabla j>'''
     # einsum('g,xig,xjg->ij', .5*wv, bra[1:4], ket[1:4])
+    if (getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and
+            bra.flags.c_contiguous and ket.flags.c_contiguous and
+            bra.dtype == np.float64 and ket.dtype == np.float64 and
+            out is not None and out.flags.c_contiguous and out.dtype == np.float64):
+        nao_b, ngrids = bra[1].shape
+        nao_k = ket[1].shape[0]
+        mkl = cupy.cuda.cublas._onemkl()
+        out_ptr = int(out.data.ptr)
+        for k in (1, 2, 3):
+            aow = _scale_ao(ket[k], wv, out=buf)
+            mkl.onemkl_dgemm(
+                1, 0, nao_k, nao_b, ngrids,
+                0.5, int(aow.data.ptr), ngrids,
+                int(bra[k].data.ptr), ngrids,
+                0.0 if k == 1 else 1.0, out_ptr, nao_k)
+        return out
     wv = cupy.asarray(.5 * wv)
     out = contract('ig,jg->ij', bra[1], _scale_ao(ket[1], wv, out=buf), out=out)
     out = contract('ig,jg->ij', bra[2], _scale_ao(ket[2], wv, out=buf), beta=1., out=out)

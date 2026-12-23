@@ -1592,6 +1592,11 @@ int fill_int3c2e(double *out, RysIntEnvVars *envs, const RysDesc *rys, double *p
     cudaFuncSetAttribute(int3c2e_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
+    const char *env_workers = getenv("GPU4PYSCF_INT3C2E_WORKERS");
+    if (env_workers != NULL) {
+        int w = atoi(env_workers);
+        if (w > 0 && w <= workers) workers = w;
+    }
     int *head = (int *)(pool + workers * POOL_SIZE);
     cudaMemsetAsync(head, 0, sizeof(int), stream);
     auto blocks = make_grid(workers);

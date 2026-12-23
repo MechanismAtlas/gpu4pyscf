@@ -736,6 +736,15 @@ class Grids(lib.StreamObject):
     def get_non0ao_idx(self, opt=None):
         if self._non0ao_idx is None:
             self._non0ao_idx = self._build_non0ao_idx_cache(opt)
+            self._non0ao_idx_by_dev = {}
+
+        dev_id = cp.cuda.Device().id
+        cache = getattr(self, '_non0ao_idx_by_dev', None)
+        if cache is None:
+            cache = self._non0ao_idx_by_dev = {}
+        cached = cache.get(dev_id)
+        if cached is not None:
+            return cached
 
         ((idx, idx_sections),
          (non0shl_idx, non0shl_idx_sections),
@@ -745,7 +754,9 @@ class Grids(lib.StreamObject):
         non0shl_idx = cp.split(asarray(non0shl_idx, dtype=np.int32), non0shl_idx_sections)
         ao_loc_slice = cp.split(asarray(ao_loc_slice, dtype=np.int32), ao_loc_slice_sections)
         paddings = [0] * len(idx)
-        return list(zip(paddings, idx, non0shl_idx, ctr_offsets_slice, ao_loc_slice))
+        res = list(zip(paddings, idx, non0shl_idx, ctr_offsets_slice, ao_loc_slice))
+        cache[dev_id] = res
+        return res
 
     def to_cpu(self):
         grids = gen_grid_cpu.Grids(self.mol)

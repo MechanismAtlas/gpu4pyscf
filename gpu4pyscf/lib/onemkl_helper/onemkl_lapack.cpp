@@ -56,19 +56,92 @@ extern "C" void onemkl_ztrsm(std::complex<double>* a, std::complex<double>* b,
 
 // cuBLAS-style column-major dgemm: C <- alpha op(A) op(B) + beta C.
 // trans: 0 = N, 1 = T, 2 = C. Not waited on, like cublasDgemm on a stream.
+static inline oneapi::mkl::transpose _mkl_op(int t) {
+  return t == 2 ? oneapi::mkl::transpose::C
+       : t == 1 ? oneapi::mkl::transpose::T
+                : oneapi::mkl::transpose::N;
+}
+
 extern "C" void onemkl_dgemm(int transa, int transb, long m, long n, long k,
                              double alpha, const double* a, long lda,
                              const double* b, long ldb,
                              double beta, double* c, long ldc) {
   auto queue = *sycl_get_queue();
-  auto op = [](int t) {
-    return t == 2 ? oneapi::mkl::transpose::C
-         : t == 1 ? oneapi::mkl::transpose::T
-                  : oneapi::mkl::transpose::N;
-  };
-  oneapi::mkl::blas::column_major::gemm(queue, op(transa), op(transb),
+  oneapi::mkl::blas::column_major::gemm(queue, _mkl_op(transa), _mkl_op(transb),
                                         m, n, k, alpha, a, lda, b, ldb,
                                         beta, c, ldc);
+}
+
+// Column-major FP32 sgemm. mode: 0 = standard FP32, 1 = float_to_tf32 (PVC XMX),
+// 2 = float_to_bf16 (PVC XMX).
+extern "C" void onemkl_sgemm(int transa, int transb, long m, long n, long k,
+                             float alpha, const float* a, long lda,
+                             const float* b, long ldb,
+                             float beta, float* c, long ldc, int mode) {
+  auto queue = *sycl_get_queue();
+  if (mode == 1) {
+    oneapi::mkl::blas::column_major::gemm(
+        queue, _mkl_op(transa), _mkl_op(transb),
+        m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+        oneapi::mkl::blas::compute_mode::float_to_tf32);
+  } else if (mode == 2) {
+    oneapi::mkl::blas::column_major::gemm(
+        queue, _mkl_op(transa), _mkl_op(transb),
+        m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+        oneapi::mkl::blas::compute_mode::float_to_bf16);
+  } else {
+    oneapi::mkl::blas::column_major::gemm(
+        queue, _mkl_op(transa), _mkl_op(transb),
+        m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+  }
+}
+
+// Column-major native FP16 (sycl::half) -> FP32 accumulate XMX GEMM (233+ TFLOP/s on PVC).
+extern "C" void onemkl_hgemm_f32(int transa, int transb, long m, long n, long k,
+                                 float alpha, const void* a, long lda,
+                                 const void* b, long ldb,
+                                 float beta, float* c, long ldc) {
+  auto queue = *sycl_get_queue();
+  oneapi::mkl::blas::column_major::gemm(
+      queue, _mkl_op(transa), _mkl_op(transb),
+      m, n, k, alpha,
+      static_cast<const sycl::half*>(a), lda,
+      static_cast<const sycl::half*>(b), ldb,
+      beta, c, ldc);
+}
+
+// Column-major native BF16 -> FP32 accumulate XMX GEMM (233+ TFLOP/s on PVC).
+extern "C" void onemkl_bfgemm_f32(int transa, int transb, long m, long n, long k,
+                                  float alpha, const void* a, long lda,
+                                  const void* b, long ldb,
+                                  float beta, float* c, long ldc) {
+  auto queue = *sycl_get_queue();
+  oneapi::mkl::blas::column_major::gemm(
+      queue, _mkl_op(transa), _mkl_op(transb),
+      m, n, k, alpha,
+      static_cast<const oneapi::mkl::bfloat16*>(a), lda,
+      static_cast<const oneapi::mkl::bfloat16*>(b), ldb,
+      beta, c, ldc);
+}
+
+// Column-major symmetric rank-k update: C <- alpha op(A) op(A)^T + beta C.
+// uplo: 0 = U, 1 = L. trans: 0 = N (A A^T), 1 = T (A^T A).
+extern "C" void onemkl_dsyrk(int uplo_lower, int trans, long n, long k,
+                             double alpha, const double* a, long lda,
+                             double beta, double* c, long ldc) {
+  auto queue = *sycl_get_queue();
+  auto uplo = uplo_lower ? oneapi::mkl::uplo::L : oneapi::mkl::uplo::U;
+  oneapi::mkl::blas::column_major::syrk(queue, uplo, _mkl_op(trans),
+                                        n, k, alpha, a, lda, beta, c, ldc);
+}
+
+extern "C" void onemkl_ssyrk(int uplo_lower, int trans, long n, long k,
+                             float alpha, const float* a, long lda,
+                             float beta, float* c, long ldc) {
+  auto queue = *sycl_get_queue();
+  auto uplo = uplo_lower ? oneapi::mkl::uplo::L : oneapi::mkl::uplo::U;
+  oneapi::mkl::blas::column_major::syrk(queue, uplo, _mkl_op(trans),
+                                        n, k, alpha, a, lda, beta, c, ldc);
 }
 
 extern "C" void onemkl_dsygvd_scratchpad_size(int itype,
