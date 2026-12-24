@@ -170,6 +170,36 @@ each. Bind each process to a tile as in the examples above. Pass all trial
 shards together, then all control shards after `--control`. Keep each audit
 small enough for the results to fit in host memory.
 
+For a separate check of sensitivity to the electronic state, run two
+independent FP64 starts on **every** geometry in the panel. Choose this
+protocol before scoring any predictions. Use the same grid convention for
+both controls and the trial. For moving grids add `--grid-response` to
+each prediction, comparison and scoring command.
+
+```bash
+python "$bench/labels.py" predict geometries.jsonl minao.jsonl --fp64 --fp64-start minao
+python "$bench/labels.py" predict geometries.jsonl atom.jsonl --fp64 --fp64-start atom
+python "$bench/labels.py" controls geometries.jsonl lower.jsonl --minao minao.jsonl --atom atom.jsonl
+python "$bench/labels.py" score targets.jsonl trial.jsonl --control lower.jsonl
+```
+
+Both runs allow 165 SCF cycles. MINAO uses eight DIIS vectors and zero
+level shift. The atomic guess uses 18 vectors and a shift of 0.2 Ha.
+The two starts use the same beta rotation for unrestricted singlets.
+The `controls` command reads only geometries and FP64 results. It keeps
+the lower-energy converged result and its own gradient together, choosing
+MINAO for an exact tie. It retains double failures as unconverged rows.
+The `start_difference` field gives the signed atomic-start energy minus
+the MINAO energy per atom and the largest absolute force difference.
+It is null unless both starts converged.
+
+The command writes the comparison and returns a nonzero status if
+either start failed or the two solutions exceed either numerical limit.
+Inspect these disagreements even when the lower-energy solution agrees
+with the trial. Preserve both individual runs and the original
+single-start score. The lowest energy found by two SCF runs gives no
+guarantee of a global minimum or a match to the published electronic state.
+
 When a control is present, inspect `fp64_labels.disjoint_limits`. It
 counts structures where the open tolerance intervals around the FP64
 and published references do not overlap for energy, at least one force

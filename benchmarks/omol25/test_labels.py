@@ -170,6 +170,68 @@ class LabelAudit(unittest.TestCase):
         self.assertEqual(labels.summary([row], 'numerical'),
                          dict(total=1, compared=0, passed=0))
 
+    def test_control_starts(self):
+        g = labels.geometry(self.row)
+        minao = dict(self.pred, method='fp64', fp64_start='minao')
+        atom = dict(minao, fp64_start='atom', energy_Ha=-1.01,
+                    gradient_Ha_Bohr=[[0., 0., 0.]] * 2)
+        chosen = labels.compare_starts(g, minao, atom, False)
+        self.assertEqual(chosen['fp64_start'], 'atom')
+        self.assertEqual(chosen['gradient_Ha_Bohr'], atom['gradient_Ha_Bohr'])
+        self.assertEqual(chosen['converged_starts'], ['minao', 'atom'])
+        difference = chosen['start_difference']
+        self.assertFalse(difference['passed'])
+        self.assertAlmostEqual(difference['signed_energy_meV_atom'], -5 * labels.UNITS['cert'][0])
+        self.assertAlmostEqual(difference['max_force_meV_A'], 100., places=4)
+        other = dict(atom, converged=False)
+        one = labels.compare_starts(g, minao, other, False)
+        self.assertEqual(one['fp64_start'], 'minao')
+        self.assertIsNone(one['start_difference'])
+        neither = labels.compare_starts(g, dict(minao, converged=False), other, False)
+        self.assertFalse(neither['converged'])
+        self.assertEqual(neither['converged_starts'], [])
+        self.assertIsNone(neither['fp64_start'])
+        tie = labels.compare_starts(g, minao, dict(minao, fp64_start='atom'), False)
+        self.assertTrue(tie['start_difference']['passed'])
+        self.assertEqual(tie['fp64_start'], 'minao')
+        for modified in (dict(atom, geometry_sha256='other'), dict(atom, id='wrong'),
+                         dict(atom, method='default'), dict(atom, method='fp64-grid'),
+                         dict(atom, fp64_start='minao'), dict(atom, energy_Ha=float('nan'))):
+            with self.assertRaises(ValueError):
+                labels.compare_starts(g, minao, modified, False)
+        with self.assertRaises(ValueError):
+            labels.compare_starts(self.row, minao, atom, False)
+        with self.assertRaises(ValueError):
+            labels.evaluate(g, False, fp64_start='atom')
+
+    def test_control_files(self):
+        labels.prepare(self.target, self.inputs)
+        geometry = labels.geometry(self.row)
+        paths = [self.inputs.with_name(start) for start in ('minao', 'atom')]
+        for path in paths:
+            result = True, 19, -1., self.pred['gradient_Ha_Bohr']
+            with mock.patch.object(labels, 'evaluate', return_value=result) as call:
+                row = labels.prediction(geometry, True, True, fp64_start=path.name)
+                call.assert_called_once_with(geometry, True, True, fp64_start=path.name)
+            self.assertEqual(row['fp64_start'], path.name)
+            with path.open('x') as fp:
+                labels.emit(fp, row)
+        args = SimpleNamespace(inputs=self.inputs, output=self.inputs.with_name('chosen'),
+                               minao=paths[:1], atom=paths[1:], grid_response=True)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertFalse(labels.controls(args))
+        self.assertEqual(json.loads(buf.getvalue())['both_agree'], 1)
+        selected, = labels.records([args.output])
+        self.assertEqual(selected['method'], 'fp64-grid')
+        with self.assertRaises(FileExistsError):
+            labels.controls(args)
+        args.output = self.inputs.with_name('incomplete')
+        with self.inputs.open('a') as fp:
+            labels.emit(fp, dict(geometry, id='new'))
+        with self.assertRaises(ValueError):
+            labels.controls(args)
+        self.assertFalse(args.output.exists())
+
     def test_blind_and_join(self):
         with self.target.open('a') as fp:
             labels.emit(fp, dict(self.row, id='H2b'))

@@ -841,3 +841,31 @@ on every molecule. Including the motion of the atom-centered grids restored forc
 balance to within 1e-6 meV/Å for this panel. The energy and individual force
 checks against published values still fail. No net force was subtracted.
 The fifth build measurements are from `022mja9z00fj1d807lfp_Br20`.
+
+### Independent starting guesses
+
+We used six difficult unrestricted inputs to test the
+[two-start comparison](README.md#agreement-with-published-omol25-labels).
+These were selected for diagnosis after convergence or state disagreements.
+They are separate from the six certification systems. The test used
+12 independent FP64 calculations with the same input geometries, basis,
+spin populations and fixed-grid gradients. Each pair used MINAO and an
+atomic initial density. Both were allowed 165 cycles.
+
+| Result | Structures | Largest absolute force difference between starts, meV/Å |
+|---|---:|---:|
+| Both converged and agreed | 2 | 0.0684 |
+| Both converged to different solutions | 3 | 4,920.39 |
+| Only the atomic start converged | 1 | Unavailable |
+
+For the three disagreements, the atomic starts gave energies lower
+by 19.47 to 28.78 meV/atom. The audit returned a failing status for
+the group while retaining the lower-energy solutions for inspection.
+No published energies or forces entered the selection. A converged
+calculation at the requested multiplicity can still occupy the wrong
+electronic state. These are diagnostic cases, so the fractions in this
+table cannot be extrapolated to the full dataset.
+
+The Aurora logs use `022mja9z00fj1d807lk439_Proof` on PBS 9258336.
+The corresponding geometry file SHA-256 is
+`c7c7e44ec55c8debc92bb2865dcca8fa525faae562de3747d1dab242c26f7838`.

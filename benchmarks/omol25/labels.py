@@ -128,7 +128,9 @@ def method(fp64, grid_response):
     return 'fp64' if fp64 else 'default'
 
 
-def evaluate(g, fp64, grid_response=False):
+def evaluate(g, fp64, grid_response=False, *, fp64_start=None):
+    if fp64_start is not None and (not fp64 or fp64_start not in ('minao', 'atom')):
+        raise ValueError('An alternative start requires an independent FP64 calculation')
     from pyscf import gto
     from gpu4pyscf.dft.omol25 import evaluate_omol25
 
@@ -175,6 +177,13 @@ def evaluate(g, fp64, grid_response=False):
             return e, c
 
         mf.eig = initial_eig
+    if fp64_start is not None:
+        # Use the same two cold starts on every structure in an audit.
+        # Preserve the beta rotation for unrestricted singlets.
+        mf.init_guess = fp64_start
+        mf.max_cycle = 165
+        mf.diis_space = 18 if fp64_start == 'atom' else 8
+        mf.level_shift = .2 if fp64_start == 'atom' else 0.
     energy = mf.kernel()
     if not mf.converged:
         return False, mf.cycles, None, None
@@ -189,15 +198,16 @@ def evaluate(g, fp64, grid_response=False):
     return True, mf.cycles, energy, grad.kernel()
 
 
-def prediction(row, fp64=False, grid_response=False):
+def prediction(row, fp64=False, grid_response=False, *, fp64_start=None):
     g = geometry(row)
     if set(g) != set(row):
         raise ValueError('Run prepare to remove target data before prediction')
     t = time.perf_counter()
-    ok, cycles, energy, grad = evaluate(g, fp64, grid_response)
+    options = {} if fp64_start is None else dict(fp64_start=fp64_start)
+    ok, cycles, energy, grad = evaluate(g, fp64, grid_response, **options)
     out = dict(id=g['id'], geometry_sha256=fingerprint(g), converged=bool(ok),
                cycles=int(cycles), seconds=time.perf_counter() - t,
-               method=method(fp64, grid_response))
+               method=method(fp64, grid_response), **options)
     if ok:
         out.update(energy_Ha=scalar(float(energy)),
                    gradient_Ha_Bohr=vectors(grad, len(g['numbers'])).tolist())
@@ -210,7 +220,8 @@ def predict(args):
         for idx, row in enumerate(records([args.inputs])):
             if idx % args.parts != args.part:
                 continue
-            out = prediction(row, args.fp64, getattr(args, 'grid_response', False))
+            out = prediction(row, args.fp64, getattr(args, 'grid_response', False),
+                             fp64_start=getattr(args, 'fp64_start', None))
             failed += int(not out['converged'])
             emit(fp, out)
     return failed
@@ -232,6 +243,55 @@ def errors(de, df, n):
     df = float(np.max(np.abs(df))) * 1000.
     return dict(signed_energy_meV_atom=de, max_force_meV_A=df,
                 passed=abs(de) < ENERGY_LIMIT and df < FORCE_LIMIT)
+
+
+def compare_starts(g, minao, atom, grid_response):
+    """Choose by energy alone and keep the two-start disagreement visible."""
+    if geometry(g) != g:
+        raise ValueError('Use geometry-only inputs to compare independent controls')
+    attempts = dict(minao=minao, atom=atom)
+    solutions = {}
+    for start, row in attempts.items():
+        if (row['id'] != g['id'] or row.get('fp64_start') != start or
+                row['method'] != method(True, grid_response)):
+            raise ValueError(f'Expected a matching {start} FP64 control for {g["id"]}')
+        solution = values(g, row)
+        if solution is not None:
+            solutions[start] = solution
+    # The fixed order breaks exact ties. A double failure stays in the output.
+    choice = min(solutions, key=lambda key: solutions[key][0], default=None)
+    spread = None
+    if len(solutions) == 2:
+        h, b = UNITS['cert']
+        em, gm = solutions['minao']
+        ea, ga = solutions['atom']
+        spread = errors((ea - em) * h, (gm - ga) * (h/b), len(g['numbers']))
+    selected = dict(attempts[choice or 'minao'])
+    selected['fp64_start'] = choice
+    selected['converged_starts'] = list(solutions)
+    selected['start_difference'] = spread
+    return selected
+
+
+def controls(args):
+    minao = {r['id']: r for r in records(args.minao)}
+    atom = {r['id']: r for r in records(args.atom)}
+    selected = []
+    for g in records([args.inputs]):
+        key = g['id']
+        if key not in minao or key not in atom:
+            raise ValueError(f'Missing independent control for {key}')
+        selected.append(compare_starts(g, minao.pop(key), atom.pop(key), args.grid_response))
+    if minao or atom:
+        raise ValueError('Controls without matching geometries')
+    with args.output.open('x') as fp:
+        for row in selected:
+            emit(fp, row)
+    both = [r['start_difference'] for r in selected if r['start_difference'] is not None]
+    agree = sum(d['passed'] for d in both)
+    print(json.dumps(dict(total=len(selected), converged=sum(r['converged'] for r in selected),
+                          both_converged=len(both), both_agree=agree)))
+    return agree != len(selected)
 
 
 def disjoint_limits(reference_errors, units):
@@ -393,8 +453,16 @@ def main():
     p.add_argument('--grid-response', action='store_true',
                    help='Include motion of integration grids in analytical forces')
     p.add_argument('--fp64', action='store_true')
+    p.add_argument('--fp64-start', choices=('minao', 'atom'),
+                   help='Independent 165-cycle control with a prescribed starting guess')
     p.add_argument('--parts', type=int, default=1)
     p.add_argument('--part', type=int, default=0)
+    p = cmds.add_parser('controls', help='Compare two cold FP64 starts without target labels')
+    p.add_argument('inputs', type=Path)
+    p.add_argument('output', type=Path)
+    p.add_argument('--minao', type=Path, nargs='+', required=True)
+    p.add_argument('--atom', type=Path, nargs='+', required=True)
+    p.add_argument('--grid-response', action='store_true')
     p = cmds.add_parser('score')
     p.add_argument('labels', type=Path)
     p.add_argument('predictions', type=Path, nargs='+')
@@ -407,9 +475,13 @@ def main():
     if args.command == 'prepare':
         prepare(args.labels, args.output)
     elif args.command == 'predict':
+        if args.fp64_start and not args.fp64:
+            parser.error('--fp64-start requires --fp64')
         if not 0 <= args.part < args.parts:
             parser.error('Expected 0 <= part < parts')
         return bool(predict(args))
+    elif args.command == 'controls':
+        return controls(args)
     else:
         return score(args)
 
