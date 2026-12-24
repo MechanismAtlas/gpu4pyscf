@@ -1,0 +1,128 @@
+# OMol25 throughput on Aurora
+
+Run these programs from the repository root on an allocated compute node.
+They use the public evaluator with its default arguments. Each frame must
+converge, have an absolute energy error below 0.15 meV per QM atom and
+have every Cartesian gradient component within 5 meV/Å of the reference.
+For QM/MM, both QM and MM gradients must pass.
+
+## Environment
+
+Use a fresh SYCL build for PVC as described in the [build instructions](../../README.md).
+Activate the environment with PySCF, the GPU4PySCF build, dpnp and pytest.
+The example assumes the in-tree libraries have been built. Set the runtime
+and affinity before importing Python packages that initialize SYCL.
+
+```bash
+module load frameworks/2026.1.0
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export GPU4PYSCF_BACKEND=sycl ZE_FLAT_DEVICE_HIERARCHY=FLAT
+export SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1 SYCL_CACHE_PERSISTENT=1
+export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 TBB_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1
+export OCL_ICD_FILENAMES=$(printf '%s' "${OCL_ICD_FILENAMES:-}" | tr : '\n' | grep -v libintelocl | paste -sd: -)
+bench=benchmarks/omol25
+refs=$PWD/omol25-refs
+mkdir -p "$refs"
+```
+
+Use a node-local SYCL cache when launching many processes. Check that
+`GPU4PYSCF_BACKEND` is the only `GPU4PYSCF_*` setting. Record the revision,
+device visibility, library versions and whether the cache was prepopulated.
+All paths below must be visible on the compute node. Reference creation and
+per-frame output use exclusive file creation to protect existing data.
+
+## Independent molecules
+
+The small fixtures are one, two and three copies of a neutral cluster of
+acetate, ammonium and three water molecules. Compute independent FP64
+references once. Keep them fixed when comparing builds.
+
+```bash
+for n in 21 42 63; do
+    python "$bench/packing.py" "$n" "$refs/ref$n.npz" --make-reference
+done
+python "$bench/packing.py" 21 "$refs/ref21.npz" --tiles 12 --workers 6 --frames 5 --output p21.jsonl
+python "$bench/packing.py" 42 "$refs/ref42.npz" --tiles 12 --workers 4 --frames 5 --output p42.jsonl
+python "$bench/packing.py" 63 "$refs/ref63.npz" --tiles 12 --workers 2 --frames 5 --output p63.jsonl
+```
+
+Launch one parent per node. It spawns a process per worker and binds each
+process to one PVC tile and the corresponding CPU cores. The packing limits
+apply to these fixtures. Molecules with more basis functions, a different
+spin or tighter memory constraints may require fewer workers.
+
+The default is one checked warmup per worker. Each evaluation reconstructs
+the molecule and solves it from scratch. After a barrier, the measured wall
+time spans the earliest timed frame start through the last worker's final
+evaluation. This includes molecule construction, intervening comparisons
+and stragglers. It excludes process startup and the final comparison.
+Use `wall_rate_all_tiles` with 12 tiles for measured frames per node-hour.
+`mean_rate_per_tile` uses the mean evaluator time and excludes imbalance.
+Use an external timer around the command to measure total job cost.
+
+## Enzyme QM/MM
+
+Set `bundle` to an NPZ containing a single 136-atom closed-shell QM geometry.
+It must contain `qm_elements` (strings), `qm_positions_nm` (136 × 3),
+`charge` (integer QM charge), `mm_positions_nm` (M × 3) and
+`mm_charges_e` (M). Coordinates are converted from nm to Å exactly once.
+Reference NPZs store `e_tot` in Hartree and `g_qm` and `g_mm` in Hartree/Bohr.
+
+```bash
+ZE_AFFINITY_MASK=0,1,2,3 ONEAPI_DEVICE_SELECTOR=level_zero:0,1,2,3 \
+    python "$bench/counterfactuals.py" "$bundle" "$refs" --cases native --make-reference
+python "$bench/packing.py" 136 "$refs/fp64_native.npz" --bundle "$bundle" \
+    --tiles 12 --workers 1 --warmup 0 --frames 3 --output sustained.jsonl
+ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 \
+    python "$bench/anatomy.py" 136 "$refs/fp64_native.npz" --bundle "$bundle" --deep
+```
+
+The synchronized profile splits nested calls into inclusive and exclusive
+times. Add only exclusive times and the residual to reproduce the profiled
+wall clock. Profiling changes synchronization and timing. Use separate
+unprofiled runs for throughput. The profile also accepts the small fixtures,
+for example `anatomy.py 21 "$refs/ref21.npz"`.
+
+## Fixed geometry
+
+Build a separate FP64 reference for each remaining charge distribution.
+These are synthetic variations for testing. The batch retains the same QM
+coordinates, basis, charge and spin, with independent MM potentials.
+
+```bash
+ZE_AFFINITY_MASK=0,1,2,3 ONEAPI_DEVICE_SELECTOR=level_zero:0,1,2,3 \
+    python "$bench/counterfactuals.py" "$bundle" "$refs" --cases half vac alt local quad --make-reference
+ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 \
+    python "$bench/counterfactuals.py" "$bundle" "$refs"
+```
+
+```python
+from gpu4pyscf.dft.omol25 import evaluate_omol25_counterfactuals
+
+results = evaluate_omol25_counterfactuals(
+    mol, [(xyz, charges), (xyz, 0.5 * charges), None], mm_unit="Ang")
+```
+
+The first environment pays setup costs. Report the SCF and gradient times
+of the remaining environments separately. The evaluator can reuse integral
+data and the first converged density within the batch. Its workspace is
+discarded on return. A new QM geometry requires a new call.
+
+## Additional checks
+
+`perturbations.py` supports `gas` and `wide` (indices 0–11), and `enzyme`
+(indices 1–36, requires `--bundle`). Generate each reference once with
+`--make-reference`, using multiple tiles for large FP64 working sets.
+Run the same command on one tile without that option to check the result.
+The displacement and rotation seeds are fixed.
+
+```bash
+ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 python -m pytest -q \
+    gpu4pyscf/dft/tests/test_{omol25,omol25_batch,omol25_sycl,vv10}.py \
+    gpu4pyscf/qmmm/tests/test_itrf.py gpu4pyscf/df/tests/test_{df_jk,range_separation_in_kernel}.py \
+    gpu4pyscf/grad/tests/test_{rks,uks}_grad.py
+```
+
+For release validation also run the external five-system parity suite in
+both storage modes and the 12-tile independent cold-start enzyme test.
+Inspect every result against the cutoffs, including runs with zero exit status.
