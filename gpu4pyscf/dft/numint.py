@@ -599,6 +599,51 @@ def _eval_wb97mv(kernel, rho, exc, vxc, weight=None, den=None):
         raise RuntimeError('SYCL wB97M-V evaluation failed')
 
 
+def _spin_wb97mv_kernels(ni, xc_code, omega):
+    if (getattr(ni, '_spin_wb97mv', False) and omega in (None, 0., .3)
+            and isinstance(xc_code, str) and xc_code.lower() == 'wb97m-v'):
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+        xc = getattr(libdpnp_helper, 'sycl_wb97mv_uks', None)
+        transfer = getattr(libdpnp_helper, 'sycl_wb97mv_sparse', None)
+        if xc is not None and transfer is not None:
+            return xc, transfer
+    return None
+
+
+def _eval_wb97mv_spin(ni, kernels, rho, xc_code, omega):
+    """FP64 UKS. Let Libxc handle points with near-zero minority density."""
+    kernel, transfer = kernels
+    rho = cupy.ascontiguousarray(rho, dtype=np.float64)
+    n = rho.shape[2]
+    assert rho.shape == (2, 5, n)
+    exc = cupy.empty(n, dtype=np.float64)
+    vxc = cupy.empty_like(rho)
+    # The first int counts points. The rest store unique column indices
+    # in device completion order, shared by the gather and both scatters.
+    tail = cupy.zeros(n + 1, dtype=np.int32)
+    ptr = ctypes.c_void_p
+    stream = ptr(cupy.cuda.get_current_stream().ptr)
+    if kernel(ptr(vxc.data.ptr), ptr(exc.data.ptr), ptr(rho.data.ptr),
+              ptr(tail.data.ptr), ctypes.c_int(n), stream):
+        raise RuntimeError('SYCL spin wB97M-V evaluation failed')
+    count = int(tail[0])
+    if count:
+        def columns(full, subset, rows, scatter):
+            assert subset.size == rows * count and subset.dtype == np.float64
+            err = transfer(ptr(full.data.ptr), ptr(subset.data.ptr), ptr(tail.data.ptr),
+                           n, count, rows, int(scatter), stream)
+            if err:
+                raise RuntimeError('SYCL spin wB97M-V column transfer failed')
+
+        buf = cupy.empty((2, 5, count), dtype=np.float64)
+        columns(rho, buf, 10, False)
+        e, v = ni.to_cpu().eval_xc_eff(xc_code, buf.get(), deriv=1, omega=omega,
+                                       xctype='MGGA', spin=1)[:2]
+        columns(exc, cupy.asarray(np.ascontiguousarray(e)), 1, True)
+        columns(vxc, cupy.asarray(np.ascontiguousarray(v)), 10, True)
+    return exc, vxc, None, None
+
+
 def _occupied_rows(kernel, dst, src, idx, scatter=False):
     """Gather active AO rows or accumulate them into the full projection."""
     ptr = ctypes.c_void_p
@@ -1374,6 +1419,18 @@ def nr_rks_group(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 
     return nelec, excsum, vmat
 
+def _sum_grid_rows(values):
+    """Sum the final grid dimension without a long multi-row reduction."""
+    # On PVC with dpnp 0.21.0dev3, a contiguous reduction with more than
+    # 2**22 entries per row can mix different rows. The scalar reduction
+    # remains accurate. This path normally has just two spin rows.
+    if (values.shape[-1] > 1 << 22 and values.size > values.shape[-1]
+            and getattr(cupy, '__gpu4pyscf_cupy_facade__', False)):
+        rows = values.reshape(-1, values.shape[-1])
+        return cupy.stack([cupy.sum(row) for row in rows]).reshape(values.shape[:-1])
+    return cupy.sum(values, axis=-1)
+
+
 def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 verbose=None, with_lapl=False, device_id=0, hermi=1):
     ''' nr_uks task on one device
@@ -1415,6 +1472,7 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         else:
             rho_tot = cupy.empty([2, nset, 5, ngrids_local])
 
+        spin_density = False
         if mo_coeff is None:
             buf = cupy.empty(MIN_BLK_SIZE * nao)
             dm_mask_buf = cupy.empty(nao*nao)
@@ -1426,7 +1484,16 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             nocc_alpha = mo_coeff_alpha.shape[1]
             nocc_beta = mo_coeff_beta.shape[1]
             mo_buf = cupy.empty(nao*max(nocc_alpha, nocc_beta))
-            buf= cupy.empty(MIN_BLK_SIZE * max(2*nocc_alpha, 2*nocc_beta, nao))
+            spin_density = (getattr(ni, '_spin_density', False) and
+                            xctype == 'MGGA' and not with_lapl and hermi == 1 and
+                            nset == 1 and mo_coeff.dtype == np.float64 and
+                            min(nocc_alpha, nocc_beta) > 0)
+            nvar = 4 if spin_density else 2
+            buf = cupy.empty(MIN_BLK_SIZE * max(nvar*nocc_alpha, nvar*nocc_beta, nao))
+            if spin_density:
+                from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+                rows = getattr(libdpnp_helper, 'sycl_occupied_rows', None)
+                rho_tmp = cupy.empty(5 * MIN_BLK_SIZE)
 
         p0 = p1 = 0
         for ao_mask, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv,
@@ -1446,6 +1513,22 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                     rho_tot[1, i, :, p0:p1] = eval_rho(_sorted_mol, ao_mask, dm_mask,
                                      xctype=xctype, hermi=hermi,
                                      with_lapl=with_lapl, buf=buf)
+                elif spin_density:
+                    # A slice of the full density array is strided. Form
+                    # each spin block contiguously so _eval_rho2 can fuse
+                    # the FP64 density, gradient and kinetic energy sums.
+                    ng = p1 - p0
+                    rho = rho_tmp[:5*ng].reshape(5, ng)
+                    for s, mo in enumerate((mo_coeff_alpha, mo_coeff_beta)):
+                        n = mo.shape[1]
+                        cpos = mo_buf[:nao_sub*n].reshape(nao_sub, n)
+                        if (rows is not None and isinstance(idx, cupy.ndarray)
+                                and idx.dtype == np.int32 and idx.flags.c_contiguous):
+                            _occupied_rows(rows, cpos, mo, idx)
+                        else:
+                            cpos = cupy.take(mo, idx, axis=0, out=cpos)
+                        _eval_rho2(ao_mask, cpos, xctype, buf=buf, rho=rho)
+                        rho_tot[s, i, :, p0:p1] = rho
                 else:
                     assert hermi == 1
                     cpos_alpha = cupy.ndarray((nao_sub, nocc_alpha) , memptr=mo_buf.data)
@@ -1463,7 +1546,13 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 grids._weights_host_ref = weights_src
             weights_src = grids._weights_host
         weights = cupy.asarray(weights_src[grid_start:grid_end])
-        nelec = rho_tot[:,:,0].dot(weights) # 'sng,g->sn'
+        if spin_density:
+            # Reduce on the device. A strided einsum can dispatch a
+            # blocking oneMKL dot before earlier SYCL events complete.
+            density = rho_tot[:, :, 0]
+            nelec = _sum_grid_rows(density * weights)
+        else:
+            nelec = rho_tot[:, :, 0].dot(weights)
         exc = cupy.empty((nset, ngrids_local))
         if xctype == 'LDA':
             vxc = cupy.zeros((nset, 2, 1,  ngrids_local))
@@ -1475,7 +1564,11 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             for i in range(nset):
                 exc[i], vxc[i] = ni.eval_xc_eff(xc_code, rho_tot[:,i,:,:],
                                                 deriv=1, xctype=xctype, spin=1)[:2]
-            excsum = cupy.einsum('ijg,g,jg->j', rho_tot[:,:,0], weights, exc)
+            if spin_density:
+                excsum = _sum_grid_rows((density[0] + density[1]) * (weights * exc))
+                density = None
+            else:
+                excsum = cupy.einsum('ijg,g,jg->j', rho_tot[:,:,0], weights, exc)
             wv = vxc * weights
             if xctype == 'GGA':
                 wv[:,:,0] *= .5
@@ -1486,6 +1579,7 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             excsum = np.zeros(nset)
         exc = vxc = rho_tot = weights = None
         t0 = log.timer_debug1(f'eval vxc on Device {device_id}', *t0)
+        tau_buf = buf if spin_density else None
         vmata = cupy.zeros((nset, nao, nao))
         vmatb = cupy.zeros((nset, nao, nao))
         vtmp_buf = cupy.empty(nao*nao)
@@ -1510,11 +1604,11 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 elif xctype == 'NLC':
                     raise NotImplementedError('NLC')
                 elif xctype == 'MGGA':
-                    va = _tau_dot(ao_mask, ao_mask, wv[i,0,4, p0:p1], out=vtmp)
+                    va = _tau_dot(ao_mask, ao_mask, wv[i,0,4, p0:p1], buf=tau_buf, out=vtmp)
                     aow_alpha = _scale_ao(ao_mask[:4], wv[i,0,:4,p0:p1], out=buf)
                     va = contract('ig,jg->ij', ao_mask[0],aow_alpha, beta=1, out=va)
                     add_sparse(vmata[i], va, idx)
-                    vb = _tau_dot(ao_mask, ao_mask, wv[i,1,4, p0:p1], out=vtmp)
+                    vb = _tau_dot(ao_mask, ao_mask, wv[i,1,4, p0:p1], buf=tau_buf, out=vtmp)
                     aow_beta = _scale_ao(ao_mask[:4], wv[i,1,:4,p0:p1], out=buf)
                     vb = contract('ig,jg->ij', ao_mask[0],aow_beta, beta=1, out=vb)
                     add_sparse(vmatb[i], vb, idx)
@@ -2341,7 +2435,8 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     nlc_coefs = ni.nlc_coeff(xc_code)
     for nlc_pars, fac in nlc_coefs:
         e, v = _vv10nlc(rho, grids.coords, grids.weights, nlc_pars, vv10_emulation_mode,
-                        symmetric=getattr(ni, '_device_wb97mv', False))
+                        symmetric=(getattr(ni, '_device_wb97mv', False) or
+                                   getattr(ni, '_spin_density', False)))
         exc += e * fac
         vxc += v * fac
     t1 = log.timer_debug1('eval vv on grids', *t1)
@@ -2483,6 +2578,11 @@ def eval_xc_eff(ni, xc_code, rho, deriv=1, omega=None, xctype=None,
             spin = 1
         else:
             spin = 0
+    if (spin == 1 and deriv == 1 and xctype == 'MGGA' and rho.ndim == 3
+            and rho.shape[:2] == (2, 5) and rho.dtype == np.float64):
+        kernels = _spin_wb97mv_kernels(ni, xc_code, omega)
+        if kernels is not None:
+            return _eval_wb97mv_spin(ni, kernels, rho, xc_code, omega)
     if (spin == 0 and deriv == 1 and xctype == 'MGGA' and rho.ndim == 2
             and rho.shape[0] == 5 and rho.dtype == np.float64):
         wb97mv = _device_wb97mv(ni, xc_code, omega)

@@ -87,7 +87,8 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
     for _attr in ('_jk_buf_by_dev', '_stf32_lo_by_dev', '_sfp16_rhok_by_dev', '_occ_rik_buf_by_dev'):
         if hasattr(dfobj, _attr):
             setattr(dfobj, _attr, None)
-    precise = getattr(dfobj, '_full_precision_gradient', False)
+    precise = (getattr(dfobj, '_full_precision_gradient', False) or
+               getattr(dfobj, '_fp64_exchange_fit', False))
     saved = getattr(dfobj, '_occupied_fit', None)
     if saved is not None:
         dfobj._occupied_fit = None
@@ -991,19 +992,27 @@ def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose
             dm_je = transpose_sum(dm_je, inplace=True)
             dm_je[:] *= .5
         cached = getattr(dfobj_j, '_inc_j_cache', None)
-        if (hermi == 1 and cached is not None and cached[1] is _j_eng
+        # The incremental fit accumulates screened changes to the density.
+        # Near convergence the resulting energy depends on the SCF history.
+        # A single direct contraction at the final density gives both the
+        # gradient fit and E_J = b.T @ M^-1 @ b / 2.
+        refine = hermi == 1 and getattr(dfobj_j, '_refine_coulomb', False)
+        if (not refine and hermi == 1 and cached is not None and cached[1] is _j_eng
                 and cached[5] is not None and cached[2].shape == dm_orig.shape
                 and bool(cp.all(dm_orig == cached[2]))):
             rhoj = cached[5]
         else:
             rhoj = _j_eng.contract_dm(dm_je, hermi=1)
             rhoj = _j_eng.auxmol.apply_CT_dot(rhoj, axis=-1)
+            direct = rhoj
             j2c_cd, tag = _cd_entry
             if tag == 'cd':
                 rhoj = solve_triangular(j2c_cd, rhoj, lower=True)
                 rhoj = solve_triangular(j2c_cd.T, rhoj, lower=False)
             else:
                 rhoj = rhoj.dot(j2c_cd).dot(j2c_cd.T)
+            if refine:
+                dfobj_j._last_grad_ej = .5 * float(rhoj.ravel().dot(direct.ravel()))
         auxvec = auxmol.C_dot_mat(rhoj)
         naux = len(auxvec)
         t0 = log.timer_debug1('contract dm (fast j_engine)', *t0)

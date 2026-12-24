@@ -134,6 +134,19 @@ class _OrbitalStep:
             parts.append((2 * (residual @ z.T) * scale).ravel())
         return np.concatenate(parts)
 
+    def trial_density(self, vector):
+        """Tag the two trial projectors with the factors that formed them."""
+        dm = cp.asarray(self.project(vector))
+        # Spin channels share the last dimension. Give padded columns zero
+        # occupation, including a completely empty minority spin channel.
+        n = max(a.shape[1] for *_, a in self.trial)
+        coeff = np.zeros((2, dm.shape[1], n))
+        occ = np.zeros((2, n))
+        for s, (*_, a) in enumerate(self.trial):
+            coeff[s, :, :a.shape[1]] = a
+            occ[s, :a.shape[1]] = 1.
+        return tag_array(dm, mo_coeff=cp.asarray(coeff), mo_occ=cp.asarray(occ))
+
 
 def spin_restart(mf, coeff, energy):
     """Find a lower-energy seed for a stalled open-shell DIIS iteration.
@@ -152,7 +165,7 @@ def spin_restart(mf, coeff, energy):
 
     def evaluate(vector):
         nonlocal best, seed, count
-        dm = cp.asarray(step.project(vector))
+        dm = step.trial_density(vector)
         veff = mf.get_veff(mf.mol, dm)
         e = float(mf.energy_tot(dm=dm, h1e=h, vhf=veff))
         if e < best:
@@ -383,6 +396,13 @@ class GridCorrection:
         self.delta = None
         self.fine_reference = None
 
+    @staticmethod
+    def difference(dm, fine, coarse):
+        n, e, v = fine
+        nc, ec, vc = coarse
+        dv = v - vc
+        return n - nc, e - ec - float(cp.sum(dm * dv)), dv
+
     def __call__(self, mol, grids, xc, dm, *args, **kwargs):
         step = self.state['fine_steps']
         if grids is not self.fine or step < 1:
@@ -397,15 +417,20 @@ class GridCorrection:
             if occupied is not None:
                 self.fine_reference = occupied.reference
             nc, ec, vc = self.integrate(mol, self.coarse, xc, dm, *args, **kwargs)
-            dv = v - vc
-            self.delta = n - nc, e - ec - float(cp.sum(dm * dv)), dv
+            self.delta = self.difference(dm, (n, e, v), (nc, ec, vc))
             return n, e, v
-        if step > self.last or self.delta is None or self.state['last_gradient'] < .004:
+        threshold = .009 if self.state.get('respond') else .004
+        if step > self.last or self.delta is None or self.state['last_gradient'] < threshold:
             if occupied is not None and self.fine_reference is not None:
                 occupied.reference = self.fine_reference
             self.fine_reference = None
             self.delta = None
-            return self.integrate(mol, grids, xc, dm, *args, **kwargs)
+            result = self.integrate(mol, grids, xc, dm, *args, **kwargs)
+            if self.state.get('save_response'):
+                # The caller later adds the Coulomb term in place.
+                n, e, v = result
+                self.state['fine_xc'] = n, e, v.copy()
+            return result
         nc, ec, vc = self.integrate(mol, self.coarse, xc, dm, *args, **kwargs)
         dn, de, dv = self.delta
         self.state['predicted_step'] = step
@@ -443,8 +468,13 @@ class CoarseExchange:
 
     def __call__(self, mol, dm, *args, **kwargs):
         if self.state['fine']:
-            self.anchor = self.root = self.weight = None
-            return self.full(mol, dm, *args, **kwargs)
+            self.anchor = None
+            if not self.state.get('native'):
+                self.root = self.weight = None
+            k = self.full(mol, dm, *args, **kwargs)
+            if self.state.get('save_response') and self.root is not None:
+                self.state['fine_k'] = self.root, self.weight, k.copy()
+            return k
         step = self.state['cyc']
         if step == 1:
             # An overlap-weighted occupied-space shift in the initial
@@ -465,6 +495,31 @@ class FixedGeometry:
     def __init__(self):
         self.dm = self.mm_plan = self.coeff = None
         self.retain = False
+        self.delta = None
+
+    def set_response(self, mf, dm, coarse, state):
+        """Linearize the grid difference at the converged reference density."""
+        if 'fine_k' not in state or 'fine_xc' not in state:
+            return
+        self.root, self.weight, self.k = state.pop('fine_k')
+        self.coarse = coarse
+        value = mf._numint.nr_rks(mf.mol, coarse, mf.xc, dm)
+        self.delta = GridCorrection.difference(dm, state.pop('fine_xc'), value)
+
+    def distance(self, dm, nocc):
+        """Frobenius norm of the sines of the occupied principal angles."""
+        c = getattr(dm, 'mo_coeff', None)
+        if c is None:
+            return 0.
+        overlap = self.coeff[:, :nocc].T @ (self.s @ c[:, :nocc])
+        return max(0., nocc - float(cp.sum(overlap * overlap)))**.5
+
+    def predict_k(self, dm):
+        # Reconstruct the screened response in the same Lowdin basis as
+        # the reference. A modest extrapolation accelerates the first step.
+        r = self.root
+        update = r @ (dm - self.dm) @ r
+        return self.k + 1.25 * r @ (self.weight * update) @ r
 
     def set_reference(self, mf, dm, veff, nlc):
         from gpu4pyscf.lib.cupy_helper import tag_array

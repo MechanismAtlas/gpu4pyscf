@@ -13,6 +13,19 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_long_spin_grid_sums(self):
+        for dtype in (np.float32, np.float64):
+            for length in (1025, 1 << 22, (1 << 22) + 1):
+                values = cp.ones((2, 1, length), dtype=dtype)
+                values[1].fill(2.)
+                values[:, :, -1] = -32.
+                expected = np.array([length-33, 2*length-34], dtype=dtype)
+                for shape in ((2, length), (2, 1, length)):
+                    sums = numint._sum_grid_rows(values.reshape(shape))
+                    self.assertEqual(sums.shape, shape[:-1])
+                    self.assertEqual(sums.dtype, dtype)
+                    np.testing.assert_array_equal(cp.asnumpy(sums).ravel(), expected)
+
     def test_spin_gradient_workspace(self):
         from gpu4pyscf.df.grad.uhf import _gradient_blocks
         from gpu4pyscf.lib.cupy_helper import contract
@@ -742,6 +755,65 @@ class DeviceKernels(unittest.TestCase):
             actual += (.5 * a[k] + da[k]) @ b[k].T
             ref += .5 * (ao[k] * w[4]) @ ao[k].T
         np.testing.assert_allclose(actual + actual.T, ref + ref.T, rtol=2e-5, atol=2e-3)
+
+    def test_projected_spin_gradients(self):
+        """Two distinct spin projectors against full AO gradients on the same grid."""
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid
+        from gpu4pyscf.grad import rks, uks
+        from gpu4pyscf.lib.cupy_helper import tag_array
+
+        mol = gto.M(atom='O 0 0 0; H 1 0 0', spin=1, basis='def2-tzvpd', verbose=0)
+        grids = gen_grid.Grids(mol)
+        grids.level = 1
+        grids.build()
+        rng = np.random.default_rng(1827)
+        n = mol.nao
+        s = np.linalg.cholesky(mol.intor_symmetric('int1e_ovlp'))
+        q = np.linalg.qr(rng.normal(size=(2, n, n)))[0]
+        c = np.linalg.solve(s.T, q)
+        occ = (np.arange(n) < np.asarray(mol.nelec)[:, None]).astype(np.float64)
+        dm = tag_array(cp.asarray((c * occ[:, None]) @ c.transpose(0, 2, 1)),
+                       mo_coeff=cp.asarray(c), mo_occ=cp.asarray(occ))
+        ni = numint.NumInt()
+        args = mol, grids, 'wb97m-v', dm
+        self.assertIsNone(uks._occupied_gradient(ni, *args))
+        ref = uks.get_exc(ni, *args)[1]
+        ref_nlc = rks.get_nlc_exc(ni, *args)[1]
+        ni._spin_wb97mv = True
+        projected = uks._occupied_gradient(ni, *args)
+        self.assertIsNotNone(projected)
+        np.testing.assert_allclose(projected[1], ref, rtol=2e-9, atol=2e-9)
+        nlc = rks.get_nlc_exc(ni, *args)[1]
+        np.testing.assert_allclose(nlc, ref_nlc, rtol=2e-9, atol=2e-10)
+
+    def test_spin_wb97mv(self):
+        ni = numint.NumInt()
+        self.assertIsNone(numint._spin_wb97mv_kernels(ni, 'wb97m-v', None))
+        ni._spin_wb97mv = True
+        self.assertIsNone(numint._spin_wb97mv_kernels(ni, 'wb97m-v', .2))
+        self.assertIsNone(numint._spin_wb97mv_kernels(ni, 'wb97x', .3))
+        self.assertIsNotNone(numint._spin_wb97mv_kernels(ni, 'wb97m-v', None))
+        rng = np.random.default_rng(477)
+        n = 16385
+        rho = np.empty((2, 5, n))
+        for spin in rho:
+            d = 10.**rng.uniform(-13., 4., n)
+            spin[0] = d
+            spin[1:4] = rng.normal(size=(3, n)) * d**(4/3)
+            spin[4] = d**(5/3) * 10.**rng.uniform(-4., 6., n)
+        # Both device and Libxc points, plus an entirely polarized block,
+        # an all-device block, and a single fallback point.
+        rho[0, 0, :5] = [-1.e-15, 0., 1.e-13, 2.e-10, 1.e-5]
+        rho[1, 0, :5] = [1., 0., 1.e-14, .1, .1]
+        polarized = rho[:, :, :37].copy()
+        polarized[1] = 0.
+        for block in (rho, polarized, np.ones((2, 5, 128)), polarized[:, :, :1]):
+            e, v = cpu_numint.NumInt().eval_xc_eff('wb97m-v', block, deriv=1, spin=1)[:2]
+            exc, vxc = ni.eval_xc_eff('wb97m-v', cp.asarray(block), deriv=1, spin=1)[:2]
+            self.assertEqual(vxc.shape, block.shape)
+            np.testing.assert_allclose(exc.get(), e.ravel(), atol=2e-11, rtol=2e-11)
+            np.testing.assert_allclose(vxc.get(), v, atol=1e-8, rtol=1e-8)
 
     def test_wb97mv(self):
         rng = np.random.default_rng(13)

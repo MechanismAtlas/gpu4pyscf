@@ -213,7 +213,7 @@ def _gradient_blocks(available, naux, npair, nao, nocc, sycl):
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         auxbasis_response=True, verbose=None,
                         omega=None, lr_factor=None, sr_factor=None,
-                        dfobj_cache=None, dm_tol=None):
+                        dfobj_cache=None, dm_tol=None, dfobj_j=None):
     '''
     Computes the first-order derivatives of the energy contributions from
     J and K terms per atom.
@@ -225,7 +225,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         from gpu4pyscf.df.grad.rhf import _j_energy_per_atom
         assert omega is None or omega == 0
         return _j_energy_per_atom(int3c2e_opt, dm[0]+dm[1], hermi,
-                                  auxbasis_response, verbose) * j_factor
+                                  auxbasis_response, verbose, dfobj_j=dfobj_j) * j_factor
 
     if j_factor != 0 and (omega is not None and omega != 0):
         raise RuntimeError(
@@ -509,13 +509,21 @@ class Gradients(uhf_grad.Gradients):
             if df_cache is None and k_factor != 0:
                 mf.with_df.reset() # Release GPU memory only when no cache will be reused
         grad_cutoff = getattr(mf.with_df, 'int3c2e_cutoff', 1e-14)
-        with mol.with_range_coulomb(omega), auxmol.with_range_coulomb(omega):
-            sorted_mol = SortedMole.from_mol(mol, decontract=True)
-            int3c2e_opt = Int3c2eOpt(sorted_mol, auxmol).build(cutoff=grad_cutoff)
+        # The Coulomb gradient uses the spin sum. Share the full-Coulomb
+        # pair list with the mixed exchange derivative as in restricted DF.
+        fixed = getattr(mf.with_df, '_fixed_geometry', False)
+        int3c2e_opt = None
+        if fixed and (not omega or (lr_factor is not None and lr_factor > 0)):
+            int3c2e_opt = mf.with_df._fixed_geometry_intopt(mol, auxmol, grad_cutoff)
+        if int3c2e_opt is None:
+            with mol.with_range_coulomb(omega), auxmol.with_range_coulomb(omega):
+                sorted_mol = SortedMole.from_mol(mol, decontract=True)
+                int3c2e_opt = Int3c2eOpt(sorted_mol, auxmol).build(cutoff=grad_cutoff)
         return _jk_energy_per_atom(
             int3c2e_opt, dm, j_factor, k_factor, hermi=hermi,
             auxbasis_response=self.auxbasis_response, verbose=verbose,
             omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
+            dfobj_j=mf.with_df if fixed and k_factor == 0 else None,
             dfobj_cache=df_cache, dm_tol=getattr(self, '_kgrad_dm_tol', None))
 
 Grad = Gradients

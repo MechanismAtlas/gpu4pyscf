@@ -20,9 +20,9 @@ import numpy as np
 from pyscf import df, gto
 from pyscf.qmmm import mm_mole
 
-from gpu4pyscf.dft import rks
+from gpu4pyscf.dft import rks, uks
 from gpu4pyscf.dft._omol25_scf import (
-    CoarseExchange, GridCorrection, OccupiedSolver, _occupied_eig)
+    CoarseExchange, GridCorrection, OccupiedSolver, _OrbitalStep, _occupied_eig)
 from gpu4pyscf.dft.omol25 import evaluate_omol25, evaluate_omol25_counterfactuals
 from gpu4pyscf.qmmm import itrf
 
@@ -33,6 +33,77 @@ def water():
 
 
 class OccupiedSpace(unittest.TestCase):
+    def test_singlet_rotation(self):
+        from gpu4pyscf.dft.omol25 import _singlet_guess
+
+        c = cp.asarray(np.stack([np.eye(6)] * 2))
+        diagonalize = lambda: (None, c.copy())
+        eig = _singlet_guess(diagonalize, 3)
+        _, rotated = eig()
+        expected = cp.asnumpy(c).copy()
+        angle = np.deg2rad(20.)
+        expected[1, 2:4, 2:4] = [[np.cos(angle), -np.sin(angle)],
+                                  [np.sin(angle), np.cos(angle)]]
+        np.testing.assert_allclose(cp.asnumpy(rotated), expected, atol=1.e-14)
+        np.testing.assert_array_equal(cp.asnumpy(eig()[1]), cp.asnumpy(c))
+        for n in (0, 6):
+            with self.assertRaises(ValueError):
+                _singlet_guess(diagonalize, n)()
+
+    @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL')
+    def test_broken_symmetry_singlet(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 2.5', basis='def2-tzvpd', verbose=0)
+        with self.assertRaises(TypeError):
+            evaluate_omol25(mol, unrestricted_singlet='yes')
+        with self.assertRaises(ValueError):
+            evaluate_omol25(SimpleNamespace(spin=2), unrestricted_singlet=True)
+        a, b = evaluate_omol25_counterfactuals(
+            mol, [None, None], unrestricted_singlet=True, return_dm=True)
+        self.assertTrue(a['converged'] and b['converged'])
+        s = mol.intor_symmetric('int1e_ovlp')
+        alpha, beta = a['dm'] @ s
+        self.assertAlmostEqual(alpha.trace(), 1., places=6)
+        self.assertAlmostEqual(beta.trace(), 1., places=6)
+        self.assertLess(np.trace(alpha @ beta), .2)
+        warm = evaluate_omol25(mol, unrestricted_singlet=True, dm0=a['dm'])
+        self.assertTrue(warm['converged'])
+        for other in (warm, b):
+            self.assertAlmostEqual(a['energy'], other['energy'], delta=1.e-6)
+            np.testing.assert_allclose(a['grad_qm'], other['grad_qm'], atol=3.e-5)
+
+    def test_spin_projectors(self):
+        from gpu4pyscf.df.df_jk import factorize_dm
+        rng = np.random.default_rng(51)
+        coeff = np.array([np.linalg.qr(rng.normal(size=(10, 9)))[0] for _ in range(2)])
+        for counts in ((4, 3), (2, 0)):
+            trial = _OrbitalStep(coeff, np.tile(np.arange(9.), (2, 1)), counts)
+            dm = trial.trial_density(rng.normal(size=trial.size))
+            a, right = factorize_dm(dm, hermi=1)
+            self.assertIsNone(right)
+            self.assertEqual(a.shape, (2, 10, max(counts)))
+            for s, n in enumerate(counts):
+                d, x = cp.asnumpy(dm[s]), cp.asnumpy(a[s])
+                np.testing.assert_allclose(x @ x.T, d, atol=1.e-13)
+                np.testing.assert_allclose(d @ d, d, atol=1.e-13)
+                self.assertAlmostEqual(np.trace(d), n)
+
+    @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL')
+    def test_spin_grid_blocks(self):
+        mol = gto.M(atom='O 0 0 0; H 0 0 .97', spin=1, basis='def2-tzvpd', verbose=0)
+        mf = uks.UKS(mol, xc='wb97m-v')
+        mf.grids.level = 3
+        mf.grids.build()
+        n = mol.nao
+        x = np.linalg.inv(np.linalg.cholesky(mol.intor_symmetric('int1e_ovlp'))).T
+        trial = _OrbitalStep([x, x], [np.arange(n)] * 2, mol.nelec)
+        dm = trial.trial_density(np.random.default_rng(34).normal(size=trial.size))
+        ni = mf._numint
+        reference = ni.nr_uks(mol, mf.grids, mf.xc, dm)
+        ni._spin_density = True
+        actual = ni.nr_uks(mol, mf.grids, mf.xc, dm)
+        for a, b in zip(actual, reference):
+            np.testing.assert_allclose(cp.asnumpy(a), cp.asnumpy(b), rtol=1.e-10, atol=1.e-10)
+
     def test_grid_correction(self):
         coarse, fine = object(), object()
         state = dict(fine_steps=0, predicted_step=0, last_gradient=1.)
@@ -151,6 +222,116 @@ class OccupiedSpace(unittest.TestCase):
 
 
 class FixedGeometry(unittest.TestCase):
+    @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL')
+    def test_doublet_initial_densities(self):
+        from unittest.mock import patch
+        from gpu4pyscf.scf import uhf
+
+        mol = gto.M(atom='O 0 0 0; H 0 0 .968', spin=1, basis='def2-tzvpd', verbose=0)
+        attempts = []
+        original = uhf.UHF.get_init_guess
+
+        def record(mf, mol=None, key='minao', **kw):
+            attempts.append(key)
+            return original(mf, mol, key, **kw)
+
+        with patch.object(uhf.UHF, 'get_init_guess', record):
+            result = evaluate_omol25(mol, max_cycle=50)
+            self.assertEqual(attempts, ['atom', 'minao'])
+            self.assertTrue(result['converged'])
+            self.assertGreater(result['cycles'], 8)
+            self.assertLessEqual(result['cycles'], 50)
+            attempts.clear()
+            single = evaluate_omol25(mol, max_cycle=35, level_shift=.05)
+            self.assertEqual(attempts, ['minao'])
+            self.assertLessEqual(single['cycles'], 35)
+            self.assertTrue(single['converged'])
+            self.assertAlmostEqual(result['energy'], single['energy'], delta=5.e-6)
+            np.testing.assert_allclose(result['grad_qm'], single['grad_qm'], atol=4.e-5)
+
+    def test_occupied_distance(self):
+        from gpu4pyscf.dft._omol25_scf import FixedGeometry as Workspace
+
+        rng = np.random.default_rng(4492)
+        n, k = 32, 7
+        state = Workspace()
+        x = rng.normal(size=(n, n))
+        s = x @ x.T + np.eye(n)
+        c = np.linalg.inv(np.linalg.cholesky(s).T)
+        state.s = cp.asarray(s)
+        state.coeff = cp.asarray(c)
+        rotate = np.linalg.qr(rng.normal(size=(k, k)))[0]
+        for theta in (0., .05, .3, 1.):
+            d = c[:, :k].copy()
+            d[:, -1] = np.cos(theta) * c[:, k-1] + np.sin(theta) * c[:, k]
+            dm = SimpleNamespace(mo_coeff=cp.asarray(d @ rotate))
+            self.assertAlmostEqual(state.distance(dm, k), np.sin(theta), delta=2.e-7)
+        self.assertEqual(state.distance(object(), k), 0.)
+
+    def test_exchange_response(self):
+        from gpu4pyscf.dft._omol25_scf import FixedGeometry as Workspace
+
+        state = Workspace()
+        state.k = cp.eye(3)
+        state.root = cp.diag(cp.asarray([1., 2., 3.]))
+        state.weight = cp.ones((3, 3)) * .2
+        state.dm = cp.eye(3)
+        delta = cp.ones((3, 3)) * .01
+        np.testing.assert_allclose(state.predict_k(state.dm).get(), np.eye(3))
+        plus = state.predict_k(state.dm + delta)
+        minus = state.predict_k(state.dm - delta)
+        np.testing.assert_allclose((plus + minus).get(), 2 * np.eye(3), atol=1.e-14)
+        np.testing.assert_allclose(plus.get(), plus.T.get(), atol=1.e-14)
+        self.assertAlmostEqual(float(plus[2, 2]), 1.2025)
+
+
+    def test_first_build_is_exchange(self):
+        mf = rks.RKS(water(), xc='wb97m-v').density_fit(auxbasis='def2-universal-jkfit')
+        obj = mf.with_df
+        obj._fixed_geometry = True
+        obj._exchange_cutoff = 5.e-7
+        obj.cderi_dtype = np.int16
+        with obj.range_coulomb(.3, 1., .15) as rsh:
+            self.assertIs(rsh.auxmol, obj.auxmol)
+            self.assertEqual(rsh.auxmol.omega, .3)
+            self.assertEqual(rsh.int3c2e_cutoff, obj._exchange_cutoff)
+        self.assertEqual(obj.auxmol.omega, 0.)
+        self.assertEqual(obj.mol.omega, 0.)
+
+    def test_direct_coulomb_energy(self):
+        mol = water()
+        mf = rks.RKS(mol, xc='wb97m-v').density_fit(auxbasis='def2-universal-jkfit')
+        obj = mf.with_df
+        obj._fixed_geometry = obj._refine_coulomb = True
+        obj.int3c2e_cutoff = 1.e-12
+        dm = cp.asarray(mf.get_init_guess(key='minao'))
+        vj = mf.get_j(mol, dm, 1)
+        expected = .5 * float(cp.sum(dm * vj))
+        grad = mf.nuc_grad_method()
+        grad.jk_energy_per_atom(dm, j_factor=1, k_factor=0, hermi=1)
+        self.assertAlmostEqual(obj._last_grad_ej, expected, places=8)
+
+    def test_spin_coulomb_gradient(self):
+        mol = gto.M(atom='O 0 0 0; H 0 0 .968', basis='def2-tzvpd', spin=1, verbose=0)
+        aux = 'def2-universal-jkfit'
+        mf = uks.UKS(mol, xc='wb97m-v').density_fit(auxbasis=aux)
+        obj = mf.with_df
+        obj._fixed_geometry = obj._refine_coulomb = True
+        obj.int3c2e_cutoff = 1.e-12
+        dm = cp.asarray(mf.get_init_guess(key='minao'))
+        # The Coulomb term depends on the total density, including the
+        # cross term between unequal alpha and beta occupations.
+        total = dm[0] + dm[1]
+        vj = mf.get_j(mol, total, 1)
+        expected = .5 * float(cp.sum(total * vj))
+        grad = mf.nuc_grad_method()
+        args = dict(j_factor=1, k_factor=0, hermi=1)
+        original = uks.UKS(mol, xc='wb97m-v').density_fit(auxbasis=aux)
+        ref = original.nuc_grad_method().jk_energy_per_atom(dm, **args)
+        actual = grad.jk_energy_per_atom(dm, **args)
+        np.testing.assert_allclose(actual, ref, atol=2.e-8, rtol=2.e-8)
+        self.assertAlmostEqual(obj._last_grad_ej, expected, places=8)
+
     def test_signed_point_charges(self):
         mol = water()
         rng = np.random.default_rng(11)

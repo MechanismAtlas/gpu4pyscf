@@ -235,8 +235,77 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         log.timer_debug1('uks gradient of vxc', *t0)
     return exc1
 
+def _occupied_gradient(ni, mol, grids, xc_code, dms):
+    """Project both spin gradients through their occupied orbitals on one tile."""
+    if (num_devices != 1 or not getattr(ni, '_spin_wb97mv', False)
+            or getattr(dms, 'ndim', None) != 3 or dms.shape[0] != 2
+            or not hasattr(dms, 'mo_coeff') or not hasattr(dms, 'mo_occ')
+            or not isinstance(xc_code, str) or xc_code.lower() != 'wb97m-v'
+            or not getattr(cupy, '__gpu4pyscf_cupy_facade__', False)):
+        return
+    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+    if (not hasattr(libdpnp_helper, 'sycl_projected_xc_gradient')
+            or not hasattr(libdpnp_helper, 'mgga_occupied_weights')
+            or ni._xc_type(xc_code) != 'MGGA'):
+        return
+    if getattr(ni, 'gdftopt', None) is None:
+        ni.build(mol, grids.coords)
+    opt = ni.gdftopt
+    sorted_mol = opt._sorted_mol
+    nao = sorted_mol.nao
+    occ = cupy.asarray(dms.mo_occ)
+    coeff = opt.sort_orbitals(cupy.asarray(dms.mo_coeff), axis=[1])
+    channels = []
+    for s in (0, 1):
+        positive = occ[s] > 0
+        c = cupy.ascontiguousarray(coeff[s][:, positive] * cupy.sqrt(occ[s][positive]))
+        k = c.shape[1]
+        if not k or c.dtype != cupy.float64:
+            return
+        channels.append((c, cupy.empty_like(c), cupy.empty(4*k*MIN_BLK_SIZE)))
+    mkl = cupy.cuda.cublas._onemkl()
+    kmax = max(a.shape[1] for a, _, _ in channels)
+    weights = cupy.empty(4*kmax*MIN_BLK_SIZE)
+    buf = cupy.empty(4*nao*MIN_BLK_SIZE)
+    out = cupy.empty(nao*3)
+    rho_buf = cupy.empty(10*MIN_BLK_SIZE)
+    ao_grad = cupy.zeros((nao, 3))
+    for ao, idx, w, _ in ni.block_loop(sorted_mol, grids, nao, 2, None):
+        n, ng = len(idx), len(w)
+        if n == 0:
+            continue
+        ao = cupy.ascontiguousarray(ao)
+        rho = ndarray((2, 5, ng), buffer=rho_buf)
+        blocks = []
+        for s, (c, active, orbitals) in enumerate(channels):
+            k = c.shape[1]
+            # Keep both spin channels until the coupled XC functional has
+            # been evaluated. Each buffer holds one contiguous (4, k, ng) block.
+            mask = cupy.take(c, idx, axis=0, out=active[:n])
+            phi = ndarray((4, k, ng), buffer=orbitals)
+            for i in range(4):
+                mkl.onemkl_dgemm(0, 1, ng, k, n, 1.,
+                                 int(ao.data.ptr) + 8*i*n*ng, ng,
+                                 int(mask.data.ptr), k, 0.,
+                                 int(phi.data.ptr) + 8*i*k*ng, ng)
+            numint._contract_rho_mgga(phi, phi, rho=rho[s])
+            blocks.append((mask, phi))
+        vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype='MGGA', spin=1)[1]
+        wv = cupy.multiply(w, vxc, out=vxc)
+        wv[:, 0] *= .5
+        wv[:, 4] *= .5
+        for s, (mask, phi) in enumerate(blocks):
+            ao_grad[idx] += rks_grad._projected_xc_gradient(
+                ao, mask, phi, wv[s], weights, buf, out, mkl)
+    return None, -rks_grad._reduce_to_atom(sorted_mol, ao_grad)
+
+
+
 def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             max_memory=2000, verbose=None):
+    result = _occupied_gradient(ni, mol, grids, xc_code, dms)
+    if result is not None:
+        return result
     opt = getattr(ni, 'gdftopt', None)
     if opt is None:
         ni.build(mol, grids.coords)

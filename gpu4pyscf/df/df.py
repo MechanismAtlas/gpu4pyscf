@@ -589,6 +589,9 @@ class DF(lib.StreamObject):
                 # Build the conservative full-Coulomb bounds before changing
                 # omega. Share just this list with the K gradient, leaving
                 # the independently screened FP64 Coulomb integrals untouched.
+                if self.auxmol is None:
+                    # Exchange can be requested before the first J build.
+                    self.auxmol = rsh_df.auxmol = addons.make_auxmol(self.mol, self.auxbasis)
                 rsh_df.int3c2e_cutoff = cutoff
                 rsh_df.build(build_cderi=False)
             self._rsh_df[key] = rsh_df
