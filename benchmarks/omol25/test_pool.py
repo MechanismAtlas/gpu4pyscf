@@ -7,7 +7,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import labels
 import pool
@@ -100,6 +100,61 @@ class Dispatch(unittest.TestCase):
                         r['start'] <= other['start'] < r['end']):
                     self.assertEqual(r['limit'], other['limit'])
                     self.assertNotEqual(r['worker'], other['worker'])
+
+    def test_advance_while_another_tile_is_busy(self):
+        # Hold one response while the other tile drains two windows.
+        released = []
+
+        class Ready:
+            def send(self, g):
+                self.request = g
+
+            def recv(self):
+                g = self.request
+                if g == 'release':
+                    released.append(self)
+                    return 'released'
+                return dict(id=g['id'], method='default', converged=False,
+                            geometry_sha256=labels.fingerprint(g))
+
+        slow, fast = Ready(), Ready()
+
+        def finish(req, timeout):
+            return [fast if fast in req else slow]
+
+        rows = [record(i, 64) for i in range(5)]
+        windows = [pool.plan(rows[:2], 1), pool.plan(rows[2:4], 1), pool.plan(rows[4:], 1)]
+        with patch.object(pool, 'wait', side_effect=finish):
+            out = list(pool.dispatch(windows, [[slow], [fast]], 0.))
+        self.assertEqual([t['id'] for t in out], ['1', '2', '3', '4', '0'])
+        self.assertEqual([t['tile'] for t in out], [1, 1, 1, 1, 0])
+        self.assertEqual(released, [fast, slow])
+
+    def test_reject_invalid_first_window_before_start(self):
+        for line in ('', json.dumps(dict(record(0), energy_eV=1.))):
+            self.args.inputs.write_text(line)
+            with self.assertRaises(ValueError):
+                pool.run(self.args, worker=simulate)
+            self.assertFalse(self.args.output.exists())
+
+    def test_fill_tile_across_small_windows(self):
+        # Each window contains only one record. A tile can still use
+        # both workers when the memory class stays the same.
+        windows = [pool.plan([record(i, 4)], 2) for i in range(2)]
+        pipes = [[Mock(), Mock()]]
+        with patch.object(pool, 'wait', return_value=[]):
+            with self.assertRaises(TimeoutError):
+                list(pool.dispatch(windows, pipes, 0.))
+        for i, pipe in enumerate(pipes[0]):
+            self.assertEqual(pipe.send.call_args.args[0]['id'], str(i))
+
+    def test_duplicate_across_windows(self):
+        self.args.tiles = self.args.workers = self.args.window = 1
+        row = json.dumps(record(11)) + '\n'
+        self.args.inputs.write_text(row + row)
+        with self.assertRaisesRegex(ValueError, 'repeated id'):
+            pool.run(self.args, worker=simulate)
+        self.assertFalse((self.args.output / 'summary.json').exists())
 
     def test_corrupt_result_aborts(self):
         self.args.tiles = self.args.workers = 1

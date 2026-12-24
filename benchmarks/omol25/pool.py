@@ -101,25 +101,43 @@ def perform(pipe, tile, limit):
         pipe.send(result)
 
 
-def dispatch(levels, pipes, timeout):
-    """Route one input window without mixing memory classes on one tile."""
+def dispatch(windows, pipes, timeout):
+    """Keep tiles busy across windows, draining each tile before a class change."""
     from labels import values
     # Every active worker owns exactly one outstanding request. A tile
     # can advance independently once all its workers release their arrays.
     requests = {}
     running = Counter()
+    levels = {}
+    waiting = 0
+    windows = iter(windows)
+
+    def refill():
+        # Advance after the last input is assigned. Results in flight
+        # still carry their original geometry and memory class.
+        nonlocal levels, waiting
+        if not waiting:
+            levels = next(windows, {})
+            waiting = sum(len(queue) for queue in levels.values())
 
     def send(tile, rank, k, g):
+        nonlocal waiting
+        if g != 'release':
+            waiting -= 1
         p = pipes[tile][rank]
         p.send(g)
         requests[p] = tile, rank, k, g
         running[tile] += 1
 
     def advance(tile):
+        refill()
         for k, queue in levels.items():
             if queue:
-                for rank in range(min(k, len(queue))):
-                    send(tile, rank, k, queue.pop()[2])
+                for rank in range(k):
+                    refill()
+                    if not levels.get(k):
+                        break
+                    send(tile, rank, k, levels[k].pop()[2])
                 break
 
     for tile in range(len(pipes)):
@@ -147,7 +165,8 @@ def dispatch(levels, pipes, timeout):
             values(g, item)  # Check exact geometry identity and finite values.
             item.update(tile=tile, worker=rank, limit=k)
             yield item
-            if levels[k]:
+            refill()
+            if levels.get(k):
                 send(tile, rank, k, levels[k].pop()[2])
             elif not running[tile]:
                 for other in range(k):
@@ -158,7 +177,17 @@ def run(args, worker=perform):
     start = time.perf_counter()
     from labels import emit, records
     rows = records([args.inputs])
-    levels = plan(islice(rows, args.window), args.workers)
+    expected = 0
+
+    def windows(levels):
+        nonlocal expected
+        while levels:
+            expected += sum(map(len, levels.values()))
+            yield levels
+            levels = plan(islice(rows, args.window), args.workers)
+
+    # Validate the first window before creating files or spawning workers.
+    batches = windows(plan(islice(rows, args.window), args.workers))
     args.output.mkdir()
     ctx = mp.get_context('spawn')
     limits = Counter()
@@ -182,18 +211,14 @@ def run(args, worker=perform):
                 if not p.poll(600) or p.recv() != 'ready':
                     raise RuntimeError('Worker startup failed')
         with (args.output / 'predictions.jsonl').open('x') as fp:
-            while levels:
-                expected = sum(map(len, levels.values()))
-                for item in dispatch(levels, pipes, 3600):
-                    expected -= 1
-                    passed += int(item['converged'])
-                    limits[item['limit']] += 1
-                    first = min(first, item['start'])
-                    last = max(last, item['end'])
-                    emit(fp, item)
-                if expected:
-                    raise ValueError('Incomplete input window')
-                levels = plan(islice(rows, args.window), args.workers)
+            for item in dispatch(batches, pipes, 3600):
+                passed += int(item['converged'])
+                limits[item['limit']] += 1
+                first = min(first, item['start'])
+                last = max(last, item['end'])
+                emit(fp, item)
+            if expected != sum(limits.values()):
+                raise ValueError('Incomplete input')
         for group in pipes:
             for p in group:
                 p.send(None)

@@ -191,9 +191,12 @@ its tile. These bounds cannot guarantee that an arbitrary molecule fits
 in memory.
 
 The parent orders each window of inputs by estimated cost within each
-packing group. A tile can move on as soon as its workers have released
-the preceding group's arrays. Each process keeps its runtime but computes
-a new SCF and gradient for every record. No worker reads target values.
+packing group. After assigning the last record, the parent can load
+another window while calculations are still running. An idle worker can
+take a new record from the same packing group immediately. Before a tile
+changes groups, all of its active workers release their arrays. Each
+process keeps its runtime but computes a new SCF and gradient for every
+record. No worker reads target values.
 The default window is 4,096 records. The input reader also keeps a set
 of IDs for the whole shard to reject duplicates.
 
@@ -232,4 +235,68 @@ for converting Hartree and Bohr. `--units cert` reproduces the constants in
 the numerical benchmarks. Internal comparisons always use the certification
 constants. Record the units used before comparing the absolute energies.
 
-Run the offline tests with `python -m unittest discover -s benchmarks/omol25 -p test_labels.py`.
+### Verify orbital and core-potential definitions
+
+The [OMol25 calculation inputs](https://github.com/facebookresearch/fairchem/blob/main/packages/fairchem-data/fairchem-data-omol/src/fairchem/data/omol/orca/calc.py)
+specify an external [def2-TZVPD basis file](https://github.com/facebookresearch/fairchem/blob/main/packages/fairchem-data/fairchem-data-omol/src/fairchem/data/omol/orca/basis/def2-tzvpd.bas).
+Given a local copy, compare the installed PySCF definitions for the
+elements in a shard before running it. The following example checks H,
+C, N, O, Fe and I. Omit `--elements` to check all 86 entries.
+
+```bash
+python benchmarks/omol25/basis_check.py def2-tzvpd.bas --elements 1 6 7 8 26 53
+```
+
+The audit verifies the original file digest and compares the spherical
+orbital spaces by taking singular values of the orthonormalized cross
+overlap. A change in the span can leave the number of orbitals unchanged.
+The screen requires matching dimensions and a smallest singular value
+within 1e-8 of unity. ECPs must agree in core size, channels and powers,
+with parameter differences below 1e-7 to accommodate printed precision.
+Missing or inconsistent entries cause a nonzero exit. No basis data is
+installed or replaced. Passing this check alone makes no assertion about
+auxiliary fits, SCF states, integration grids or the energy and forces.
+
+### Relative energies and derivative consistency
+
+The additional audit in `gate0.py` tests relative energies, Cartesian
+force statistics and the derivative of the reported energy. It works with
+the same geometry files as `labels.py`. Keep the target file off the
+workers. For a small molecular panel the following commands generate a
+geometry file, evaluate its probes on a compute node, then score the
+predictions where the targets are stored.
+
+```bash
+cd benchmarks/omol25
+python labels.py prepare targets.jsonl inputs.jsonl
+python gate0.py prepare inputs.jsonl probes.jsonl
+python pool.py probes.jsonl run --tiles 12 --workers 1
+python gate0.py score targets.jsonl run/predictions.jsonl --details checks.jsonl
+```
+
+For each geometry the default check uses one deterministic, normalized
+direction, with overall translation removed for multi-atom systems. Each
+direction adds four independent calculations at ±0.0008 and ±0.0004 Bohr.
+The central difference extrapolated to zero spacing must match **both**
+independent evaluations of the analytical derivative at the center to
+within 0.00001 Ha/Bohr. The details file includes the repeat energy
+difference and the largest derivative error per input. A sampled direction
+cannot establish a bound on every Cartesian component. For that check
+add `--cartesian` to both `gate0.py` commands (12N + 2 calculations per
+geometry for N atoms). Group inputs into manageable shards before use.
+
+The relative check requires at least one same-composition pair, all
+calculations converged, mean absolute relative energy error below
+0.15 meV/atom and maximum below 0.5 meV/atom. The force component MAE
+must be below 5 meV/Å with the 99th percentile below 15 meV/Å. These
+checks and the requested derivatives determine `gate0_pass`. The separate
+`absolute_pass` field uses the stricter per-record checks in `labels.py`.
+The command exits with a failure status if either field is false. Use
+`--fp64` on the score command for probes evaluated with
+`labels.py predict --fp64`. This scores the same diagnostics on the
+control. The engine certification and comparisons to independent FP64
+controls remain separate requirements.
+
+Run the offline checks with
+`python -m unittest discover -s benchmarks/omol25 -p 'test_*.py'` from
+the repository root.
