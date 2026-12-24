@@ -67,7 +67,9 @@ class OccupiedSpace(unittest.TestCase):
         self.assertLess(np.trace(alpha @ beta), .2)
         warm = evaluate_omol25(mol, unrestricted_singlet=True, dm0=a['dm'])
         self.assertTrue(warm['converged'])
-        for other in (warm, b):
+        fixed = evaluate_omol25(mol, unrestricted_singlet=True, level_shift=0.)
+        self.assertTrue(fixed['converged'])
+        for other in (warm, b, fixed):
             self.assertAlmostEqual(a['energy'], other['energy'], delta=1.e-6)
             np.testing.assert_allclose(a['grad_qm'], other['grad_qm'], atol=3.e-5)
 

@@ -1431,6 +1431,36 @@ def _sum_grid_rows(values):
     return cupy.sum(values, axis=-1)
 
 
+def _symmetric_mgga(ao, wv, weights, tmp, width=384):
+    """Assemble half the symmetric MGGA potential in FP64.
+
+    In each grid block W0 = 2*w0*A0 + sum_i wi*Ai, Wi = wi*A0 + wt*Ai.
+    The caller has already halved the density and tau weights. The sum of
+    A @ W.T is symmetric, so compute only rectangles covering its lower
+    triangle. The integrator adds the transpose after the grid loop.
+    """
+    from gpu4pyscf.lib.cupy_helper import hermi_triu
+
+    _, n, ng = ao.shape
+    assert ao.flags.c_contiguous and ao.dtype == np.float64
+    assert weights.size >= ao.size and tmp.shape == (n, n)
+    _mgga_occupied_weights(ao, wv, weights)
+    gemm = cupy.cuda.cublas._onemkl().onemkl_dgemm
+    a, b, t = int(ao.data.ptr), int(weights.data.ptr), int(tmp.data.ptr)
+    for end in range(n, 0, -width):
+        start = max(0, end-width)
+        # oneMKL views the row-major arrays as transposed. Write the
+        # (n-start) by (end-start) rectangle at the diagonal offset.
+        pos = t + 8*start*(n+1)
+        for j in range(4):
+            offset = 8 * (j*n + start) * ng
+            gemm(1, 0, end-start, n-start, ng, .5, b+offset, ng,
+                 a+offset, ng, float(j != 0), pos, n)
+    if n > width:
+        hermi_triu(tmp, hermi=1, inplace=True)
+    return tmp
+
+
 def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 verbose=None, with_lapl=False, device_id=0, hermi=1):
     ''' nr_uks task on one device
@@ -1580,6 +1610,14 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         exc = vxc = rho_tot = weights = None
         t0 = log.timer_debug1(f'eval vxc on Device {device_id}', *t0)
         tau_buf = buf if spin_density else None
+        symmetric = (spin_density and num_devices == 1 and
+                     getattr(libdpnp_helper, 'mgga_occupied_weights', None) is not None and
+                     32 * nao * MIN_BLK_SIZE < get_avail_mem(exclude_memory_pool=True) // 8)
+        if symmetric:
+            # Reuse the density workspace when it is large enough.
+            size = 4 * nao * MIN_BLK_SIZE
+            if tau_buf.size < size:
+                tau_buf = cupy.empty(size, dtype=np.float64)
         vmata = cupy.zeros((nset, nao, nao))
         vmatb = cupy.zeros((nset, nao, nao))
         vtmp_buf = cupy.empty(nao*nao)
@@ -1604,6 +1642,11 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 elif xctype == 'NLC':
                     raise NotImplementedError('NLC')
                 elif xctype == 'MGGA':
+                    if symmetric and nao_sub and ao_mask.flags.c_contiguous:
+                        for spin, target in enumerate((vmata[i], vmatb[i])):
+                            _symmetric_mgga(ao_mask, wv[i, spin, :, p0:p1], tau_buf, vtmp)
+                            add_sparse(target, vtmp, idx)
+                        continue
                     va = _tau_dot(ao_mask, ao_mask, wv[i,0,4, p0:p1], buf=tau_buf, out=vtmp)
                     aow_alpha = _scale_ao(ao_mask[:4], wv[i,0,:4,p0:p1], out=buf)
                     va = contract('ig,jg->ij', ao_mask[0],aow_alpha, beta=1, out=va)

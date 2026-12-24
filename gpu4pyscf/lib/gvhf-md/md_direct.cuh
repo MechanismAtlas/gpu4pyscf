@@ -24,7 +24,11 @@
 
 namespace md_direct {
 
-constexpr int max_order = 6;
+// Split the high-order kernels so their private arrays never reduce
+// occupancy in the common s and p channels. The largest supported
+// auxiliary shell is i, as in the cooperative dispatch below.
+constexpr int max_order = 8;
+constexpr int max_aux_l = 6;
 
 __device__ inline int pair_order(const RysIntEnvVars &envs, uint32_t ij)
 {
@@ -105,8 +109,10 @@ __device__ inline double hermite(const double *g, double x, double y, double z)
 
 // Only auxiliary terms of the same parity as LK survive the one-center
 // Hermite transform. They all have phase (-1)^LK.
-template<bool DM, int L, int LK, int I = 0, int K = 0>
-__device__ inline void accumulate(double *out, const double *src, const double *g,
+// Keep the two recursion depths additive. A single recursion over
+// the Cartesian product can exceed the compiler template depth.
+template<bool DM, int L, int LK, int I, int K = 0>
+__device__ inline void accumulate_row(double *out, const double *src, const double *g,
                                   double x, double y, double z)
 {
     constexpr auto i = powers(L, I);
@@ -117,9 +123,17 @@ __device__ inline void accumulate(double *out, const double *src, const double *
         else out[I] += r * (LK % 2 ? -src[K] : src[K]);
     }
     if constexpr (K+1 < nterms(LK)) {
-        accumulate<DM,L,LK,I,K+1>(out, src, g, x, y, z);
-    } else if constexpr (I+1 < nterms(L)) {
-        accumulate<DM,L,LK,I+1,0>(out, src, g, x, y, z);
+        accumulate_row<DM,L,LK,I,K+1>(out, src, g, x, y, z);
+    }
+}
+
+template<bool DM, int L, int LK, int I = 0>
+__device__ inline void accumulate(double *out, const double *src, const double *g,
+                                  double x, double y, double z)
+{
+    accumulate_row<DM,L,LK,I>(out, src, g, x, y, z);
+    if constexpr (I+1 < nterms(L)) {
+        accumulate<DM,L,LK,I+1>(out, src, g, x, y, z);
     }
 }
 
@@ -205,16 +219,22 @@ __device__ inline void auxiliary(const RysIntEnvVars &envs, const AuxArgs &args,
         if (!Grad && !valid) break;
         Pair center(envs, pairs[valid ? p : p0]);
         double sum[count] = {};
-        for (int k = k0; k < k1; ++k) {
-            const int *b = envs.bas + k*BAS_SLOTS;
-            const double *r = envs.env + b[PTR_BAS_COORD];
-            const double ak = envs.env[b[PTR_EXP]];
-            const double *a = args.aux + args.aux_loc[k-envs.nbas];
-            if constexpr (!Grad) {
-                contract<false,order,LK>(center, r, ak, PI_FAC, a, sum);
-            } else {
-                double v[count] = {};
-                contract<false,order,LK>(center, r, ak, PI_FAC, a, v);
+        const int *b = envs.bas + k0*BAS_SLOTS;
+        for (int k = k0; k < k1;) {
+            const int atom = b[ATOM_OF];
+            double v[count] = {};
+            // All primitives on one atom have the same displacement. The
+            // response is linear in the contracted Hermite vector, so sum
+            // it before differentiating and reducing over the shell pairs.
+            do {
+                const double *r = envs.env + b[PTR_BAS_COORD];
+                const double ak = envs.env[b[PTR_EXP]];
+                const double *a = args.aux + args.aux_loc[k-envs.nbas];
+                contract<false,order,LK>(center, r, ak, PI_FAC, a, Grad ? v : sum);
+                ++k;
+                b += BAS_SLOTS;
+            } while (Grad && k < k1 && b[ATOM_OF] == atom);
+            if constexpr (Grad) {
 #pragma unroll
                 for (int j = 0; j < count; ++j) sum[j] += v[j];
                 if (args.response) {
@@ -225,7 +245,7 @@ __device__ inline void auxiliary(const RysIntEnvVars &envs, const AuxArgs &args,
                     gy = sycl::reduce_over_group(group, gy, sycl::plus<double>());
                     gz = sycl::reduce_over_group(group, gz, sycl::plus<double>());
                     if (group.leader()) {
-                        double *dest = args.response + 3*(b[ATOM_OF] - envs.natm);
+                        double *dest = args.response + 3*(atom - envs.natm);
                         atomicAdd(dest, gx);
                         atomicAdd(dest+1, gy);
                         atomicAdd(dest+2, gz);
@@ -247,7 +267,7 @@ __device__ inline void auxiliary(const RysIntEnvVars &envs, const AuxArgs &args,
 template<int Min, int Max, int L = 0, int LK = 0, class F>
 __device__ inline void dispatch(int lij, int lk, const F &op)
 {
-    if constexpr (L+LK >= Min) {
+    if constexpr (L+LK >= Min && LK <= max_aux_l) {
         if (lij == L && lk == LK) {
             op(std::integral_constant<int, L>{}, std::integral_constant<int, LK>{});
             return;
@@ -269,7 +289,8 @@ __global__ static void dm_kernel(RysIntEnvVars envs, JKMatrix jk, int *sp,
     const int k = gridDim_x - blockIdx_x - 1 + envs.nbas;
     const int lij = pair_order(envs, pairs[sp[p]]);
     const int lk = envs.bas[k*BAS_SLOTS + ANG_OF];
-    dispatch<(Limit == 2 ? 0 : Limit-1),Limit>(lij, lk, [&](auto i, auto j) {
+    constexpr int first = Limit == 2 ? 0 : (Limit >= 7 ? Limit : Limit-1);
+    dispatch<first,Limit>(lij, lk, [&](auto i, auto j) {
         density<i.value,j.value>(envs, jk, sp[p], sp[p+1], k, pairs, loc, centers);
     });
 }
@@ -283,7 +304,8 @@ __global__ static void aux_kernel(RysIntEnvVars envs, AuxArgs args, int *sp,
     const int k = gridDim_y - blockIdx_y - 1;
     const int lij = pair_order(envs, pairs[sp[p]]);
     const int lk = envs.bas[ks[k]*BAS_SLOTS + ANG_OF];
-    dispatch<(Limit == 2 ? 0 : Limit-1),Limit>(lij, lk, [&](auto i, auto j) {
+    constexpr int first = Limit == 2 ? 0 : (Limit >= 7 ? Limit : Limit-1);
+    dispatch<first,Limit>(lij, lk, [&](auto i, auto j) {
         auxiliary<false,i.value,j.value>(envs, args, sp[p], sp[p+1],
                                          ks[k], ks[k+1], pairs);
     });
@@ -298,7 +320,8 @@ __global__ static void ip1_kernel(RysIntEnvVars envs, AuxArgs args, int *sp,
     const int k = gridDim_y - blockIdx_y - 1;
     const int lij = pair_order(envs, pairs[sp[p]]);
     const int lk = envs.bas[ks[k]*BAS_SLOTS + ANG_OF];
-    dispatch<Limit-2,Limit>(lij, lk, [&](auto i, auto j) {
+    constexpr int first = Limit >= 6 ? Limit : Limit-2;
+    dispatch<first,Limit>(lij, lk, [&](auto i, auto j) {
         auxiliary<true,i.value,j.value>(envs, args, sp[p], sp[p+1],
                                         ks[k], ks[k+1], pairs);
     });

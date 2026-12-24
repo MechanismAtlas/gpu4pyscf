@@ -165,7 +165,9 @@ def evaluate_omol25(
         For spin zero, use UKS with equal spin populations. Apply a 20 degree
         beta HOMO/LUMO rotation on the first diagonalization unless `dm0` is
         supplied. This is a chemical input for e.g. bond breaking. The
-        default remains restricted for spin zero.
+        default remains restricted for spin zero. For a fresh SYCL
+        singlet below 2048 AOs, start on the fine grid with a short
+        0.1 Ha level shift unless a shift is specified explicitly.
     switch_cycle : int, optional
         Latest potential evaluation at which to switch to the fine grid.
         Defaults to five on compact restricted and small unrestricted
@@ -191,18 +193,19 @@ def evaluate_omol25(
     t_tot0 = time.perf_counter()
     if not isinstance(unrestricted_singlet, (bool, np.bool_)):
         raise TypeError('unrestricted_singlet must be boolean')
-    if unrestricted_singlet:
-        if mol.spin:
-            raise ValueError('An unrestricted singlet requires mol.spin == 0')
-        if level_shift is None:
-            # A gap shift can suppress relaxation into a broken-symmetry state.
-            level_shift = 0.
+    if unrestricted_singlet and mol.spin:
+        raise ValueError('An unrestricted singlet requires mol.spin == 0')
     is_uks = (mol.spin != 0 or unrestricted_singlet)
     sycl = getattr(cp, '__gpu4pyscf_cupy_facade__', False)
     molecular = (sycl and mm_lattice is None and
                  isinstance(xc, str) and xc.lower() == 'wb97m-v')
     rks = molecular and not is_uks
     spin_refine = molecular and is_uks and mol.nao < 2048
+    singlet_start = (spin_refine and unrestricted_singlet and dm0 is None
+                     and level_shift is None)
+    if unrestricted_singlet and level_shift is None:
+        # Disable the open-shell shift and the doublet restart.
+        level_shift = 0.
     heavy = False
     if molecular:
         # Nuclear charges in the built molecule can be reduced by ECPs.
@@ -256,7 +259,8 @@ def evaluate_omol25(
     if cderi_dtype == 'auto':
         # On medium diffuse systems, storing the factors in FP32 also
         # protects the last few FP64 contractions from quantization noise.
-        eff_cderi_dtype = np.float32 if mol.nao < 1200 or compact or precise else np.int16
+        single = mol.nao < 1200 or compact or precise or spin_refine
+        eff_cderi_dtype = np.float32 if single else np.int16
     else:
         eff_cderi_dtype = cderi_dtype
     if small:
@@ -266,7 +270,9 @@ def evaluate_omol25(
     if cderi_compute_dtype is not None:
         mf.with_df.cderi_compute_dtype = np.float64 if small else cderi_compute_dtype
     mf.small_rho_cutoff = 0
-    if level_shift is None:
+    if singlet_start:
+        eff_level_shift = .1
+    elif level_shift is None:
         eff_level_shift = .4 if spin_refine else (.2 if is_uks else 0.)
     else:
         eff_level_shift = float(level_shift)
@@ -354,7 +360,8 @@ def evaluate_omol25(
         grids_fine.level = fine_grid_level
         grids_fine.build()
 
-    use_coarse = (dm0 is None and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
+    use_coarse = (not singlet_start and dm0 is None and coarse_grid_level is not None
+                  and coarse_grid_level < fine_grid_level)
     if use_coarse:
         grids_coarse = gen_grid.Grids(mol)
         grids_coarse.level = coarse_grid_level
@@ -485,11 +492,13 @@ def evaluate_omol25(
             if spin_refine:
                 # Use the default level shift only to stabilize the initial
                 # occupied subspace. Keep any explicit caller choice intact.
-                if level_shift is None and st['fine_steps'] >= 2:
+                if ((level_shift is None and st['fine_steps'] >= 2)
+                        or (singlet_start and st['fine_steps'] >= 8)):
                     mf.level_shift = None
                 # Near convergence recompute the VV10 potential at every
                 # density. Require two such energies for the final test.
-                if do_nlc and (st['live_nlc_steps'] or st['last_gradient'] < .003
+                threshold = .001 if singlet_start else .003
+                if do_nlc and (st['live_nlc_steps'] or st['last_gradient'] < threshold
                                or st.get('restarted')):
                     st['cached_nlc'] = None
                     st['live_nlc_steps'] += 1
@@ -535,6 +544,15 @@ def evaluate_omol25(
                 st.pop('exchange', None)
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj._exchange_prediction = st.get('exchange')
+        # Keep the last full K as a reference. Later FP64 contractions
+        # need only its action on the current occupied subspace.
+        if (precise and mol.nao >= 768 and not warm and dm0 is None
+                and st['fine_steps'] >= 2 and st['cyc'] >= 9):
+            from gpu4pyscf.dft._omol25_scf import OccupiedPotential
+            if 'occupied_k' not in st:
+                st['occupied_k'] = OccupiedPotential(overlap)
+            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                obj._occupied_k = st['occupied_k']
         if (large or precise or compact) and compute_forces:
             # Save the occupied projection only near convergence, when it
             # is likely to match the factors used for the gradient.
@@ -544,9 +562,9 @@ def evaluate_omol25(
                 obj._capture_occupied_fit = capture and (large or obj.cderi_compute_dtype == np.float64)
         if ((compact or precise) and st['fine'] and hermi == 1
                 and getattr(dm_, 'mo_coeff', None) is not None):
-            from gpu4pyscf.dft._omol25_scf import OccupiedVxc
+            from gpu4pyscf.dft._omol25_scf import OccupiedPotential
             if 'occupied_vxc' not in st:
-                st['occupied_vxc'] = OccupiedVxc(mf.get_ovlp())
+                st['occupied_vxc'] = OccupiedPotential(mf.get_ovlp())
             vxc = st['occupied_vxc']
             vxc.enabled = st['fine_steps'] > 1 and st['exact_prec']
             mf._numint._occupied_vxc = vxc
@@ -562,7 +580,9 @@ def evaluate_omol25(
     if warm and large:
         mf.diis_start_cycle = 0
     if spin_refine:
-        mf.diis_space = 12
+        # The two spin channels of a singlet can relax on very
+        # different time scales after breaking the initial symmetry.
+        mf.diis_space = 24 if singlet_start else 12
 
     if rks and dm0 is None and mol.nao <= 1536:
         from gpu4pyscf.dft._omol25_scf import atomic_guess
@@ -775,6 +795,8 @@ def evaluate_omol25(
             obj._capture_occupied_fit = False
             vars(obj).pop('_coarse_exchange', None)
             vars(obj).pop('_exchange_prediction', None)
+            vars(obj).pop('_occupied_k', None)
+        st.pop('occupied_k', None)
         st.pop('exchange', None)
         mf._numint._prefer_sbf16_vxc = False
         if rks and getattr(mf.with_df, '_j_table', None) is not None:

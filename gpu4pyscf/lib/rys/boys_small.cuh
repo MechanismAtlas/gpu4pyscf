@@ -4,10 +4,13 @@
 // F_m(t) = integral_0^1 u^(2m) exp(-t u^2) du. Tabulate a single order
 // in each bin, then obtain the lower orders by downward recurrence.
 namespace boys_small {
-constexpr int bins = 400;
+// Keep the original table for orders through six. Higher orders
+// need a larger argument before switching to the asymptotic series.
+template <int M> constexpr int bin_count = M <= 6 ? 400 : 512;
 constexpr double h2 = 1. / 256.; // square of the half-width 1/16
 
 template <int M> struct Table {
+    static constexpr int bins = bin_count<M>;
     double coeff[bins][8];
     double decay[bins];
 
@@ -19,7 +22,7 @@ template <int M> struct Table {
                 base *= .36787944117144232160; // exp(-1)
                 e = base;
             }
-            // Positive series for F_(M+8) at the center, t < 50.
+            // Positive series for F_(M+8) at the center, t < 64.
             double t = .125*b + .0625;
             double f = 1.;
             for (int k = 160; k > 0; --k) f = 1. + f * t / (M + 8.5 + k);
@@ -49,7 +52,8 @@ template <int M> static constexpr Table<M> values{};
 
 template <int M>
 __device__ __forceinline__ void evaluate(double t, double *g) {
-    static_assert(M >= 0 && M <= 6);
+    static_assert(M >= 0 && M <= 9);
+    constexpr int bins = bin_count<M>;
     if (t >= .125*bins) {
         double r = 1. / t;
         g[0] = .88622692545275801365 * sqrt(r);

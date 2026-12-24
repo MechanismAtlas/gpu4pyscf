@@ -180,7 +180,7 @@ def spin_restart(mf, coeff, energy):
     return seed, count
 
 
-class OccupiedVxc:
+class OccupiedPotential:
     """Reconstruct a symmetric potential with the exact occupied action.
 
     X contains doubly occupied orbitals multiplied by sqrt(2). Its dual
@@ -188,6 +188,7 @@ class OccupiedVxc:
     H Q.T + Q H.T therefore maps X to D when H = D - Q (X.T D) / 2.
     The virtual-virtual block comes from the most recent full potential
     V0. Use only inside SCF, after a full build on the fine grid.
+    The same completion works for XC and for exact exchange.
     """
 
     def __init__(self, overlap):
@@ -196,7 +197,7 @@ class OccupiedVxc:
         self.enabled = False
 
     def half_matrix(self, x, vx):
-        """Return one half of the symmetric sum assembled in nr_rks."""
+        """Return half of the reference plus an unsymmetrized update."""
         q = (self.overlap @ x) * .5
         d = vx - self.reference @ x
         h = d - .5 * q @ (x.T @ d)
@@ -412,7 +413,7 @@ class GridCorrection:
         occupied = self.state.get('occupied_vxc')
         if step == 1:
             n, e, v = self.integrate(mol, grids, xc, dm, *args, **kwargs)
-            # OccupiedVxc uses the virtual block of its last full integration.
+            # OccupiedPotential uses the virtual block of its last full integration.
             # Keep the two references separate while switching grids.
             if occupied is not None:
                 self.fine_reference = occupied.reference

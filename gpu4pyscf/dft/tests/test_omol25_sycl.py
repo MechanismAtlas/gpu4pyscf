@@ -346,6 +346,63 @@ class DeviceKernels(unittest.TestCase):
                 np.testing.assert_array_equal(actual.get(), addr)
                 np.testing.assert_array_equal(blocks.get(), diag)
 
+    def test_hermite_coulomb_channels(self):
+        """Include three-center batches on both sides of the direct-order limit."""
+        from pyscf import df as cpu_df, gto
+        from gpu4pyscf.df import j_engine_3c2e as md
+
+        def by_atom(mol, values):
+            return np.stack([values[:, i:j].sum(axis=1)
+                             for i, j in mol.aoslice_by_atom()[:, 2:]])
+
+        rng = np.random.default_rng(1783)
+        # Multiple primitives on each center exercise the grouped response.
+        primary = [[l, [1.36, .46], [.39, .89]] for l in range(4)]
+        fitting = [[l, [2.1, .75], [.83, .41], [.16, .23]] for l in range(7)]
+        for cart, offset in ((False, .01), (True, 2.5), (False, 14.1)):
+            atoms = [('He', (0, 0, 0)), ('He', (offset, .21, -.33))]
+            m = gto.M(atom=atoms, basis=primary, unit='Bohr', cart=cart, verbose=0)
+            a = gto.M(atom=atoms, basis=fitting, unit='Bohr', cart=cart, verbose=0)
+            c = rng.normal(0., .03, a.nao)
+            d = rng.normal(0., .02, (m.nao, m.nao))
+            d += d.T
+            opt = md.Int3c2eOpt(m, a).build()
+            x = opt.mol.apply_C_mat_CT(cp.asarray(d))
+            y = opt.auxmol.apply_C_dot(cp.asarray(c), axis=-1)
+            dm = opt.auxmol.apply_CT_dot(opt.contract_dm(x, hermi=1), axis=-1)
+            v = opt.mol.apply_CT_mat_C(opt.contract_auxvec(y))
+            eri = cpu_df.incore.aux_e2(m, a)
+            np.testing.assert_allclose(dm.get(), np.einsum('ijp,ij->p', eri, d), atol=1e-10, rtol=1e-10)
+            np.testing.assert_allclose(v.get(), np.einsum('ijp,p->ij', eri, c), atol=1e-10, rtol=1e-10)
+            bra = cpu_df.incore.aux_e2(m, a, intor='int3c2e_ip1', comp=3)
+            ket = cpu_df.incore.aux_e2(m, a, intor='int3c2e_ip2', comp=3)
+            ref = by_atom(m, -np.einsum('xijp,ij,p->xi', bra, d, c))
+            aux = by_atom(a, -.5 * np.einsum('xijp,ij,p->xp', ket, d, c))
+            g, h = opt.ej_ip1(x, y)
+            np.testing.assert_allclose(g.get(), ref, atol=1e-10, rtol=1e-10)
+            np.testing.assert_allclose(h.get(), aux, atol=1e-10, rtol=1e-10)
+            g, _ = opt.ej_ip1(x, y, auxbasis_response=False)
+            np.testing.assert_allclose(g.get(), ref, atol=1e-10, rtol=1e-10)
+
+    def test_symmetric_mgga(self):
+        """Use signed weights, a strided grid slice and uneven rectangles."""
+        rng = np.random.default_rng(263)
+        for n, g in ((47, 71), (384, 67), (385, 139), (803, 173)):
+            ao = rng.normal(size=(4, n, g))
+            w = rng.normal(size=(5, g + 21))
+            r = w[:, 5:5+g]
+            v = ao[0] @ np.einsum('cig,cg->gi', ao, r[:4])
+            for a in ao[1:]:
+                v += (a * r[4]) @ a.T * .5
+            work = cp.full(ao.size + 6, -17., dtype=np.float64)
+            buf = cp.full(n*n + 6, -31., dtype=np.float64)
+            y = numint._symmetric_mgga(cp.asarray(ao), cp.asarray(w)[:, 5:5+g],
+                                       work[3:-3], buf[3:-3].reshape(n, n))
+            np.testing.assert_allclose(y.get(), .5 * (v + v.T), atol=1.e-11, rtol=1.e-11)
+            for x, sentinel in ((buf, -31.), (work, -17.)):
+                np.testing.assert_array_equal(x[:3].get(), sentinel)
+                np.testing.assert_array_equal(x[-3:].get(), sentinel)
+
     def test_prepared_coulomb_centers(self):
         from unittest.mock import patch
         from pyscf import df as cpu_df, gto
@@ -513,11 +570,47 @@ class DeviceKernels(unittest.TestCase):
             expected[order] += data[order]
             np.testing.assert_array_equal(full.get(), expected)
 
+    def test_occupied_exchange(self):
+        """Check K C, exchange energy and the block reused by the gradient."""
+        from pyscf import gto
+        from gpu4pyscf.df.df import DF
+        from gpu4pyscf.dft._omol25_scf import OccupiedPotential
+        from gpu4pyscf.lib.cupy_helper import tag_array
+
+        mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0', basis='def2-tzvpd', verbose=0)
+        df = DF(mol, auxbasis='def2-universal-jkfit')
+        df.cderi_compute_dtype = df.cderi_dtype = np.float64
+        rng = np.random.default_rng(354)
+        s = mol.intor_symmetric('int1e_ovlp')
+        n = mol.nao
+        a = np.linalg.qr(rng.normal(size=(n, n)))[0]
+        c = cp.asarray(np.linalg.solve(np.linalg.cholesky(s).T, a))
+        occ = cp.zeros(n)
+        occ[:mol.nelectron//2] = 2.
+        x = c[:, :mol.nelectron//2]
+        dm = tag_array(2. * x @ x.T, mo_coeff=c, mo_occ=occ)
+        df._capture_occupied_fit = True
+        state = df._occupied_k = OccupiedPotential(cp.asarray(s))
+        k = df.get_jk(dm, with_j=False)[1]
+        fit, left = df._occupied_fit
+        np.testing.assert_allclose(state.reference.get(), k.get())
+        b = cp.asarray(rng.normal(size=(n, n)))
+        state.reference = b + b.T
+        df._occupied_fit = None
+        v = df.get_jk(dm, with_j=False)[1]
+        fit2, left2 = df._occupied_fit
+        np.testing.assert_allclose(left.get(), left2.get())
+        np.testing.assert_allclose(fit.get(), fit2.get(), atol=1.e-11, rtol=1.e-11)
+        np.testing.assert_allclose(v.get(), v.T.get(), atol=1.e-12)
+        np.testing.assert_allclose((k @ x).get(), (v @ x).get(), atol=1.e-9, rtol=1.e-9)
+        self.assertAlmostEqual(float(cp.sum(k * dm)), float(cp.sum(v * dm)), places=8)
+        self.assertGreater(float(cp.max(cp.abs(v - k))), 1.)
+
     def test_occupied_mgga_potential(self):
         """Check the full action and energy against an independent AO contraction."""
         from pyscf import gto
         from gpu4pyscf.dft import gen_grid
-        from gpu4pyscf.dft._omol25_scf import OccupiedVxc
+        from gpu4pyscf.dft._omol25_scf import OccupiedPotential
         from gpu4pyscf.lib.cupy_helper import tag_array
 
         mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0', basis='def2-tzvpd', verbose=0)
@@ -535,7 +628,7 @@ class DeviceKernels(unittest.TestCase):
         dm = tag_array(2. * x @ x.T, mo_coeff=c, mo_occ=occ)
         ni = numint.NumInt()
         ni._device_wb97mv = True
-        state = ni._occupied_vxc = OccupiedVxc(cp.asarray(s))
+        state = ni._occupied_vxc = OccupiedPotential(cp.asarray(s))
         n0, e0, v0 = ni.nr_rks(mol, grids, 'wb97m-v', dm)
         np.testing.assert_allclose(state.reference.get(), v0.get())
         # Force a nonzero update with an unrelated virtual block.

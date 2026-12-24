@@ -638,9 +638,15 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         numpy.float64 if dfobj._cderi[0].dtype == numpy.int16 else dfobj._cderi[0].dtype))
     # occ-RI-K multiplies by C_o twice (B^T C_o and Q W^T); keep it FP64-only so
     # near-linear-dependent bases never amplify FP32 rounding by kappa(C_o)^2.
+    action = getattr(dfobj, '_occupied_k', None)
+    if not (with_k and not with_j and hermi == 1 and n_dm == nspin == 1
+            and multi_gpu.num_devices == 1 and dm_factor_mode == 0
+            and symmetrize == 0 and hasattr(dms, 'mo_coeff') and hasattr(dms, 'mo_occ')):
+        action = None
     _use_occ_ri_k = (
         with_k and not with_j and
-        getattr(dfobj, 'occ_ri_k', False) and
+        (getattr(dfobj, 'occ_ri_k', False) or
+         (action is not None and action.reference is not None)) and
         cderi_dt0 == numpy.float64 and
         dm_factor_mode == 0 and
         nspin == 1 and n_dm in (1, 2) and
@@ -1009,7 +1015,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             for i0 in range(n_dm):
                                 rhok = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf)
                                 contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
-                                if occupied_fit is not None:
+                                if occupied_fit is not None and not _use_occ_ri_k:
                                     contract('iLk,il->Lkl', rhok, factor_l[s, i0],
                                              out=occupied_fit[occ_start:occ_start+nL])
                                     occ_start += nL
@@ -1042,6 +1048,11 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                         rhok_2d = rhok.reshape(nao, k_dim)
                                         cp.matmul(rhok_2d.T, fl_c, out=m_mat)
                                         vk[s, i0] += cp.matmul(rhok_2d, m_mat)
+                                    if occupied_fit is not None:
+                                        # The second contraction already formed
+                                        # the L, occupied, occupied block.
+                                        occupied_fit[occ_start:occ_start+nL] = m_mat.reshape(nL, nocc, nocc)
+                                        occ_start += nL
                                 elif _use_syrk:
                                     k_dim = nL * nocc
                                     mkl = cp.cuda.cublas._onemkl()
@@ -1142,7 +1153,13 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
     if with_k:
         vk = multi_gpu.array_reduce([x[1] for x in results], inplace=True)
-        if _use_occ_ri_k:
+        if action is not None and _use_occ_ri_k:
+            x = dm_factor_l.reshape(nao, nocc)
+            half = action.half_matrix(x, vk[0, 0])
+            vk = (half + half.T).reshape(1, 1, nao, nao)
+        elif action is not None:
+            action.reference = vk[0, 0].copy()
+        elif _use_occ_ri_k:
             ovlp = getattr(dfobj, '_ovlp_gpu', None)
             if ovlp is None:
                 ovlp = cp.asarray(dfobj.mol.intor_symmetric('int1e_ovlp'))

@@ -579,7 +579,8 @@ void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
 #ifdef USE_SYCL
     int p = shl_pair_offsets[gridDim_y - blockIdx_y - 1];
-    if (jk.omega == 0 && lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
+    if (jk.omega == 0 && lk <= md_direct::max_aux_l &&
+        lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
 #endif
     switch (lk) {
     case 0: unrolled_contract_int3c2e<0,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
@@ -792,7 +793,8 @@ void contract_auxvec_kernel(RysIntEnvVars envs, JKMatrix jk,
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
 #ifdef USE_SYCL
     int p = shl_pair_offsets[gridDim_x - blockIdx_x - 1];
-    if (jk.omega == 0 && lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
+    if (jk.omega == 0 && lk <= md_direct::max_aux_l &&
+        lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
 #endif
     switch (lk) {
     case 0: unroll_contract_auxvec<0,35,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
@@ -1064,7 +1066,8 @@ void contract_auxvec_p1_fused_kernel(RysIntEnvVars envs, double *vj_out, double 
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
 #ifdef USE_SYCL
     int p = shl_pair_offsets[gridDim_x - blockIdx_x - 1];
-    if (omega == 0 && lk + md_direct::pair_order(envs, bas_ij_idx[p]) < md_direct::max_order) return;
+    if (omega == 0 && lk <= md_direct::max_aux_l &&
+        lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
 #endif
     switch (lk) {
     case 0: unroll_contract_auxvec_p1_fused<0,35,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
@@ -1096,6 +1099,12 @@ int contract_int3c2e_auxvec_p1_fused(double *vj, double *ej_aux,
         LAUNCH_KERNEL(md_direct::ip1_kernel<2>, blocks, threads, 0, stream,
                       *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
         LAUNCH_KERNEL(md_direct::ip1_kernel<5>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::ip1_kernel<6>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::ip1_kernel<7>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::ip1_kernel<8>, blocks, threads, 0, stream,
                       *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
     }
 #endif
@@ -1139,6 +1148,10 @@ static int contract_dm_impl(int npair, void *scratch, double *vj, double *dm, in
         LAUNCH_KERNEL(md_direct::dm_kernel<4>, blocks, direct, 0, stream,
                       *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
         LAUNCH_KERNEL(md_direct::dm_kernel<6>, blocks, direct, 0, stream,
+                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+        LAUNCH_KERNEL(md_direct::dm_kernel<7>, blocks, direct, 0, stream,
+                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+        LAUNCH_KERNEL(md_direct::dm_kernel<8>, blocks, direct, 0, stream,
                       *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
     }
 #endif
@@ -1197,6 +1210,10 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
         LAUNCH_KERNEL(md_direct::aux_kernel<4>, blocks, threads, 0, stream,
                       *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
         LAUNCH_KERNEL(md_direct::aux_kernel<6>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::aux_kernel<7>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::aux_kernel<8>, blocks, threads, 0, stream,
                       *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
     }
 #endif
