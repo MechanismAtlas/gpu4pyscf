@@ -1,10 +1,54 @@
 # OMol25 dataset compatibility
 
-**Hold raw labels from the proposed extension out of the published
-dataset.** The six-system tests check the accelerated solver against
-the specified FP64 calculation. That FP64 calculation itself missed
-the energy limit on all 148 molecules in a separate comparison
-against stored OMol25 training labels.
+**Keep the proposed labels separate from OMol25.** The six-system
+tests check the accelerated solver against the specified FP64
+calculation. Across 942 distinct geometries, that FP64 calculation
+never met both absolute limits against the stored labels. On 786
+geometries the two references are too far apart for any single result
+to meet both sets of tolerances.
+
+## Comparison across six panels
+
+The [first four panels](RESULTS.md#compatibility-of-the-two-sets-of-tolerances)
+initially had 500 converged FP64 controls for 506 inputs. We recovered
+the other six with independent starts, then included two more panels
+from the training split. The unrestricted panel contains 144 unrestricted
+singlets and 144 higher-multiplicity inputs. The final panel contains
+the 74 pairs described below. All six panels use fixed grids for the
+gradient, with the full auxiliary-basis response.
+
+| Panel | Converged FP64 | Energy passes | Force passes | Both pass | Energy conflicts | Force conflicts | Either conflict |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Twenty structures | 20/20 | 0 | 4 | 0 | 20 | 4 | 20 |
+| First stratified | 48/48 | 0 | 20 | 0 | 40 | 13 | 42 |
+| Second stratified | 96/96 | 2 | 42 | 0 | 89 | 18 | 90 |
+| Pairwise | 342/342 | 0 | 191 | 0 | 294 | 10 | 295 |
+| Unrestricted | 288/288 | 0 | 160 | 0 | 213 | 57 | 216 |
+| Additional pairs | 148/148 | 0 | 60 | 0 | 123 | 14 | 123 |
+| **Total** | **942/942** | **2** | **477** | **0** | **779** | **116** | **786** |
+
+A pass compares the FP64 value directly with the published label.
+A conflict means the two intervals of acceptable predictions are
+disjoint, accounting for each test's units. For forces, a conflict
+in any Cartesian component suffices. Across the 942 inputs the
+median absolute energy difference was 0.4061 meV/atom and the median
+maximum force difference was 4.972 meV/Å. The sample deliberately
+includes challenging electronic states. These counts describe this
+sample only.
+
+For each of the six recovered controls we kept the lower-energy
+converged solution without consulting any labels. Both starts converged
+on all six inputs. Five pairs of solutions differed by 111 to 599
+meV/Å in at least one component. The remaining pair differed by
+0.0402 meV/Å or less. This is a separate source of uncertainty from
+the systematic shift in closed-shell energies.
+
+We verified unique atom and coordinate sequences and matched each
+control to the input geometry and spin fingerprint. The SHA-256 of
+the six geometry-only JSONL files concatenated in table order is
+`e4d6e0c780039e56f5f432ccb103243c199498d8744e5eb4207c5d43d888b8e1`.
+The additional starts ran on PBS 9258104 under
+`022mja9z00fj1d807lk638qb3_Apex`.
 
 ## How the comparison was made
 
