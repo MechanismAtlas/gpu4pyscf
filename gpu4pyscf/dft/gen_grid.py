@@ -263,6 +263,34 @@ def gen_atomic_grids(mol, atom_grid={}, radi_method=radi.gauss_chebyshev,
 
     return atom_grids_tab
 
+def _place_atomic_grids(mol, templates, nuclei, coords, weights, owners):
+    """Batch the standard contiguous SYCL templates on the current queue."""
+    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+
+    place = getattr(libdpnp_helper, 'sycl_place_grids', None)
+    n = weights.size
+    if place is None or not 0 < n < 2**29 or not nuclei.flags.f_contiguous:
+        return False
+    spec = np.empty((mol.natm, 4), dtype=np.uint64)
+    start = width = 0
+    for i in range(mol.natm):
+        r, w = templates[mol.atom_symbol(i)]
+        if (r.dtype != np.float64 or w.dtype != np.float64 or r.shape != (w.size, 3)
+                or not r.flags.c_contiguous or not w.flags.c_contiguous
+                or getattr(r, 'sycl_queue', None) != coords.sycl_queue
+                or getattr(w, 'sycl_queue', None) != coords.sycl_queue):
+            return False
+        spec[i] = start, w.size, r.data.ptr, w.data.ptr
+        start += w.size
+        width = max(width, w.size)
+    table = cupy.asarray(spec)
+    args = [ctypes.c_void_p(x.data.ptr) for x in (table, nuclei, coords, weights, owners)]
+    if place(*args, int(mol.natm), int(n), int(width),
+             ctypes.c_void_p(cupy.cuda.get_current_stream().ptr)):
+        raise RuntimeError('SYCL atomic grid placement failed')
+    return True
+
+
 def get_partition(mol, atom_grids_tab,
                   radii_adjust=None, atomic_radii=radi.BRAGG_RADII,
                   becke_scheme=original_becke, concat=True):
@@ -277,21 +305,30 @@ def get_partition(mol, atom_grids_tab,
         grid_coord and grid_weight arrays.  grid_coord array has shape (N,3);
         weight 1D array has N elements.
     '''
-    atm_coords = cupy.asarray(mol.atom_coords() , order='F')
+    return _partition(mol, atom_grids_tab, radii_adjust, atomic_radii, becke_scheme, concat)
+
+
+def _partition(mol, atom_grids_tab, radii_adjust, atomic_radii, becke_scheme, concat,
+               metadata=False):
+    atm_coords = cupy.asarray(mol.atom_coords(), order='F')
     atm_ngrids = numpy.array([atom_grids_tab[mol.atom_symbol(ia)][1].size
                               for ia in range(mol.natm)])
     ngrids = atm_ngrids.sum()
     coords = cupy.empty((ngrids, 3), order='F')
     weights = cupy.empty(ngrids)
     atm_idx = cupy.empty(ngrids, dtype=numpy.int32)
-    p0 = p1 = 0
-    for ia in range(mol.natm):
-        r, vol = atom_grids_tab[mol.atom_symbol(ia)]
-        p0, p1 = p1, p1 + vol.size
-        coords[p0:p1] = r
-        coords[p0:p1] += atm_coords[ia]
-        weights[p0:p1] = vol
-        atm_idx[p0:p1] = ia
+    if not (metadata and _place_atomic_grids(
+            mol, atom_grids_tab, atm_coords, coords, weights, atm_idx)):
+        p0 = p1 = 0
+        for ia in range(mol.natm):
+            r, vol = atom_grids_tab[mol.atom_symbol(ia)]
+            p0, p1 = p1, p1 + vol.size
+            coords[p0:p1] = r
+            coords[p0:p1] += atm_coords[ia]
+            weights[p0:p1] = vol
+            atm_idx[p0:p1] = ia
+    if metadata:
+        quadrature_weights = weights.copy()
 
     if radii_adjust is None:
         # a_factor = cupy.zeros([mol.natm, mol.natm])
@@ -316,6 +353,8 @@ def get_partition(mol, atom_grids_tab,
     )
     if err != 0:
         raise RuntimeError('GDFTbecke_partition_weights kernel failed')
+    if metadata:
+        return coords, weights, atm_idx, quadrature_weights
     if not concat:
         offsets = numpy.cumsum(atm_ngrids)
         coords = cupy.split(coords, offsets[:-1])
@@ -506,19 +545,23 @@ class Grids(lib.StreamObject):
         t0 = log.init_timer()
         atom_grids_tab = self.gen_atomic_grids(
             mol, self.atom_grid, self.radi_method, self.level, self.prune, **kwargs)
-        self.coords, self.weights = self.get_partition(
-            mol, atom_grids_tab, self.radii_adjust, self.atomic_radii, self.becke_scheme)
-
-        atm_idx = cupy.empty(self.coords.shape[0], dtype=numpy.int32)
-        quadrature_weights = cupy.empty(self.coords.shape[0])
-        p0 = p1 = 0
-        for ia in range(mol.natm):
-            r, vol = atom_grids_tab[mol.atom_symbol(ia)]
-            p0, p1 = p1, p1 + vol.size
-            atm_idx[p0:p1] = ia
-            quadrature_weights[p0:p1] = vol
-        self.atm_idx = atm_idx
-        self.quadrature_weights = quadrature_weights
+        args = mol, atom_grids_tab, self.radii_adjust, self.atomic_radii, self.becke_scheme
+        # Preserve custom partition methods. The built-in SYCL path already
+        # constructs the owner and quadrature arrays before applying Becke.
+        if (getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and
+                getattr(self.get_partition, '__func__', None) is Grids.gen_partition):
+            self.coords, self.weights, self.atm_idx, self.quadrature_weights = (
+                _partition(*args, concat=True, metadata=True))
+        else:
+            self.coords, self.weights = self.get_partition(*args)
+            self.atm_idx = cupy.empty(self.coords.shape[0], dtype=numpy.int32)
+            self.quadrature_weights = cupy.empty(self.coords.shape[0])
+            p1 = 0
+            for ia in range(mol.natm):
+                r, vol = atom_grids_tab[mol.atom_symbol(ia)]
+                p0, p1 = p1, p1 + vol.size
+                self.atm_idx[p0:p1] = ia
+                self.quadrature_weights[p0:p1] = vol
 
         t0 = log.timer_debug1('generating atomic grids', *t0)
 

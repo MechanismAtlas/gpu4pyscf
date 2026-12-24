@@ -753,8 +753,15 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         aux0 = aux1 = 0
         buf = cp.empty((nao_pair*batch_size), dtype=np.float64)
         sparse = None
+        # Retaining DF factors across MM environments can reduce the dense
+        # block below 64. The packed contraction needs no (64,nao,nao)
+        # tensor. Reserve space for its padded occupied panels, transformed
+        # coefficients and pair map, in addition to the compressed buffer.
+        padded = (nocc + 15) // 16 * 16
+        sparse_bytes = 64 * (12 * nao * padded + 8 * padded**2) + 4 * nao**2
         if (_use_kgrad_sbf16 and hermi == 1 and n_devs == 1 and nao >= 2048
-                and blksize >= 64 and getattr(dfobj_cache, '_fixed_geometry', False)):
+                and (blksize >= 64 or (blksize >= 16 and sparse_bytes < mem_avail * .20))
+                and getattr(dfobj_cache, '_fixed_geometry', False)):
             from gpu4pyscf.df._sparse_exchange import ExchangeGradient
             sparse = ExchangeGradient.plan(pair_addresses, dm_factor_r)
         if sparse is not None:
@@ -1276,14 +1283,18 @@ class Gradients(rhf_grad.Gradients):
                 auxmol = df_addons.make_auxmol(mol, mf.with_df.auxbasis)
             if df_cache is None and k_factor != 0:
                 mf.with_df.reset() # Release GPU memory only when no cache will be reused
-        grad_cutoff = getattr(mf.with_df, 'int3c2e_cutoff', 1e-14)
+        plan = mf.with_df
+        if (df_cache is not None and k_factor and not j_factor
+                and getattr(mf.with_df, '_exchange_cutoff', None) is not None):
+            plan = df_cache
+        grad_cutoff = getattr(plan, 'int3c2e_cutoff', 1e-14)
         # Cache Int3c2eOpt across J-grad (omega=0) and RSH K-grad (lr_factor>0)
         # when mol/auxmol/cutoff match, avoiding a redundant ~3.5s pair-list rebuild.
         _opt_cache = getattr(self, '_int3c2e_opt_cache', None)
         _opt_key = (id(mol), id(auxmol), grad_cutoff, 0.0 if (omega is None or omega == 0 or (lr_factor is not None and lr_factor > 0)) else float(omega))
         int3c2e_opt = None
         if _opt_key[3] == 0 and getattr(mf.with_df, '_fixed_geometry', False):
-            int3c2e_opt = mf.with_df._fixed_geometry_intopt(mol, auxmol, grad_cutoff)
+            int3c2e_opt = plan._fixed_geometry_intopt(mol, auxmol, grad_cutoff)
         if int3c2e_opt is None and _opt_cache is not None and _opt_cache[0] == _opt_key:
             int3c2e_opt = _opt_cache[1]
         if int3c2e_opt is None:

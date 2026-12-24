@@ -89,6 +89,9 @@ template <class T> inline auto ptr(const T *p) {
 // One subgroup computes a 16 x 64 tile of the result R[i,o,L].
 // Separate accumulators keep the scaled residual out of the high
 // product. The low parts have been multiplied by 1024 on input.
+// Only the initial coarse exchange predictor can omit the residual
+// matrices. Specialize at compile time to keep the full path unchanged.
+template<bool leading_only>
 static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, const F *bl,
                      const int *meta, float *out, int n, int nocc, int nl, float alpha) {
     constexpr int R = 2, C = 4, M = 8 * R, N = 16 * C;
@@ -131,9 +134,11 @@ static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, cons
                 int ia = (a0 + ahead) * ((nocc + 15) / 16 * 16) + om * 16;
                 int ib = (b0 + ahead) * nl + 2 * ln + 32 * ((om / M) % 4);
                 jm::joint_matrix_prefetch<16, 16>(sg, ah + ia, 16, jm::layout::row_major, prop);
-                jm::joint_matrix_prefetch<16, 16>(sg, al + ia, 16, jm::layout::row_major, prop);
+                if constexpr (!leading_only)
+                    jm::joint_matrix_prefetch<16, 16>(sg, al + ia, 16, jm::layout::row_major, prop);
                 jm::joint_matrix_prefetch<8, 32>(sg, bh + ib, 2 * nl, jm::layout::row_major, prop);
-                jm::joint_matrix_prefetch<8, 32>(sg, bl + ib, 2 * nl, jm::layout::row_major, prop);
+                if constexpr (!leading_only)
+                    jm::joint_matrix_prefetch<8, 32>(sg, bl + ib, 2 * nl, jm::layout::row_major, prop);
             }
 #endif
 #pragma unroll
@@ -141,21 +146,25 @@ static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, cons
                 int padded = (nocc + 15) / 16 * 16;
                 int ix = (a0 + t) * padded + (om + a * 8) * 16;
                 jm::joint_matrix_load(sg, x[a], ptr(ah + ix), 16);
-                jm::joint_matrix_load(sg, dx[a], ptr(al + ix), 16);
+                if constexpr (!leading_only)
+                    jm::joint_matrix_load(sg, dx[a], ptr(al + ix), 16);
             }
 #pragma unroll
             for (int b = 0; b < C; b++) {
                 int iy = (b0 + t) * nl + 2 * (ln + 16 * b);
                 jm::joint_matrix_load(sg, y[b], ptr(bh + iy), 2 * nl);
-                jm::joint_matrix_load(sg, dy[b], ptr(bl + iy), 2 * nl);
+                if constexpr (!leading_only)
+                    jm::joint_matrix_load(sg, dy[b], ptr(bl + iy), 2 * nl);
             }
 #pragma unroll
             for (int a = 0; a < R; a++) {
 #pragma unroll
                 for (int b = 0; b < C; b++) {
                     jm::joint_matrix_mad(sg, s[a][b], x[a], y[b], s[a][b]);
-                    jm::joint_matrix_mad(sg, ds[a][b], x[a], dy[b], ds[a][b]);
-                    jm::joint_matrix_mad(sg, ds[a][b], dx[a], y[b], ds[a][b]);
+                    if constexpr (!leading_only) {
+                        jm::joint_matrix_mad(sg, ds[a][b], x[a], dy[b], ds[a][b]);
+                        jm::joint_matrix_mad(sg, ds[a][b], dx[a], y[b], ds[a][b]);
+                    }
                 }
             }
         }
@@ -209,9 +218,21 @@ extern "C" int spk_gemm(const sp_k::F *ah, const sp_k::F *al, const sp_k::F *bh,
                         const int *meta, float *out, int n, int width, int nocc, int nl,
                         float alpha, cudaStream_t stream) {
     try {
-        sp_k::multiply(stream, ah, al, bh, bl, meta, out, n, nocc, nl, alpha);
+        sp_k::multiply<false>(stream, ah, al, bh, bl, meta, out, n, nocc, nl, alpha);
     } catch (const sycl::exception &e) {
         fprintf(stderr, "SYCL error in exchange: %s\n", e.what());
+        return 2;
+    }
+    return 0;
+}
+
+extern "C" int spk_coarse_gemm(const sp_k::F *ah, const sp_k::F *bh,
+                               const int *meta, float *out, int n, int nocc,
+                               int nl, float alpha, cudaStream_t stream) {
+    try {
+        sp_k::multiply<true>(stream, ah, nullptr, bh, nullptr, meta, out, n, nocc, nl, alpha);
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in coarse exchange: %s\n", e.what());
         return 2;
     }
     return 0;

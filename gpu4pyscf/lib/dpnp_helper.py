@@ -447,6 +447,18 @@ def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None,
     if stream is None:
         stream = cupy.cuda.get_current_stream()
 
+    if out.dtype not in (np.float32, np.float64):
+        raise TypeError('The real symmetric unpack requires a float32 or float64 destination')
+    if a.dtype not in (np.int16, np.float32, np.float64):
+        raise TypeError('Unsupported real symmetric unpack input')
+    # The double-precision kernels write eight bytes per element regardless
+    # of out.itemsize. Convert only the requested panel before dispatching
+    # to the single-precision kernel, which expects contiguous auxiliary rows.
+    if ((a.dtype == np.float64 and out.dtype == np.float32)
+            or (a.dtype == np.float32 and not a.flags.f_contiguous)):
+        a = cupy.ascontiguousarray(a[:, p0:p1].T, dtype=np.float32).T
+        p0, p1 = 0, a.shape[1]
+
     pair_addresses = dpnp.asarray(pair_addresses, dtype=np.int32)
     out_stride = out.strides[-2] // out.itemsize
     if a.dtype == np.int16:

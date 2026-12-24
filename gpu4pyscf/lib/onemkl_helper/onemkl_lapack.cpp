@@ -2,6 +2,7 @@
 #include <oneapi/mkl/lapack.hpp>
 #include <oneapi/mkl/blas.hpp>
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 
 
@@ -91,6 +92,71 @@ extern "C" int onemkl_dtrmm_lower(long m, long n, const double* a, long lda,
   } catch (const std::exception& ex) {
     std::cerr << "oneMKL dtrmm failed: " << ex.what() << std::endl;
     return 2;
+  }
+  return 0;
+}
+
+// Iterate the occupied graph [I; U] in an orthonormal reference frame.
+// F is row-major n x n. U and the reciprocal gaps have (n-o) x o entries.
+// Return the iteration count, zero for a full solve or -1 on a backend error.
+// On success both U and W = F [I; U] refer to the same, tested iterate.
+extern "C" int onemkl_occupied_graph(const double* f, const double* inv_gap,
+                                     double* u0, double* w, double* work,
+                                     int n, int o, int maxiter, double tol) {
+  namespace mk = oneapi::mkl;
+  if (o < 1 || n <= o || n > 16384 || maxiter < 1) return 0;
+  try {
+    auto q = *sycl_get_queue();
+    if (!q.is_in_order()) return 0;
+    const int v = n - o, count = v * o;
+    constexpr int block = 256;
+    const int groups = (count + block - 1) / block;
+    double* u = u0;
+    double* next = work;
+    double* product = work + count;
+    double* sums = product + count;
+    double* total = sums + groups;
+    const auto no = mk::transpose::N;
+    double previous = 1.e100;
+    for (int it = 0; it < maxiter; ++it) {
+      // oneMKL sees the transposes. Keep the original row stride of F.
+      mk::blas::column_major::gemm(q, no, no, o, n, v, 1., u, o, f + o, n, 0., w, o);
+      q.parallel_for(sycl::range<1>(n * o), [=](sycl::id<1> ix) {
+        int i = ix[0];
+        w[i] += f[(i / o) * n + i % o];
+      });
+      mk::blas::column_major::gemm(q, no, no, o, v, o, 1., w, o, u, o, 0., product, o);
+      // Residual Wv - U Wo. Retain the previous U until convergence is known.
+      q.parallel_for(sycl::nd_range<1>(groups * block, block), [=](sycl::nd_item<1> item) {
+        int i = item.get_global_linear_id();
+        double r = 0.;
+        if (i < count) {
+          r = w[o * o + i] - product[i];
+          next[i] = u[i] - inv_gap[i] * r;
+        }
+        double t = sycl::reduce_over_group(item.get_group(), r * r, sycl::plus<double>());
+        if (item.get_local_linear_id() == 0) sums[item.get_group_linear_id()] = t;
+      });
+      q.parallel_for(sycl::nd_range<1>(block, block), [=](sycl::nd_item<1> item) {
+        double sum = 0.;
+        for (int i = item.get_local_linear_id(); i < groups; i += block) sum += sums[i];
+        sum = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<double>());
+        if (item.get_local_linear_id() == 0) total[0] = sum;
+      });
+      double norm2;
+      q.memcpy(&norm2, total, sizeof(double)).wait_and_throw();
+      double norm = std::sqrt(norm2);
+      if (norm < tol) {
+        if (u != u0) q.memcpy(u0, u, count * sizeof(double)).wait_and_throw();
+        return it + 1;
+      }
+      if (!std::isfinite(norm) || norm > 5. || norm > previous * .98) return 0;
+      previous = norm;
+      std::swap(next, u);
+    }
+  } catch (const std::exception& ex) {
+    std::cerr << "oneMKL occupied graph failed: " << ex.what() << std::endl;
+    return -1;
   }
   return 0;
 }

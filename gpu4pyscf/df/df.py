@@ -575,13 +575,23 @@ class DF(lib.StreamObject):
             yield self
             return
 
+        mixed = lr_factor is not None and lr_factor > 0 and sr_factor is not None
         lr_factor = "%.6f" % lr_factor if lr_factor is not None else "None"
         sr_factor = "%.6f" % sr_factor if sr_factor is not None else "None"
         key = 'omega_%.6f_lr_factor_%s_sr_factor_%s' %(omega, lr_factor, sr_factor)
         if key in self._rsh_df:
             rsh_df = self._rsh_df[key]
         else:
-            rsh_df = self._rsh_df[key] = self.copy().reset()
+            rsh_df = self.copy().reset()
+            cutoff = getattr(self, '_exchange_cutoff', None)
+            if (mixed and cutoff is not None and self.cderi_dtype == np.int16
+                    and getattr(self, '_fixed_geometry', False)):
+                # Build the conservative full-Coulomb bounds before changing
+                # omega. Share just this list with the K gradient, leaving
+                # the independently screened FP64 Coulomb integrals untouched.
+                rsh_df.int3c2e_cutoff = cutoff
+                rsh_df.build(build_cderi=False)
+            self._rsh_df[key] = rsh_df
             if hasattr(self, '_dataname'):
                 rsh_df._dataname = f'{self._dataname}-lr/{key}'
             logger.info(self, 'Create RSH-DF object %s for omega=%s', rsh_df, omega)

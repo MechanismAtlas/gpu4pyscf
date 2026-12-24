@@ -1942,6 +1942,35 @@ extern "C" int sycl_cderi_max(const float *values, size_t count, int scales,
     return 0;
 }
 
+// Place all atom-centered grids in a single launch. Each row holds the
+// atom's offset, point count and two device pointers to reusable templates.
+__global__ static void place_atomic_grids(const uint64_t *table, const double *nuc,
+                                          double *xyz, double *weights, int *owners,
+                                          int natm, int n) {
+    setup_context();
+    const int i = blockIdx_y, k = blockIdx_x * blockDim_x + threadIdx_x;
+    const uint64_t *spec = table + 4 * i;
+    if (k >= spec[1]) return;
+    const int j = int(spec[0]) + k;
+    const double *r = reinterpret_cast<const double *>(spec[2]);
+    const double *w = reinterpret_cast<const double *>(spec[3]);
+    xyz[j] = r[3 * k] + nuc[i];
+    xyz[j + n] = r[3 * k + 1] + nuc[i + natm];
+    xyz[j + 2 * n] = r[3 * k + 2] + nuc[i + 2 * natm];
+    weights[j] = w[k];
+    owners[j] = i;
+}
+
+extern "C" int sycl_place_grids(const uint64_t *table, const double *nuc, double *xyz,
+                                double *weights, int *owners, int natm, int n, int width,
+                                cudaStream_t stream) {
+    const auto blocks = make_grid((width + 255) / 256, natm);
+    const auto threads = make_block(256);
+    LAUNCH_KERNEL(place_atomic_grids, blocks, threads, 0, stream, table, nuc, xyz,
+                  weights, owners, natm, n);
+    return cudaGetLastError() != cudaSuccess;
+}
+
 #if __has_include(<sycl/ext/oneapi/matrix/matrix.hpp>) && \
     __has_include(<sycl/ext/oneapi/experimental/device_architecture.hpp>)
 #include "sparse_exchange.cuh"

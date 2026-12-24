@@ -35,21 +35,23 @@ class ExchangePrediction:
 
     K is a sum of independent Gram matrices over auxiliary rows. Rank them
     by the squared block maxima already available in the quantization
-    scales. At the first fine density, retain the contribution of the
-    smaller rows. Update the leading rows at most twice, then revert to
+    scales. Store the tails of the first fine build. Recompute the most
+    important 15%, then 25%, as the density settles. Always revert to
     complete builds in the original order for convergence and gradients.
     """
 
     def __init__(self, state):
         self.state = state
-        self.source = self.rows = self.tail = None
+        self.source = self.rows = None
+        self.tails = {}
 
     def select(self, df, block, nao, available):
         step = self.state['fine_steps']
         q = df._cderi[0]
-        if step in (2, 3) and q is self.source and self.tail is not None:
-            return self.rows[:self.cut]
-        if (step != 1 or len(q) < 4 * block or available < 40 * nao**2 + 1.e9
+        if step in (2, 3) and q is self.source and self.tails:
+            return self.rows[:self.cuts[step-2]]
+        if (step != 1 or self.source is not None or len(q) < 4 * block
+                or available < 64 * nao**2 + 1.e9
                 or not hasattr(libdpnp_helper, 'spk_decode_selected')):
             return None
         scales = df._cderi_scales[0]
@@ -62,25 +64,31 @@ class ExchangePrediction:
             weight[i:i+len(s)] = cp.sum(cp.where(s == 1., 0., s*s), axis=1)
         indices = np.argsort(-weight.get(), kind='stable')
         self.source = q
-        self.cut = len(q) // (4 * block) * block
+        self.cuts = tuple(block * max(1, round(f * len(q) / block)) for f in (.15, .25))
+        self.cut = self.cuts[0]
+        self.prefixes = {}
         self.rows = cp.asarray(indices, dtype=np.int32)
         return self.rows
 
     def capture(self, vk, cross, lower):
         """Snapshot the leading rows from the running split-product sum."""
         term = cross.astype(np.float64)
-        self.prefix = vk.astype(np.float64) + (term + term.transpose(0, 1, 3, 2))
+        prefix = vk.astype(np.float64) + (term + term.transpose(0, 1, 3, 2))
         if lower:
             from gpu4pyscf.lib.cupy_helper import hermi_triu
-            hermi_triu(self.prefix[0, 0], hermi=1, inplace=True)
+            hermi_triu(prefix[0, 0], hermi=1, inplace=True)
+        self.prefixes[self.cut] = prefix
+        # The two fractions may round to the same complete block.
+        self.cut = self.cuts[1] if self.cut < self.cuts[1] else -1
 
     def complete(self, vk):
-        if self.tail is None:
-            self.tail = vk - self.prefix
-            self.prefix = None
+        step = self.state['fine_steps']
+        if step == 1:
+            self.tails = {n: vk - v for n, v in self.prefixes.items()}
+            self.prefixes.clear()
         else:
-            vk += self.tail
-            self.state['predicted_step'] = self.state['fine_steps']
+            vk += self.tails[self.cuts[step-2]]
+            self.state['predicted_step'] = step
 
 
 def _exchange_rows(addr, nao):
@@ -184,11 +192,20 @@ class Exchange:
                 raise RuntimeError('SYCL exchange unpack failed')
             yield (self.bh, self.bl), sub
 
-    def contract(self, out, alpha):
-        err = libdpnp_helper.spk_gemm(
-            _ptr(self.ah), _ptr(self.al), _ptr(self.bh), _ptr(self.bl),
-            _ptr(self.meta), _ptr(out), self.nao, len(self.gather),
-            self.nocc, self.block, ctypes.c_float(alpha), _stream())
+    @staticmethod
+    def supports_coarse():
+        return hasattr(libdpnp_helper, 'spk_coarse_gemm')
+
+    def contract(self, out, alpha, *, coarse=False):
+        if coarse:
+            err = libdpnp_helper.spk_coarse_gemm(
+                _ptr(self.ah), _ptr(self.bh), _ptr(self.meta), _ptr(out),
+                self.nao, self.nocc, self.block, ctypes.c_float(alpha), _stream())
+        else:
+            err = libdpnp_helper.spk_gemm(
+                _ptr(self.ah), _ptr(self.al), _ptr(self.bh), _ptr(self.bl),
+                _ptr(self.meta), _ptr(out), self.nao, len(self.gather),
+                self.nocc, self.block, ctypes.c_float(alpha), _stream())
         if err:
             raise RuntimeError('SYCL sparse exchange contraction failed')
 

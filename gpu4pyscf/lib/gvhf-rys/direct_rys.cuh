@@ -90,8 +90,8 @@ __device__ __forceinline__ void low_order(double x, double a, double ratio, doub
     static_assert(N == 1 || N == 2);
     double p = a * a;
     double f[4], g[4];
-    boys_small::evaluate<3>(x, f);
-    boys_small::evaluate<3>(p * x, g);
+    boys_small::evaluate<2*N-1>(x, f);
+    boys_small::evaluate<2*N-1>(p * x, g);
     // Use normalized moments so even a very small global scale is safe.
     double sr = 1. / fmax(1., ratio);
     double l = a * (ratio - 1.) * sr;

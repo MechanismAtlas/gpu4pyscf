@@ -98,7 +98,7 @@ def evaluate_omol25(
     coarse_j_auxbasis=None,
     cderi_dtype='auto',
     cderi_compute_dtype=np.float32,
-    int3c2e_cutoff=1e-8,
+    int3c2e_cutoff=None,
     coarse_grid_level=0,
     fine_grid_level=3,
     nlc_grid_level=1,
@@ -107,7 +107,7 @@ def evaluate_omol25(
     conv_tol=None,
     conv_tol_grad=None,
     level_shift=None,
-    max_cycle=40,
+    max_cycle=None,
     dm0=None,
     grid_response=False,
     auxbasis_response=True,
@@ -138,8 +138,18 @@ def evaluate_omol25(
         `auxbasis`.
     switch_cycle : int, optional
         Latest potential evaluation at which to switch to the fine grid.
-        Defaults to five on compact SYCL restricted calculations and
-        seven otherwise. The density-change criterion can switch earlier.
+        Defaults to five on compact restricted and small unrestricted
+        SYCL calculations, seven otherwise. The density-change criterion
+        can switch earlier.
+    int3c2e_cutoff : float, optional
+        Explicit Schwarz cutoff for both Coulomb and exchange screening.
+        The default is 1e-8, tightened to 1e-10 on small open shells.
+        Large SYCL closed shells using quantized exchange use 5e-07 for
+        the range-separated exchange and its derivative only.
+    max_cycle : int, optional
+        Default SCF budget is 40. Small open shells and systems containing
+        atoms beyond Ar on SYCL get up to 100 steps for slow spin and
+        charge relaxation. A supplied limit takes precedence.
 
     Returns
     -------
@@ -154,15 +164,23 @@ def evaluate_omol25(
                  isinstance(xc, str) and xc.lower() == 'wb97m-v')
     rks = molecular and not is_uks
     spin_refine = molecular and is_uks and mol.nao < 2048
+    heavy = False
+    if molecular:
+        # Nuclear charges in the built molecule can be reduced by ECPs.
+        from pyscf.gto import charge
+        heavy = any(charge(symbol) >= 19 for symbol, _ in mol._atom)
+    if max_cycle is None:
+        max_cycle = 100 if spin_refine or heavy else 40
     allow_restart = (spin_refine and mol.nao <= 640 and dm0 is None
                      and level_shift is None and _workspace is None)
-    # Amortize the extra precision only on severely compressed geometries.
+    # Close contacts and diffuse heavy-element bases can amplify small
+    # orbital errors in the nuclear gradients.
     precise = (rks and cderi_dtype == 'auto' and cderi_compute_dtype == np.float32
-               and mol.nao < 2048 and _close_contact(mol))
+               and mol.nao < 2048 and (heavy or _close_contact(mol)))
     compact = (rks and mol.nao < 2048 and not precise and
                cderi_compute_dtype == np.float32)
     if switch_cycle is None:
-        switch_cycle = 5 if compact else 7
+        switch_cycle = 5 if compact or spin_refine else 7
     warm = _workspace is not None and _workspace.dm is not None
     retain = _workspace is not None and _workspace.retain
     ks_cls = gpu_uks.UKS if is_uks else gpu_rks.RKS
@@ -186,6 +204,9 @@ def evaluate_omol25(
     mf.verbose = verbose
     mf.init_guess = 'minao'
     mf.range_separated_mode = 'mix_inside_kernel'
+    automatic_cutoff = int3c2e_cutoff is None
+    if automatic_cutoff:
+        int3c2e_cutoff = 1.e-10 if spin_refine else 1.e-8
     mf.with_df.int3c2e_cutoff = int3c2e_cutoff
     if cderi_dtype == 'auto':
         # On medium diffuse systems, storing the factors in FP32 also
@@ -199,7 +220,7 @@ def evaluate_omol25(
         mf.with_df.cderi_compute_dtype = cderi_compute_dtype
     mf.small_rho_cutoff = 0
     if level_shift is None:
-        eff_level_shift = 0.2 if is_uks else 0.0
+        eff_level_shift = .4 if spin_refine else (.2 if is_uks else 0.)
     else:
         eff_level_shift = float(level_shift)
     if eff_level_shift != 0.0:
@@ -222,9 +243,9 @@ def evaluate_omol25(
             eff_conv_tol_grad = 4e-4
     large = (rks and mol.nao >= 2048 and eff_level_shift == 0. and
              eff_conv_tol_grad >= 2e-3 and cderi_compute_dtype == np.float32)
-    capture_threshold = 4.5e-4 if precise else 2.6e-3
-    if large and not warm:
-        capture_threshold = min(capture_threshold, eff_conv_tol_grad)
+    capture_threshold = 4.5e-4 if precise else (6.e-3 if warm else 2.6e-3)
+    if large and automatic_cutoff and cderi_dtype == 'auto':
+        mf.with_df._exchange_cutoff = 5e-07
     mf._numint._fp64_mgga_density = rks
     mf._numint._device_wb97mv = rks
 
@@ -301,7 +322,8 @@ def evaluate_omol25(
     orig_get_veff = mf.get_veff
     orig_DIIS = mf.DIIS
     hooks = ('get_veff', 'get_k', 'get_fock', 'eig', '_eigh', 'get_ovlp', 'check_linear_dependency',
-             'check_convergence', 'callback', 'DIIS', 'get_occ', 'make_rdm1', 'get_grad')
+             'check_convergence', 'callback', 'DIIS', 'get_occ', 'make_rdm1', 'get_grad',
+             'init_guess_by_minao')
     original = {name: vars(mf)[name] for name in hooks if name in vars(mf)}
     had_nlc = 'nr_nlc_vxc' in vars(mf._numint)
     had_rks = 'nr_rks' in vars(mf._numint)
@@ -422,6 +444,12 @@ def evaluate_omol25(
                 obj.cderi_compute_dtype = np.float64
                 obj._loop_work_fp16_by_dev = None
                 obj._sfp16_rhok_by_dev = None
+        if predictor is not None:
+            # Step 1 uses only the MINAO projector. The first explicit K
+            # seeds CoarseExchange. Restore the split products thereafter.
+            coarse = not st['fine'] and st['cyc'] == 2
+            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                obj._coarse_exchange = coarse
         if predictor is not None and 1 <= st['fine_steps'] <= 4:
             if st['fine_steps'] == 1:
                 from gpu4pyscf.df._sparse_exchange import ExchangePrediction
@@ -454,7 +482,14 @@ def evaluate_omol25(
     mf.conv_tol = eff_conv_tol
     mf.conv_tol_grad = eff_conv_tol_grad
     mf.max_cycle = max_cycle
+    if warm and large:
+        mf.diis_start_cycle = 0
+    if spin_refine:
+        mf.diis_space = 12
 
+    if rks and dm0 is None and mol.nao <= 1536:
+        from gpu4pyscf.dft._omol25_scf import atomic_guess
+        mf.init_guess_by_minao = atomic_guess
     if molecular:
         from gpu4pyscf.dft._omol25_scf import _checked_overlap, _checked_fock
         mf.check_linear_dependency = _checked_overlap
@@ -468,7 +503,7 @@ def evaluate_omol25(
         mf.get_occ = shell.get_occ
         mf.make_rdm1 = shell.make_rdm1
         mf.get_grad = shell.get_grad
-    if large:
+    if large or ((compact or precise) and mol.nao >= 768):
         from gpu4pyscf.dft._omol25_scf import OccupiedSolver
         mf.eig = OccupiedSolver(mf, _workspace.coeff if warm else None)
     predictor = None
@@ -513,16 +548,14 @@ def evaluate_omol25(
 
     if large or precise or spin_refine or correction is not None:
         def _observe(env):
-            previous = st['last_gradient']
             st['last_gradient'] = float(env['norm_gorb'])
             # An ill-conditioned DIIS fit near a spin crossing can raise
             # the energy and converge to an excited stationary point. Give
             # a stalled solve one energy minimization within its budget.
             if allow_restart and not st.get('restarted') and not env['scf_conv']:
                 count = env['cycle'] + 1
-                if (7 <= count <= 11 and max_cycle - count >= 26 and
-                        st['fine_steps'] >= 2 and
-                        st['last_gradient'] > max(.006, .82 * previous)):
+                if (6 <= count <= 14 and max_cycle - count >= 26 and
+                        st['fine_steps'] >= 2 and st['last_gradient'] > .006):
                     raise _SpinStall(count, env['mo_coeff'], env['mo_energy'])
             if (precise and do_nlc and st['fine'] and not st['refreshed']
                     and st['last_gradient'] < 5e-3):
@@ -537,14 +570,18 @@ def evaluate_omol25(
                 return False
             # A single small orbital gradient can precede convergence of
             # the nuclear forces by a cycle on diffuse systems. On a cold
-            # solve require the preceding step to meet the cutoff too.
+            # solve require a small residual in the preceding step too.
             if large and not warm and st['last_gradient'] >= capture_threshold:
                 return False
             if precise and ((do_nlc and not st['refreshed']) or
                             mf.with_df.cderi_compute_dtype != np.float64):
                 return False
-            return (abs(env['e_tot'] - env['last_hf_e']) < eff_conv_tol and
-                    env['norm_gorb'] < eff_conv_tol_grad)
+            accepted = (abs(env['e_tot'] - env['last_hf_e']) < eff_conv_tol and
+                        env['norm_gorb'] < eff_conv_tol_grad)
+            if accepted and large and compute_forces:
+                from gpu4pyscf.dft._omol25_scf import projected_pulay
+                st['pulay'] = projected_pulay(env['fock'], env['mo_coeff'], env['mo_occ'])
+            return accepted
 
         mf.callback = _observe
         mf.check_convergence = _converged
@@ -590,6 +627,7 @@ def evaluate_omol25(
         for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
             obj._prefer_sbf16_k = False
             obj._capture_occupied_fit = False
+            vars(obj).pop('_coarse_exchange', None)
             vars(obj).pop('_exchange_prediction', None)
         st.pop('exchange', None)
         mf._numint._prefer_sbf16_vxc = False
@@ -621,6 +659,8 @@ def evaluate_omol25(
         g.auxbasis_response = auxbasis_response
         g.grid_response = grid_response
         g._kgrad_dm_tol = 1e-7
+        if converged and st.get('pulay') is not None:
+            g.make_rdm1e = st.pop('pulay')
         g_qm = np.asarray(g.kernel(), dtype=np.float64)
         t_gqm = time.perf_counter() - t0
 

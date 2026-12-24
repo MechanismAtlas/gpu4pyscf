@@ -128,11 +128,11 @@ __device__ inline void contract(const Pair &p, const double *r, double ak, doubl
                                 const double *src, double *out)
 {
     const double x = p.x-r[0], y = p.y-r[1], z = p.z-r[2];
-    const double theta = p.a * ak / (p.a + ak);
-    const double fac = ck / (p.a * ak * sqrt(p.a + ak));
-    constexpr int order = L+LK <= 3 ? 3 : 6;
-    double g[order+1];
-    boys_small::evaluate<order>(theta * (x*x+y*y+z*z), g);
+    const double inv = sycl::rsqrt(p.a + ak);
+    const double theta = (p.a * ak) * inv * inv;
+    const double fac = ck * (1. / p.a) * (1. / ak) * inv;
+    double g[L+LK+1];
+    boys_small::evaluate<L+LK>(theta * (x*x+y*y+z*z), g);
     double scale = fac;
 #pragma unroll
     for (int i=0; i<=L+LK; ++i) {

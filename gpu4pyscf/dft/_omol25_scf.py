@@ -19,6 +19,31 @@ import cupy as cp
 from gpu4pyscf.lib.cupy_helper import cholesky, tag_array
 
 
+def projected_pulay(fock, coeff, occ):
+    """Return a closed-shell make_rdm1e using the physical occupied Fock.
+
+    Diagonal orbital energies come from the extrapolated DIIS operator.
+    For the derivative of the overlap constraint use the symmetric
+    Lagrange multiplier Cocc.T F[D] Cocc instead. At self consistency
+    this is the canonical formula in any occupied basis. Keep only the
+    small occupied block across the SCF/gradient boundary.
+    """
+    occupations = cp.asnumpy(occ)
+    n = np.count_nonzero(occupations)
+    if not n or not np.all(occupations[:n] == 2.):
+        # Fall back to the original gradient implementation at crossings.
+        return None
+    x = coeff[:, :n]
+    f = x.T @ (fock @ x)
+    multiplier = .5 * (f + f.T)
+
+    def make_rdm1e(mo_energy, mo_coeff, mo_occ):
+        c = mo_coeff[:, :n]
+        return 2. * (c @ multiplier @ c.T)
+
+    return make_rdm1e
+
+
 class ClosedShell:
     """Reuse the occupied prefix during a single closed-shell SCF.
 
@@ -85,7 +110,7 @@ class _OrbitalStep:
             gap = eps[n:, None] - eps[None, :n]
             # Precondition by the orbital energy differences. Bound the
             # inverse curvature in a nearly degenerate subspace.
-            scale = 1 / np.sqrt(2 * np.maximum(gap + .2, .1))
+            scale = 1 / np.sqrt(2 * np.maximum(gap + .1, .1))
             self.blocks.append((c[:, :n], c[:, n:], scale))
             self.size += scale.size
 
@@ -136,7 +161,7 @@ def spin_restart(mf, coeff, energy):
         return e, step.gradient(cp.asnumpy(h + veff))
 
     minimize(evaluate, np.zeros(step.size), jac=True, method='L-BFGS-B',
-             options=dict(maxiter=6, maxfun=7, ftol=2.e-13, gtol=2.e-7, maxls=6))
+             options=dict(maxiter=10, maxfun=11, ftol=2.e-13, gtol=2.e-7, maxls=6))
     if seed is None or not np.isfinite(best):
         raise RuntimeError('Nonfinite energy during open-shell orbital minimization')
     return seed, count
@@ -213,13 +238,48 @@ def _checked_fock(h, s, overwrite=False, x=None):
     return e, x @ v
 
 
+def _iterate_graph(f, oo, vo, vv, inv_gap, u, tol, maxiter):
+    """Refine U in place. Return the two blocks of F [I; U], or None."""
+    if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        import ctypes
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+        solve = getattr(libonemkl, 'onemkl_occupied_graph', None)
+        n, nocc = len(f), len(oo)
+        if (solve is not None and n <= 16384 and f.flags.c_contiguous and
+                inv_gap.flags.c_contiguous and u.flags.c_contiguous):
+            count = u.size
+            w = cp.empty((n, nocc), dtype=np.float64)
+            # Alternate iterate, U Wo, group sums and one final squared norm.
+            work = cp.empty(2 * count + (count + 255) // 256 + 1, dtype=np.float64)
+            args = [ctypes.c_void_p(t.data.ptr) for t in (f, inv_gap, u, w, work)]
+            steps = solve(*args, n, nocc, maxiter, ctypes.c_double(tol))
+            if steps < 0:
+                raise RuntimeError('SYCL occupied-space iteration failed')
+            return (w[:nocc], w[nocc:]) if steps else None
+
+    previous = np.inf
+    for _ in range(maxiter):
+        top = oo + vo.T @ u
+        bottom = vo + vv @ u
+        residual = bottom - u @ top
+        norm = float(cp.linalg.norm(residual))
+        if norm < tol:
+            return top, bottom
+        if not np.isfinite(norm) or norm > 5. or norm > previous * .98:
+            return None
+        u -= residual * inv_gap
+        previous = norm
+    return None
+
+
 def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
     """Return the canonical occupied orbitals, or None to request a full solve.
 
     The reference spans the retained overlap subspace, with C.T @ S @ C = I.
     In that frame, represent the occupied space by the graph [I, U.T].T.
     Its Riccati residual is the unnormalized off-diagonal Fock block.
-    Work in FP64 throughout, including the two small eigensolves.
+    Work in FP64 throughout, including the occupied Rayleigh-Ritz solve.
 
     Only the occupied states need to be canonical for the density and
     energy-weighted density. The virtual columns form an orthonormal
@@ -239,29 +299,17 @@ def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
         return None
     inv_gap = 1. / (ev[:, None] - eo[None, :])
     u = -vo * inv_gap
-    previous = np.inf
-    for _ in range(maxiter):
-        top = oo + vo.T @ u
-        bottom = vo + vv @ u
-        residual = bottom - u @ top
-        norm = float(cp.linalg.norm(residual))
-        if norm < tol:
-            break
-        # Early changes of density may move the occupied space substantially.
-        # A decreasing residual is cheap to refine compared with a full solve.
-        if not np.isfinite(norm) or norm > 5. or norm > previous * .98:
-            return None
-        u -= residual * inv_gap
-        previous = norm
-    else:
+    blocks = _iterate_graph(f, oo, vo, vv, inv_gap, u, tol, maxiter)
+    if blocks is None:
         return None
+    top, bottom = blocks
 
-    # Polar factor of [I, U.T].T followed by the occupied Rayleigh-Ritz solve.
-    w, v = _checked_eigh(u.T @ u)
-    s = cp.sqrt(1. + w)
-    inv_root = (v / s) @ v.T
-    mix = (v / (1. + s)) @ v.T
-    focc = inv_root @ (top + u.T @ bottom) @ inv_root
+    # Cholesky QR of the graph. Its Gram matrix is bounded below by I.
+    from cupyx.scipy.linalg import solve_triangular
+    eye = cp.eye(nocc)
+    lower = cholesky(eye + u.T @ u)
+    r = solve_triangular(lower, eye, lower=True).T
+    focc = r.T @ (top + u.T @ bottom) @ r
     eo, rot = _checked_eigh(focc)
 
     # A small residual alone cannot exclude a level crossing. By interlacing,
@@ -275,15 +323,18 @@ def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
 
     co, cv = reference[:, :nocc], reference[:, nocc:]
     vu = cv @ u
-    occ = (co + vu) @ (inv_root @ rot)
-    vir = cv - ((co + vu @ mix) @ inv_root) @ u.T
+    occ = (co + vu) @ (r @ rot)
 
-    # In the reference frame the complementary columns are [0, I].T - Z U.T,
-    # with Z = [I, (U mix).T].T inv_root. Compute just diag(Cv.T F Cv).
-    z = mix @ inv_root
-    az = oo @ inv_root + (vo.T @ u) @ z
-    bz = vo @ inv_root + (bottom - vo) @ z
-    zfz = inv_root @ az + z @ (u.T @ bz)
+    # For P = [I; U] R, the complementary columns in the reference frame
+    # are [0; I] - Z U.T, with Z = ([I; 0] + P) (I + lower)^-1.
+    # Store Z as [A; U B] and compute just diag(Cv.T F Cv).
+    mix = solve_triangular(eye + lower, eye, lower=True)
+    b = r @ mix
+    a = mix + b
+    vir = cv - (co @ a + vu @ b) @ u.T
+    az = oo @ a + (vo.T @ u) @ b
+    bz = vo @ a + (bottom - vo) @ b
+    zfz = a.T @ az + b.T @ (u.T @ bz)
     ev += cp.sum(u * (u @ zfz - 2. * bz), axis=1)
     if not float(cp.min(ev) - eo[-1]) > 0:
         return None
@@ -436,3 +487,64 @@ class FixedGeometry:
         self.df, self.ni = mf.with_df, ni
         self.grids, self.nlcgrids = mf.grids, mf.nlcgrids
         self.veff, self.nlc = veff, nlc
+
+
+# Store only the isolated-atom projection. Geometry and spin occupations
+# of a molecule are never stored in this bounded, process-local table.
+_element_projections = {}
+
+
+def _basis_signature(mol, atom, shells):
+    from pyscf import gto
+    rows = []
+    for row in mol._bas[slice(*shells)]:
+        np_, nc = row[gto.NPRIM_OF], row[gto.NCTR_OF]
+        e, c = row[gto.PTR_EXP], row[gto.PTR_COEFF]
+        rows.append((int(row[gto.ANG_OF]), int(row[gto.KAPPA_OF]), int(np_), int(nc),
+                     mol._env[e:e+np_].tobytes(), mol._env[c:c+np_*nc].tobytes()))
+    return mol.atom_symbol(atom), int(mol.atom_charge(atom)), tuple(rows)
+
+
+def atomic_guess(mol, high_spin=False):
+    """Assemble MINAO in host memory for small molecular RKS calculations."""
+    from gpu4pyscf.scf import hf
+    from pyscf import gto
+    if (mol.cart or high_spin or mol.has_ecp() or not mol.natm
+            or max(mol.atom_charges()) > 96):
+        return hf.init_guess_by_minao(mol, high_spin)
+
+    conf, keys = {}, {}
+    atoms = [mol.atom_symbol(i) for i in range(mol.natm)]
+    slices = mol.aoslice_by_atom()
+    for i, name in enumerate(atoms):
+        if name in keys:
+            continue
+        if gto.is_ghost_atom(name) or slices[i, 2] == slices[i, 3]:
+            return hf.init_guess_by_minao(mol)
+        key = _basis_signature(mol, i, slices[i, :2])
+        keys[name] = key
+        conf[name] = _element_projections.get(key)
+    if any(v is None for v in conf.values()):
+        # The standard implementation projects the isolated atom onto
+        # the requested normalized basis. Keep host arrays across frames
+        # without tying the cached values to a GPU context or its streams.
+        projected = hf._atomic_minao_configs(mol)
+        if len(_element_projections) + len(conf) > 128:
+            _element_projections.clear()
+        for name, key in keys.items():
+            data = tuple(cp.asnumpy(a) for a in projected[name])
+            conf[name] = _element_projections[key] = data
+
+    n = sum(len(conf[name][0]) for name in atoms)
+    occ = np.empty(n)
+    coeff = np.zeros((mol.nao, n))
+    dm = np.zeros((mol.nao, mol.nao))
+    offset = 0
+    for name, (_, _, a, b) in zip(atoms, slices):
+        o, c, d = conf[name]
+        end = offset + len(o)
+        occ[offset:end] = o
+        coeff[a:b, offset:end] = c
+        dm[a:b, a:b] = d
+        offset = end
+    return tag_array(cp.asarray(dm), mo_coeff=cp.asarray(coeff), mo_occ=cp.asarray(occ))

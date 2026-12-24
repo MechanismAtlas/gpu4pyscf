@@ -196,6 +196,20 @@ def _dm_oo_from_cderi_uhf(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
     return dm_oo
 
 
+def _gradient_blocks(available, naux, npair, nao, nocc, sycl):
+    """Bound concurrent FP64 panels and keep space for both spin channels."""
+    batch = max(1, min(naux, int(available * .5 / (npair * 8))))
+    block = max(1, int(available * .4 / (nao * nao * 2 * 8)) // 8 * 8)
+    if sycl:
+        # USM allocations for the compressed tensor, dense matrix, spin
+        # contractions and the gather overlap in time. Avoid growing any
+        # single workspace to several GiB on a lightly loaded tile.
+        batch = min(batch, max(1, (2**30 - 1) // (8 * npair)))
+        cap = 2**29 // (8 * nao * max(nao, 2 * nocc))
+        block = min(block, max(1, cap // 8 * 8))
+    return batch, min(batch, block)
+
+
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         auxbasis_response=True, verbose=None,
                         omega=None, lr_factor=None, sr_factor=None,
@@ -236,7 +250,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
 
     mem_free = get_avail_mem(exclude_memory_pool=True)
     mem_avail = mem_free - 2*naux*nocc**2*8 - nao**2*8
-    batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
+    sycl = getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+    batch_size, blksize = _gradient_blocks(mem_avail, naux, nao_pair, nao, nocc, sycl)
 
     l_ctr_aux_offsets_pre = np.append(0, np.cumsum(auxmol.l_ctr_counts))
     l_ctr_aux_offsets_pre, uniq_l_ctr_aux_pre = _split_l_ctr_pattern(
@@ -252,7 +267,6 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     if can_reuse_cderi:
         dm_oo = _dm_oo_from_cderi_uhf(dfobj_cache, dm, hermi, aux_sorting_pre, verbose=log)
         aux_sorting = aux_sorting_pre
-        blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
         if j_factor != 0:
             auxvec = dm_oo.trace(axis1=2, axis2=3).sum(axis=0)
         if get_avail_mem(exclude_memory_pool=True) < 16e9:
@@ -265,7 +279,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         batch_size = min(batch_size, int((aux_offsets[1:]-aux_offsets[:-1]).max()))
         aux_batches = len(aux_offsets) - 1
 
-        blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
+        blksize = min(batch_size, blksize)
         log.debug1('%.3f GB free memory. nao_pair=%d naux=%d batch_size=%d blksize=%d',
                    mem_free*1e-9, nao_pair, naux, batch_size, blksize)
 
@@ -348,6 +362,12 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
     kern = _exchange_gradient_kernel(dm_tol)
     aux0 = aux1 = 0
+    # Combining spin and occupied axes into a contiguous contraction
+    # dimension lets oneMKL accumulate into dm_tensor directly. Otherwise
+    # einsum can allocate a second (nao,nao,dk) temporary on every block.
+    packed_right = None
+    if sycl:
+        packed_right = cp.ascontiguousarray(dm_factor_r.transpose(1, 0, 2))
     buf = cp.empty((nao_pair*batch_size))
     buf1 = cp.empty((blksize, nao, nao))
     # Non-Hermitian densities also use this buffer for an AO-sized transpose.
@@ -369,7 +389,10 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                 cp.multiply(dm[:,:,None], auxvec[aux0:aux1], out=dm_tensor)
                 beta = j_factor
             contract('nrji,nqj->niqr', dm_oo[:,aux0:aux1], dm_factor_l, out=tmp)
-            contract('niqr,npi->pqr', tmp, dm_factor_r, -k_factor, beta, out=dm_tensor)
+            if packed_right is None:
+                contract('niqr,npi->pqr', tmp, dm_factor_r, -k_factor, beta, out=dm_tensor)
+            else:
+                contract('pni,niqr->pqr', packed_right, tmp, -k_factor, beta, out=dm_tensor)
             if hermi == 1:
                 cp.take(dm_tensor.reshape(-1,dk), pair_addresses, axis=0,
                         out=compressed[:,k0:k1])

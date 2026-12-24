@@ -864,6 +864,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
 
         selected = None
+        coarse = False
         if sparse is None:
             blocks = dfobj.loop(blksize=blksize, unpack=with_k,
                                 unpack_tf32_pair=_use_split_tf32,
@@ -872,6 +873,11 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                 fp16_scale=_fp16_sc_c)
         else:
             prediction = getattr(dfobj, '_exchange_prediction', None)
+            # Use only the leading products in the first coarse-grid K.
+            # Predictions and gradient intermediates need both residuals.
+            coarse = (prediction is None and occupied_fit is None
+                      and getattr(dfobj, '_coarse_exchange', False)
+                      and sparse.supports_coarse())
             if prediction is not None and occupied_fit is None:
                 selected = prediction.select(dfobj, blksize, nao, get_avail_mem(exclude_memory_pool=True))
             blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, selected)
@@ -903,7 +909,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             r_p = int(rhok.data.ptr)
                             if sparse is not None:
                                 rhok = rhok.reshape(nao, nocc, nL)
-                                sparse.contract(rhok, a1)
+                                sparse.contract(rhok, a1, coarse=coarse)
                                 if occupied_fit is not None:
                                     stop = occ_start + len(cderi_tril)
                                     contract('ikL,il->Lkl', rhok[:, :, :len(cderi_tril)], fl_c,
@@ -949,7 +955,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     _used_syrk = True
                                 else:
                                     gemm_u16(1, 0, nao, nao, step, a2, src, k_dim, src, k_dim, 1.0, vk_p, nao)
-                            gemm_u16(1, 0, nao, nao, k_dim, a2 * inv_lo, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
+                            if not coarse:
+                                gemm_u16(1, 0, nao, nao, k_dim, a2 * inv_lo, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
                     rhok = None
                     continue
                 if _use_split_tf32 and isinstance(cderi, tuple):
