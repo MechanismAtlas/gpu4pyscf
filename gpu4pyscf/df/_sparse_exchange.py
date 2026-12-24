@@ -1,0 +1,266 @@
+# Licensed under the Apache License, Version 2.0.
+"""PVC exchange contractions over the existing screened AO pairs.
+
+The auxiliary block is contiguous, so a subgroup can use matrix units on a
+single irregular AO row. Plans have the same lifetime as a single DF build.
+"""
+
+import ctypes
+
+import cupy as cp
+import numpy as np
+
+from gpu4pyscf.lib.dpnp_helper import libdpnp_helper, split_to_bf16_pair
+
+
+def _ptr(a):
+    return ctypes.c_void_p(a.data.ptr)
+
+
+def _stream():
+    return ctypes.c_void_p(cp.cuda.get_current_stream().ptr)
+
+
+def _align(n, width):
+    return (n + width - 1) // width * width
+
+
+def _supported():
+    check = getattr(libdpnp_helper, 'sycl_pvc_exchange_supported', None)
+    return check is not None and check(_stream()) == 1
+
+
+class ExchangePrediction:
+    """Update the dominant auxiliary rows between complete exchange builds.
+
+    K is a sum of independent Gram matrices over auxiliary rows. Rank them
+    by the squared block maxima already available in the quantization
+    scales. At the first fine density, retain the contribution of the
+    smaller rows. Update the leading rows at most twice, then revert to
+    complete builds in the original order for convergence and gradients.
+    """
+
+    def __init__(self, state):
+        self.state = state
+        self.source = self.rows = self.tail = None
+
+    def select(self, df, block, nao, available):
+        step = self.state['fine_steps']
+        q = df._cderi[0]
+        if step in (2, 3) and q is self.source and self.tail is not None:
+            return self.rows[:self.cut]
+        if (step != 1 or len(q) < 4 * block or available < 40 * nao**2 + 1.e9
+                or not hasattr(libdpnp_helper, 'spk_decode_selected')):
+            return None
+        scales = df._cderi_scales[0]
+        weight = cp.empty(len(q), dtype=np.float32)
+        # A zero block is stored with unit scale. Limit temporary memory
+        # independently of the number of auxiliary functions.
+        chunk = max(1, (1 << 25) // scales.shape[1])
+        for i in range(0, len(q), chunk):
+            s = scales[i:i+chunk]
+            weight[i:i+len(s)] = cp.sum(cp.where(s == 1., 0., s*s), axis=1)
+        indices = np.argsort(-weight.get(), kind='stable')
+        self.source = q
+        self.cut = len(q) // (4 * block) * block
+        self.rows = cp.asarray(indices, dtype=np.int32)
+        return self.rows
+
+    def capture(self, vk, cross, lower):
+        """Snapshot the leading rows from the running split-product sum."""
+        term = cross.astype(np.float64)
+        self.prefix = vk.astype(np.float64) + (term + term.transpose(0, 1, 3, 2))
+        if lower:
+            from gpu4pyscf.lib.cupy_helper import hermi_triu
+            hermi_triu(self.prefix[0, 0], hermi=1, inplace=True)
+
+    def complete(self, vk):
+        if self.tail is None:
+            self.tail = vk - self.prefix
+            self.prefix = None
+        else:
+            vk += self.tail
+            self.state['predicted_step'] = self.state['fine_steps']
+
+
+def _exchange_rows(addr, nao):
+    """Group AO rows with identical sparsity, keeping j in ascending order."""
+    i, j = np.divmod(addr, nao)
+    ids = np.arange(len(addr), dtype=np.int32)
+    source = np.full((nao, nao), -1, dtype=np.int32)
+    source[i, j] = ids
+    # A shell pair may contain both orientations. Match the first writer
+    # selected by DF.loop, preserving the scale for that packed entry.
+    rev = source[j, i]
+    first = (rev < 0) | (ids <= rev)
+    mask = (source >= 0) | (source.T >= 0)
+    _, rows, pattern = np.unique(np.packbits(mask, axis=1), axis=0,
+                                 return_index=True, return_inverse=True)
+    pattern = pattern.ravel()
+    active = mask[rows]
+    counts = _align(active.sum(axis=1, dtype=np.int32), 16)
+    sizes = counts[pattern]
+    offsets = np.cumsum(counts, dtype=np.int32) - counts
+    starts = np.cumsum(sizes, dtype=np.int32) - sizes
+    pos = active.cumsum(axis=1, dtype=np.int32) - 1
+    row, col = active.nonzero()
+    gather = np.full(int(counts.sum()), -1, dtype=np.int32)
+    gather[offsets[row] + pos[row, col]] = col
+    # Map each stored integral to at most two slots in the packed B operand.
+    loc = np.full((len(addr), 2), -1, dtype=np.int32)
+    loc[first, 0] = (starts[i] + pos[pattern[i], j])[first]
+    other = first & (i != j)
+    loc[other, 1] = (starts[j] + pos[pattern[j], i])[other]
+    meta = np.column_stack((np.arange(nao, dtype=np.int32), offsets[pattern],
+                            starts, sizes))
+    return gather, loc, meta, int(sizes.sum())
+
+
+class Exchange:
+    """Compute R[i,o,L] = sum_j B[L,i,j] C[j,o] in scaled split FP16."""
+
+    block = 64
+
+    @classmethod
+    def plan(cls, df, nao, nocc, available):
+        nao, nocc = int(nao), int(nocc)
+        source = df._cderi_idx[0]
+        cached = getattr(df, '_sparse_exchange', None)
+        if (cached is not None and cached.source is source
+                and (nao, nocc) == (cached.nao, cached.nocc)):
+            return cached
+        if (nao > 6144 or len(source) * 4 > nao**2 or not _supported()
+                or not hasattr(libdpnp_helper, 'spk_decode_group')
+                or not df._cderi_scales):
+            return None
+        blocks = (len(source) + 63) // 64
+        pitch = df._cderi_scales[0].shape[1]
+        shift = {blocks: 6, 4 * blocks: 4, 16 * blocks: 2}.get(pitch)
+        if shift is None:
+            return None
+        gather, loc, meta, size = _exchange_rows(cp.asnumpy(source), nao)
+        padded = _align(nocc, 16)
+        # C pairs, B pairs, the projected R and its two split components.
+        need = (4 * (len(gather) * padded + size * cls.block)
+                + 8 * nao * nocc * cls.block + gather.nbytes + loc.nbytes + meta.nbytes)
+        if (need > available * .45 or len(gather) * padded >= 2**31
+                or size * cls.block >= 2**31 or not size):
+            return None
+        obj = cls()
+        obj.nao, obj.nocc, obj.source = nao, nocc, source
+        obj.pitch, obj.shift = pitch, shift
+        obj.gather = cp.asarray(gather)
+        obj.loc = cp.asarray(loc)
+        obj.meta = cp.asarray(meta, order='C')
+        obj.ah = cp.zeros((padded, len(gather)), dtype=np.uint16)
+        obj.al = cp.zeros_like(obj.ah)
+        obj.bh = cp.zeros((size, cls.block), dtype=np.uint16)
+        obj.bl = cp.zeros_like(obj.bh)
+        df._sparse_exchange = obj
+        return obj
+
+    def blocks(self, df, coeff, scale, rows=None):
+        hi, lo = coeff
+        err = libdpnp_helper.spk_arows(
+            _ptr(hi), _ptr(lo), _ptr(self.gather), _ptr(self.ah), _ptr(self.al),
+            len(self.gather), self.nocc, _stream())
+        if err:
+            raise RuntimeError('SYCL exchange coefficient gather failed')
+        q, scales = df._cderi[0], df._cderi_scales[0]
+        # Only exchange-only builds may request a subset. Decode the chosen
+        # rows directly rather than gathering a second large integral tensor.
+        source = q if rows is None else rows
+        for p in range(0, len(source), self.block):
+            sub = source[p:p+self.block]
+            args = (_ptr(self.loc), _ptr(self.bh), _ptr(self.bl), q.shape[1],
+                    self.block, len(sub), self.pitch, self.shift, ctypes.c_float(scale))
+            if rows is None:
+                err = libdpnp_helper.spk_decode_group(
+                    _ptr(sub), _ptr(scales[p:]), *args, _stream())
+            else:
+                err = libdpnp_helper.spk_decode_selected(
+                    _ptr(q), _ptr(scales), *args, _ptr(sub), _stream())
+            if err:
+                raise RuntimeError('SYCL exchange unpack failed')
+            yield (self.bh, self.bl), sub
+
+    def contract(self, out, alpha):
+        err = libdpnp_helper.spk_gemm(
+            _ptr(self.ah), _ptr(self.al), _ptr(self.bh), _ptr(self.bl),
+            _ptr(self.meta), _ptr(out), self.nao, len(self.gather),
+            self.nocc, self.block, ctypes.c_float(alpha), _stream())
+        if err:
+            raise RuntimeError('SYCL sparse exchange contraction failed')
+
+    def add_gram(self, gemm, src, dest, stride, step, alpha):
+        """Accumulate the lower triangle of the high product in row-major order."""
+        n = self.nao
+        # Use two rectangles instead of many small rank updates. Keep the
+        # trailing square a multiple of 128 for the matrix engine. oneMKL
+        # views the row-major destination as column-major, hence m <= n.
+        cut = n - ((n + 128) // 256) * 128
+        for lo, hi in ((0, cut), (cut, n)):
+            x = src + 2 * lo * stride  # FP16 input
+            y = dest + 4 * lo * (n + 1)  # FP32 diagonal offset
+            if gemm(1, 0, hi-lo, n-lo, step, alpha, x, stride, x, stride, 1., y, n):
+                raise RuntimeError('SYCL exchange Gram update failed')
+
+
+def _gradient_rows(addr, nao):
+    """Index the output by (j, i // 32). Negative slots are skipped."""
+    i, j = np.divmod(addr, nao)
+    blocks = (nao + 31) // 32
+    keys = j * blocks + i // 32
+    present = np.zeros(nao * blocks, dtype=bool)
+    present[keys] = True
+    jobs = np.flatnonzero(present).astype(np.int32)
+    inv = np.empty(len(present), dtype=np.int32)
+    inv[jobs] = np.arange(len(jobs), dtype=np.int32)
+    slots = np.full((len(jobs), 32), -1, dtype=np.int32)
+    slots[inv[keys], i % 32] = np.arange(len(addr), dtype=np.int32)
+    if np.count_nonzero(slots >= 0) != len(addr):
+        return None
+    return np.column_stack((jobs % blocks * 32, jobs // blocks)), slots
+
+
+class ExchangeGradient:
+    """Contract the second occupied factor directly into packed Rys order."""
+
+    @classmethod
+    def plan(cls, addr, coeff):
+        nao, nocc = map(int, coeff.shape)
+        if (nao > 8192 or not len(addr) or len(addr) * 3 > nao**2
+                or not _supported()):
+            return None
+        mapping = _gradient_rows(cp.asnumpy(addr), nao)
+        if mapping is None:
+            return None
+        obj = cls()
+        obj.nao, obj.nocc = nao, nocc
+        obj.padded = _align(nocc, 16)
+        obj.ij, obj.slots = (cp.asarray(x, order='C') for x in mapping)
+        a = cp.zeros((_align(nao, 32), obj.padded), dtype=np.float32)
+        a[:nao, :nocc] = coeff
+        obj.ah = cp.empty(a.shape, dtype=np.uint16)
+        obj.al = cp.empty_like(obj.ah)
+        split_to_bf16_pair(a, obj.ah, obj.al)
+        obj.bh = cp.empty((nao, obj.padded, 64), dtype=np.uint16)
+        obj.bl = cp.empty_like(obj.bh)
+        return obj
+
+    def contract(self, tmp, alpha, out):
+        # Transpose and split the first contraction, zeroing both ragged
+        # dimensions. The final output is a *view* of a wider Rys batch.
+        dk = int(tmp.shape[0])
+        assert 0 < dk <= 64 and out.shape[1] == dk and out.strides[1] == 8
+        err = libdpnp_helper.sycl_spgrad_transform(
+            _ptr(tmp), _ptr(self.bh), _ptr(self.bl), self.nao, self.nocc,
+            self.padded, dk, 64, _stream())
+        if err:
+            raise RuntimeError('SYCL exchange gradient transform failed')
+        err = libdpnp_helper.sycl_spgrad(
+            _ptr(self.ah), _ptr(self.al), _ptr(self.bh), _ptr(self.bl), _ptr(out),
+            _ptr(self.ij), _ptr(self.slots), len(self.ij), self.padded, dk,
+            64, out.strides[0] // 8, ctypes.c_float(alpha), _stream())
+        if err:
+            raise RuntimeError('SYCL sparse exchange gradient contraction failed')

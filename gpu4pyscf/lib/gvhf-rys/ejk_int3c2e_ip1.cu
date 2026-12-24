@@ -28,6 +28,9 @@
 #define GOUT_WIDTH      54
 
 #include "unrolled_ejk_int3c2e_ip1.cu"
+#ifdef USE_SYCL
+#include "direct_ip1.cuh"
+#endif
 
 __global__ static
 void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
@@ -36,7 +39,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                             int *shl_pair_offsets, uint32_t *bas_ij_idx,
                             int *ksh_offsets, int *gout_stride_lookup,
                             int *ao_pair_loc, int aux_offset, int naux,
-                            double dm_tol)
+                            double dm_tol, bool direct)
 {
     setup_context();
     DECLARE_SHARED(int, shl_pair0);
@@ -99,6 +102,11 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
         nsp_per_block = nst_per_block / aux_per_block;
     }
     __syncthreads();
+#ifdef USE_SYCL
+    if (direct && direct_ip1::Kernels::handles(li, lj, lk)) {
+        return;
+    }
+#endif
     if (n_dm == 1 &&
         int3c2e_ip1_unrolled(ejk, ejk_aux, dm, density_auxvec,
             envs, rys,
@@ -782,7 +790,74 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
 }
 
 extern "C" {
-// For exchange energy (density_auxvec==NULL), n_dm must be 1
+// For exchange energy (density_auxvec==NULL), n_dm must be 1.
+// Each output has shape [stripes, natm, 3]. General kernels accumulate
+// into stripe zero. The caller reduces stripes after the final batch.
+int sum_ejk_int3c2e_ip1_striped(int stripes, double dm_tol, double *ejk, double *ejk_aux,
+                    double *dm, double *density_auxvec, int n_dm,
+                    RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
+                    int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
+                    int *ksh_offsets, int *gout_stride_lookup,
+                    int *ao_pair_loc, int aux_offset,
+                    int nao, int npairs, int naux, int natm, cudaStream_t stream)
+{
+    if (stripes < 1 || (stripes & (stripes - 1))) {
+        return 1;
+    }
+    bool direct = false;
+#ifdef USE_SYCL
+    // Keep the original entry point and ordinary Coulomb work on the
+    // general kernel. The caller chooses stripes based on the problem size.
+    direct = dm_tol > 1e-12 && density_auxvec == nullptr && n_dm == 1 &&
+             rys->type == RYS_MIXED && stripes > 1;
+#endif
+    if (density_auxvec != NULL) {
+        dm_tol = 1e-12;
+    } else {
+        const char *env_tol = getenv("GPU4PYSCF_KGRAD_DM_TOL");
+        if (env_tol && env_tol[0]) {
+            double v = atof(env_tol);
+            if (v >= 0.0) dm_tol = v;
+        }
+    }
+#ifdef USE_SYCL
+    if (direct) {
+        direct_ip1::Work w = {ejk, ejk_aux, dm, bas_ij_idx, shl_pair_offsets,
+                              ksh_offsets, ao_pair_loc, aux_offset, naux, dm_tol,
+                              stripes - 1, 3 * natm};
+        direct_ip1::Kernels::launch(*envs, *rys, w, nbatches_shl_pair, nbatches_ksh, 256, stream);
+    }
+#endif
+    auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
+    auto threads = make_block(THREADS);
+    cudaFuncSetAttribute(sum_ejk_int3c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
+    LAUNCH_KERNEL( sum_ejk_int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
+        ejk, ejk_aux, dm, density_auxvec, n_dm, *envs, *rys,
+        shl_pair_offsets, bas_ij_idx, ksh_offsets, gout_stride_lookup,
+        ao_pair_loc, aux_offset, naux, dm_tol, direct);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in ejk_int3c2e_ip1: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
+int sum_ejk_int3c2e_ip1_with_tol(double dm_tol, double *ejk, double *ejk_aux,
+                    double *dm, double *density_auxvec, int n_dm,
+                    RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
+                    int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
+                    int *ksh_offsets, int *gout_stride_lookup,
+                    int *ao_pair_loc, int aux_offset,
+                    int nao, int npairs, int naux, int natm, cudaStream_t stream)
+{
+    return sum_ejk_int3c2e_ip1_striped(1, dm_tol, ejk, ejk_aux, dm, density_auxvec, n_dm,
+            envs, rys, shm_size, nbatches_shl_pair, nbatches_ksh, shl_pair_offsets,
+            bas_ij_idx, ksh_offsets, gout_stride_lookup, ao_pair_loc, aux_offset,
+            nao, npairs, naux, natm, stream);
+}
+
+// Keep the default threshold and calling convention for all existing clients.
 int sum_ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
                     double *dm, double *density_auxvec, int n_dm,
                     RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
@@ -791,27 +866,10 @@ int sum_ejk_int3c2e_ip1(double *ejk, double *ejk_aux,
                     int *ao_pair_loc, int aux_offset,
                     int nao, int npairs, int naux, int natm, cudaStream_t stream)
 {
-    double dm_tol = 1e-12;
-    if (density_auxvec == NULL) {
-        const char *env_tol = getenv("GPU4PYSCF_KGRAD_DM_TOL");
-        if (env_tol && env_tol[0]) {
-            double v = atof(env_tol);
-            if (v >= 0.0) dm_tol = v;
-        }
-    }
-    auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
-    auto threads = make_block(THREADS);
-    cudaFuncSetAttribute(sum_ejk_int3c2e_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    LAUNCH_KERNEL( sum_ejk_int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
-        ejk, ejk_aux, dm, density_auxvec, n_dm, *envs, *rys,
-        shl_pair_offsets, bas_ij_idx, ksh_offsets, gout_stride_lookup,
-        ao_pair_loc, aux_offset, naux, dm_tol);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in ejk_int3c2e_ip1: %s\n", cudaGetErrorString(err));
-        return 1;
-    }
-    return 0;
+    return sum_ejk_int3c2e_ip1_with_tol(1e-12, ejk, ejk_aux, dm, density_auxvec, n_dm,
+            envs, rys, shm_size, nbatches_shl_pair, nbatches_ksh, shl_pair_offsets,
+            bas_ij_idx, ksh_offsets, gout_stride_lookup, ao_pair_loc, aux_offset,
+            nao, npairs, naux, natm, stream);
 }
 
 int ejk_int3c2e_ip1(double *ejk, double *ejk_aux,

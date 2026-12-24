@@ -403,6 +403,7 @@ int init_mixed_rys_table(RysTableDesc **device, const RysTableDesc *previous,
     int patches = 0;
     for (int n = 1; n <= RYS_MAX_ROOTS; ++n) {
         RysOrderDesc &ord = desc.ord[n];
+        ord.lr_sr_ratio = ratio;
         // Grid sizes for the 49-term fit over 0.2 <= LR/SR <= 7.
         ord.nt = n == 1 ? 100 : n == 2 ? 84 : 80;
         ord.ns = n == 1 ? 256 : n <= 5 ? 208 : 224 + 24 * (n-6);

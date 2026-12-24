@@ -123,7 +123,7 @@ class Int3c2eOpt:
         self._int3c2e_envs = None
         self.bas_ij_cache = None
 
-    def build(self, cutoff=1e-14, tril=True):
+    def build(self, cutoff=1e-14, tril=True, *, max_group_size=None):
         auxmol = self.auxmol = SortedMole.from_cell(self.auxmol)
         mol = SortedMole.from_cell(self.mol)
         assert mol.uniq_l_ctr[:,0].max() <= LMAX
@@ -132,6 +132,8 @@ class Int3c2eOpt:
         # If a l_ctr group has too many shells, the ao_pair batching in
         # evaluator method may fail.
         group_size = int((get_avail_mem() * .2 / (8 * auxmol.nao))**.5)
+        if max_group_size is not None:
+            group_size = min(group_size, max_group_size)
         ls = mol.uniq_l_ctr[:,0]
         nf = (ls + 1) * (ls + 2) // 2
         group_nao = np.bincount(mol.contraction_group_ids,
@@ -153,9 +155,8 @@ class Int3c2eOpt:
             mol.natm, mol.nbas, _atm, _bas, _env, ao_loc)
 
         bas_pair_cache = _cache_q_cond_and_non0pairs(
-            mol, self._int3c2e_envs, cutoff, tril=tril)
-        self.bas_ij_cache = {
-            k: cp.sort(v[0]) for k, v in mol.iter_pair_by_contraction_group(bas_pair_cache)}
+            mol, self._int3c2e_envs, cutoff, tril=tril, pairs_only=True)
+        self.bas_ij_cache = dict(mol.iter_pair_by_contraction_group(bas_pair_cache))
         return self
 
     @property
@@ -498,13 +499,24 @@ class Int3c2eOpt:
         nbas = mol.nbas
         ao_loc = mol.ao_loc_nr(cart=cart)
         nao = int(ao_loc[-1])
-        ao_loc = cp.asarray(ao_loc)
+        # For compact molecules, copy the shell list once and assemble
+        # these small integer tables on the host. This avoids hundreds
+        # of tiny SYCL launches and scalar synchronizations per build.
+        pairs = self.bas_ij_cache
+        xp = cp
+        if getattr(cp, '__gpu4pyscf_cupy_facade__', False) and nao < 2048:
+            xp = np
+            blocks = list(pairs.values())
+            offsets = np.cumsum([len(block) for block in blocks])
+            packed = cp.hstack(blocks).get()
+            pairs = dict(zip(pairs, np.split(packed, offsets[:-1])))
+        ao_loc = xp.asarray(ao_loc)
         uniq_l = mol.uniq_l_ctr[:,0]
         if cart:
             nf = (uniq_l + 1) * (uniq_l + 2) // 2
         else:
             nf = uniq_l * 2 + 1
-        carts = [cp.arange(n) for n in nf]
+        carts = [xp.arange(n) for n in nf]
         # diag stores the indices for cderi_row that corresponds to
         # the diagonal blocks. Note this index array can contain some of the
         # off-diagonal elements which happen to be the off-diagonal elements
@@ -512,27 +524,29 @@ class Int3c2eOpt:
         offset = 0
         diag = []
         ao_pair_addresses = []
-        for (i, j), bas_ij in self.bas_ij_cache.items():
+        for (i, j), bas_ij in pairs.items():
             ish, jsh = divmod(bas_ij, nbas)
             iaddr = ao_loc[ish,None] + carts[i]
             jaddr = ao_loc[jsh,None] + carts[j]
             ao_pair_addresses.append((iaddr[:,None,:] * nao + jaddr[:,:,None]).ravel())
             if i == j: # the diagonal blocks
                 nfi = nf[i]
-                idx = cp.where(ish == jsh)[0]
-                addr = offset + idx[:,None] * (nfi*nfi) + cp.arange(nfi*nfi)
+                idx = xp.where(ish == jsh)[0]
+                addr = offset + idx[:,None] * (nfi*nfi) + xp.arange(nfi*nfi)
                 diag.append(addr.ravel())
             offset += len(bas_ij) * nf[i] * nf[j]
-        ao_pair_addresses = cp.hstack(ao_pair_addresses)
-        diag = cp.hstack(diag)
+        ao_pair_addresses = xp.hstack(ao_pair_addresses)
+        diag = xp.hstack(diag)
 
         if original_ao_order:
             ao_idx_mapping = np.empty(nao, dtype=int)
             ao_idx_mapping[mol.get_ao_idx(cart)] = np.arange(nao)
-            ao_idx_mapping = cp.array(ao_idx_mapping)
+            ao_idx_mapping = xp.asarray(ao_idx_mapping)
             i, j = divmod(ao_pair_addresses, nao)
             ao_pair_addresses = ao_idx_mapping[i] * nao + ao_idx_mapping[j]
 
+        if xp is np:
+            return cp.asarray(ao_pair_addresses), cp.asarray(diag)
         return ao_pair_addresses, diag
 
 def _conc_locs(ao_loc1, ao_loc2):

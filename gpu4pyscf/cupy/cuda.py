@@ -874,26 +874,23 @@ def _wrap_with_master_queue(mod, names):
         wrapper.__wrapped__ = orig
         setattr(mod, name, wrapper)
 
+# dpnp copies to Fortran storage *inside* eigh, then attaches a Python
+# keep-alive task to that copy. oneMKL can wait for it from sytrd while
+# holding the GIL. Drain at the extension boundary, after the copy, and
+# only for these blocking drivers. BLAS submissions must stay asynchronous.
 _DPNP_NATIVE_BLOCKING = {
-    "dpnp.backend.extensions.blas._blas_impl": (
-        "_dot", "_dotc", "_dotu", "_gemm", "_gemm_batch", "_gemv", "_syrk",
-    ),
     "dpnp.backend.extensions.lapack._lapack_impl": (
-        "_geqrf", "_geqrf_batch", "_gesv", "_gesv_batch", "_gesvd",
-        "_gesvd_batch", "_getrf", "_getrf_batch", "_getri_batch", "_getrs",
-        "_getrs_batch", "_heevd", "_heevd_batch", "_orgqr", "_orgqr_batch",
-        "_potrf", "_potrf_batch", "_syevd", "_syevd_batch", "_ungqr",
-        "_ungqr_batch",
+        "_heevd", "_heevd_batch", "_syevd", "_syevd_batch",
     ),
 }
 
 
 def _drain_then(orig):
     def wrapper(*args, **kwargs):
-        try:
-            _master_queue().wait()
-        except Exception:
-            pass
+        queue = args[0] if args else kwargs.get("sycl_queue")
+        if not hasattr(queue, "wait"):
+            queue = _master_queue()
+        queue.wait()
         return orig(*args, **kwargs)
 
     wrapper.__name__ = getattr(orig, "__name__", "wrapped")
@@ -978,6 +975,7 @@ def _bootstrap():
     # Layer 4d: dpnp.linalg outputs (cholesky/solve/eigh/...). Same gap
     # family as 4c -- oneMKL results allocated inside dpnp C++.
     _wrap_linalg_allocating_funcs()
+    _wrap_blocking_lapack()
     # Layer 4e SAFETY NET ): wrong-type (numpy-into-dpnp)
     # usage is fixed at the gpu4pyscf call sites — this shim is a dormant
     # backstop so a missed site fails soft instead of crashing a run.
@@ -1552,6 +1550,11 @@ class _Cublas:
                 ctypes.c_void_p, ctypes.c_long,
                 ctypes.c_double, ctypes.c_void_p, ctypes.c_long]
             lib.onemkl_dgemm.restype = None
+            if hasattr(lib, 'onemkl_dtrmm_lower'):
+                lib.onemkl_dtrmm_lower.argtypes = [
+                    ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_long,
+                    ctypes.c_void_p, ctypes.c_long]
+                lib.onemkl_dtrmm_lower.restype = ctypes.c_int
             lib.onemkl_sgemm.argtypes = [
                 ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long, ctypes.c_long,
                 ctypes.c_float, ctypes.c_void_p, ctypes.c_long,

@@ -19,9 +19,19 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "gpu_compat.h"
+#ifdef USE_SYCL
+#include <limits>
+#include "wb97mv.cuh"
+#endif
 
 #define THREADS         16
 #define RBLKSIZE        16
+// Decode one full PVC subgroup of auxiliary rows per pair.
+#ifdef USE_SYCL
+#define FP16_RBLKSIZE   32
+#else
+#define FP16_RBLKSIZE   RBLKSIZE
+#endif
 #define CBLKSIZE        64
 #define STRIDE          4
 #define OF_COMPLEX      2
@@ -165,6 +175,7 @@ void d_t_kernel(double *out, size_t out_stride,
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             double s = buf[aux_id][k];
@@ -208,6 +219,7 @@ void z_d_t_kernel(double2 *out, size_t out_stride,
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             double2 s = buf[aux_id][k];
@@ -247,6 +259,7 @@ void d_t_kernel_f32_to_f32(float *out, size_t out_stride,
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             float s = buf[aux_id][k];
@@ -290,6 +303,7 @@ void d_t_kernel_f32_to_f64(double *out, size_t out_stride,
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             double s = (double)buf[aux_id][k];
@@ -300,6 +314,76 @@ void d_t_kernel_f32_to_f64(double *out, size_t out_stride,
         }
     }
 }
+
+#ifdef USE_SYCL
+// Each lane loads an entire 16-pair scale group. Adjacent lanes read
+// adjacent auxiliary indices, then exchange packed words in local
+// memory to write contiguous pairs. The ninth word holds the scale
+// and makes the row pitch odd to avoid bank conflicts.
+constexpr int PACK_AUX = 32;
+constexpr int PACK_GROUPS = 8;
+
+__global__ static
+void quantize_transpose_i16(int16_t *q, float *scales, const double *src,
+                            int stride, int aux_off, int naux, int npairs,
+                            int nscale, int b0, int nb, int start, int nsrc)
+{
+    setup_context();
+    constexpr int threads = PACK_AUX * PACK_GROUPS;
+    DECLARE_SHARED(uint32_t, tile, [threads][9]);
+    int t = threadIdx_x;
+    int aux0 = blockIdx_x * PACK_AUX;
+    int group0 = blockIdx_y * PACK_GROUPS;
+    int l = aux0 + t % PACK_AUX;
+    int g = group0 + t / PACK_AUX;
+    int pair = b0 * CBLKSIZE + g * 16;
+    int row = start + g * 16;
+    double values[16], mx = 0.;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        double v = 0.;
+        if (l < naux && g < 4 * nb && pair + i < npairs && row + i < nsrc)
+            v = src[size_t(row + i) * stride + aux_off + l];
+        values[i] = v;
+        mx = sycl::fmax(mx, sycl::fabs(v));
+    }
+    float scale = mx > 0. ? float(mx / 32767.) : 1.f;
+    double inv = mx > 0. ? 1. / double(scale) : 0.;
+    sycl::vec<int16_t, 16> a;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        double z = values[i] * inv;
+        int d = int(z + (z >= 0. ? .5 : -.5));
+        a[i] = int16_t(sycl::max(-32767, sycl::min(32767, d)));
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        tile[t][i] = uint16_t(a[2*i]) | (uint32_t(uint16_t(a[2*i+1])) << 16);
+    tile[t][8] = sycl::bit_cast<uint32_t>(scale);
+    __syncthreads();
+
+    l = aux0 + t / PACK_GROUPS;
+    g = group0 + t % PACK_GROUPS;
+    if (l < naux && g < 4 * nb) {
+        int s = (t % PACK_GROUPS) * PACK_AUX + t / PACK_GROUPS;
+        scales[size_t(l) * nscale + 4*b0 + g] = sycl::bit_cast<float>(tile[s][8]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int k = t + i * threads;
+        int x = k / 8 % PACK_GROUPS, y = k / (8 * PACK_GROUPS);
+        int offset = k % 8;
+        uint32_t word = tile[x * PACK_AUX + y][offset];
+        int p = b0 * CBLKSIZE + (group0 + x) * 16 + 2 * offset;
+        if (aux0 + y < naux && group0 + x < 4 * nb && p < npairs) {
+            // A row may have an odd number of pairs.
+            auto out = q + size_t(aux0 + y) * npairs + p;
+            out[0] = int16_t(word);
+            if (p + 1 < npairs) out[1] = int16_t(word >> 16);
+        }
+    }
+}
+#endif
 
 __global__ static
 void quantize_f64_to_i16_blk_kernel(int16_t *q_out, float *scales_out,
@@ -324,21 +408,27 @@ void quantize_f64_to_i16_blk_kernel(int16_t *q_out, float *scales_out,
         val = src[(size_t)p_local * src_stride + (size_t)(aux_off + L)];
     }
 
+    // Scale rows have one, four or sixteen entries per physical block.
+    size_t blocks = (npairs_total + CBLKSIZE - 1) / CBLKSIZE;
+    int groups = nblk_total == blocks ? 1 : (nblk_total == 4 * blocks ? 4 : 16);
+    int width = CBLKSIZE / groups;
+    int group = tx / width;
+    int lane = tx % width;
     DECLARE_SHARED(double, smax, [CBLKSIZE]);
     smax[tx] = fabs(val);
     __syncthreads();
-    for (int s = CBLKSIZE >> 1; s > 0; s >>= 1) {
-        if (tx < s) {
+    for (int s = width >> 1; s > 0; s >>= 1) {
+        if (lane < s) {
             double o = smax[tx + s];
             if (o > smax[tx]) smax[tx] = o;
         }
         __syncthreads();
     }
-    double max_abs = smax[0];
+    double max_abs = smax[group * width];
     float sc = (max_abs > 0.0) ? (float)(max_abs / 32767.0) : 1.0f;
     double inv_sc = (max_abs > 0.0) ? (1.0 / (double)sc) : 0.0;
-    if (tx == 0) {
-        scales_out[(size_t)L * nblk_total + (size_t)b_global] = sc;
+    if (lane == 0) {
+        scales_out[(size_t)L * nblk_total + (size_t)b_global * groups + group] = sc;
     }
     if (valid) {
         double scaled = val * inv_sc;
@@ -347,6 +437,14 @@ void quantize_f64_to_i16_blk_kernel(int16_t *q_out, float *scales_out,
         if (iv < -32767) iv = -32767;
         q_out[(size_t)L * npairs_total + p_global] = (int16_t)iv;
     }
+}
+
+__device__ static inline size_t scale_index(size_t npairs, size_t nblk, int bx, int tx)
+{
+    size_t blocks = (npairs + CBLKSIZE - 1) / CBLKSIZE;
+    if (nblk == blocks) return bx;
+    if (nblk == 4 * blocks) return bx * 4 + tx / 16;
+    return bx * 16 + tx / 4;
 }
 
 __global__ static
@@ -373,7 +471,7 @@ void d_t_kernel_i16_blk_to_f64(double *out, size_t out_stride,
     if (pair_start+tx < npairs) {
         for (int k = ty; k < min(RBLKSIZE, daux-aux_start); k += STRIDE) {
             size_t row = (size_t)(aux0 + aux_start + k);
-            double sc = (double)scales[row * Nblk + (size_t)bx];
+            double sc = (double)scales[row * Nblk + scale_index(Npairs, Nblk, bx, tx)];
             buf[k][tx] = sc * (double)cderi[row * Npairs + pair_start + tx];
         }
     }
@@ -384,6 +482,7 @@ void d_t_kernel_i16_blk_to_f64(double *out, size_t out_stride,
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             double s = buf[aux_id][k];
@@ -419,7 +518,7 @@ void d_t_kernel_i16_blk_to_f32(float *out, size_t out_stride,
     if (pair_start+tx < npairs) {
         for (int k = ty; k < min(RBLKSIZE, daux-aux_start); k += STRIDE) {
             size_t row = (size_t)(aux0 + aux_start + k);
-            float sc = scales[row * Nblk + (size_t)bx];
+            float sc = scales[row * Nblk + scale_index(Npairs, Nblk, bx, tx)];
             buf[k][tx] = sc * (float)cderi[row * Npairs + pair_start + tx];
         }
     }
@@ -430,6 +529,7 @@ void d_t_kernel_i16_blk_to_f32(float *out, size_t out_stride,
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             float s = buf[aux_id][k];
@@ -498,6 +598,7 @@ void d_t_kernel_f32_to_tf32_pair(float *out_hi, float *out_lo, size_t out_stride
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             float s = buf[aux_id][k];
@@ -539,7 +640,7 @@ void d_t_kernel_i16_blk_to_tf32_pair(float *out_hi, float *out_lo, size_t out_st
     if (pair_start+tx < npairs) {
         for (int k = ty; k < min(RBLKSIZE, daux-aux_start); k += STRIDE) {
             size_t row = (size_t)(aux0 + aux_start + k);
-            float sc = scales[row * Nblk + (size_t)bx];
+            float sc = scales[row * Nblk + scale_index(Npairs, Nblk, bx, tx)];
             buf[k][tx] = sc * (float)cderi[row * Npairs + pair_start + tx];
         }
     }
@@ -550,6 +651,7 @@ void d_t_kernel_i16_blk_to_tf32_pair(float *out_hi, float *out_lo, size_t out_st
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             float s = buf[aux_id][k];
@@ -614,6 +716,7 @@ void d_t_kernel_f32_to_bf16_pair(uint16_t *out_hi, uint16_t *out_lo, size_t out_
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             uint16_t h, l;
@@ -654,7 +757,7 @@ void d_t_kernel_i16_blk_to_bf16_pair(uint16_t *out_hi, uint16_t *out_lo, size_t 
     if (pair_start+tx < npairs) {
         for (int k = ty; k < min(RBLKSIZE, daux-aux_start); k += STRIDE) {
             size_t row = (size_t)(aux0 + aux_start + k);
-            float sc = scales[row * Nblk + (size_t)bx];
+            float sc = scales[row * Nblk + scale_index(Npairs, Nblk, bx, tx)];
             buf[k][tx] = sc * (float)cderi[row * Npairs + pair_start + tx];
         }
     }
@@ -665,6 +768,7 @@ void d_t_kernel_i16_blk_to_bf16_pair(uint16_t *out_hi, uint16_t *out_lo, size_t 
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             uint16_t h, l;
@@ -708,6 +812,44 @@ void split_f64_to_bf16_pair_kernel(uint16_t *hi, uint16_t *lo, const double *src
         lo[i] = l;
     }
 }
+
+#ifdef USE_SYCL
+// Each grid point supplies the scalar product and three tau products.
+// For a derivative D and kinetic weight w, split A = D sqrt(abs(w)).
+// Multiplying the high part by sign(w) is exact even in BF16. The low
+// array on the right is needed only for the scalar product (plane zero).
+__global__ static
+void mgga_bf16_weights_kernel(uint16_t *hi, uint16_t *lo, uint16_t *ah, uint16_t *al,
+                              const double *ao, const double *wv, int nao, int ng)
+{
+    setup_context();
+    const int g = blockIdx_x * blockDim_x + threadIdx_x;
+    if (g >= ng) return;
+    const size_t idx = (size_t)blockIdx_y * ng + g;
+    const size_t n = (size_t)nao * ng;
+    const double x0 = ao[idx];
+    double w = x0 * wv[g];
+    uint16_t h, l;
+    _split_f32_to_bf16_pair(static_cast<float>(x0), h, l);
+    ah[idx] = h;
+    al[idx] = l;
+    const double tau = wv[4*ng+g];
+    const double root = sycl::sqrt(fabs(tau));
+    const uint16_t sign = tau < 0 ? 0x8000 : 0;
+    for (int k = 1; k < 4; ++k) {
+        const size_t i = k*n + idx;
+        const double a = ao[i];
+        w += a * wv[k*ng+g];
+        _split_f32_to_bf16_pair(static_cast<float>(a*root), h, l);
+        ah[i] = h;
+        al[i] = l;
+        hi[i] = h ^ sign;
+    }
+    _split_f32_to_bf16_pair(static_cast<float>(w), h, l);
+    hi[idx] = h;
+    lo[idx] = l;
+}
+#endif
 
 #define FP16_LO_SCALE 1024.0f
 
@@ -764,6 +906,7 @@ void d_t_kernel_f32_to_fp16_pair(uint16_t *out_hi, uint16_t *out_lo, size_t out_
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             uint16_t h, l;
@@ -793,28 +936,29 @@ void d_t_kernel_i16_blk_to_fp16_pair(uint16_t *out_hi, uint16_t *out_lo, size_t 
     int threads = STRIDE * CBLKSIZE;
     int tx = thread_id % CBLKSIZE;
     int ty = thread_id / CBLKSIZE;
-    int aux_start = by * RBLKSIZE;
+    int aux_start = by * FP16_RBLKSIZE;
     int pair_start = bx * CBLKSIZE;
     int daux = aux1 - aux0;
     size_t Npairs = npairs;
     size_t Nblk = nblk;
     size_t Nao = nao;
 
-    DECLARE_SHARED(float, buf, [RBLKSIZE][CBLKSIZE+1]);
+    DECLARE_SHARED(float, buf, [FP16_RBLKSIZE][CBLKSIZE+1]);
     if (pair_start+tx < npairs) {
-        for (int k = ty; k < min(RBLKSIZE, daux-aux_start); k += STRIDE) {
+        for (int k = ty; k < min(FP16_RBLKSIZE, daux-aux_start); k += STRIDE) {
             size_t row = (size_t)(aux0 + aux_start + k);
-            float sc = scales[row * Nblk + (size_t)bx];
+            float sc = scales[row * Nblk + scale_index(Npairs, Nblk, bx, tx)];
             buf[k][tx] = sc * (float)cderi[row * Npairs + pair_start + tx];
         }
     }
     __syncthreads();
-    int stride = threads / RBLKSIZE;
-    int pair_id = thread_id / RBLKSIZE;
-    int aux_id = thread_id % RBLKSIZE;
+    int stride = threads / FP16_RBLKSIZE;
+    int pair_id = thread_id / FP16_RBLKSIZE;
+    int aux_id = thread_id % FP16_RBLKSIZE;
     if (aux_start+aux_id < daux) {
         for (int k = pair_id; k < min(CBLKSIZE, npairs-pair_start); k += stride) {
             int pair_ij = pair_idx[pair_start+k];
+            if (pair_ij < 0) continue;
             int i = pair_ij / nao;
             int j = pair_ij - nao * i;
             uint16_t h, l;
@@ -1183,6 +1327,23 @@ int quantize_f64_to_i16_blk(int16_t *q_out, float *scales_out,
                             int p_src_len, cudaStream_t stream)
 {
     if (nblk_batch <= 0 || naux_d <= 0) return 0;
+    int n = (npairs_total + CBLKSIZE - 1) / CBLKSIZE;
+    if (nblk_total != n && nblk_total != 4 * n && nblk_total != 16 * n)
+        return 1;
+#ifdef USE_SYCL
+    // For partial source ranges preserve the legacy masked stores.
+    if (nblk_total == 4 * n && p_src_off >= 0 &&
+        p_src_len - p_src_off >= sycl::min(nblk_batch * CBLKSIZE,
+                                           npairs_total - b0 * CBLKSIZE)) {
+        auto threads = make_block(PACK_AUX * PACK_GROUPS);
+        auto blocks = make_grid((naux_d + PACK_AUX - 1) / PACK_AUX,
+                                (4 * nblk_batch + PACK_GROUPS - 1) / PACK_GROUPS);
+        LAUNCH_KERNEL(quantize_transpose_i16, blocks, threads, 0, stream,
+                      q_out, scales_out, src, src_stride, aux_off, naux_d,
+                      npairs_total, nblk_total, b0, nblk_batch, p_src_off, p_src_len);
+        return cudaGetLastError() != cudaSuccess;
+    }
+#endif
     auto threads = make_block(CBLKSIZE);
     auto blocks = make_grid(nblk_batch, naux_d);
     LAUNCH_KERNEL(quantize_f64_to_i16_blk_kernel, blocks, threads, 0, stream,
@@ -1459,6 +1620,19 @@ int split_f32_to_bf16_pair(uint16_t *hi, uint16_t *lo, const float *src,
     return 0;
 }
 
+#ifdef USE_SYCL
+int mgga_bf16_pair(uint16_t *hi, uint16_t *lo, uint16_t *ah, uint16_t *al,
+                   const double *ao, const double *wv, int nao, int ng, cudaStream_t stream)
+{
+    if (ng <= 0 || nao <= 0) return 0;
+    auto threads = make_block(256);
+    auto blocks = make_grid((ng + 255)/256, nao);
+    LAUNCH_KERNEL(mgga_bf16_weights_kernel, blocks, threads, 0, stream,
+                  hi, lo, ah, al, ao, wv, nao, ng);
+    return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+#endif
+
 int split_f64_to_bf16_pair(uint16_t *hi, uint16_t *lo, const double *src,
                            long long n, cudaStream_t stream)
 {
@@ -1503,7 +1677,7 @@ int decompress_and_transpose_i16_blk_to_fp16_pair(uint16_t *out_hi, uint16_t *ou
                                                   float pre_scale, cudaStream_t stream)
 {
     auto threads = make_block(CBLKSIZE * STRIDE);
-    auto blocks = make_grid((npairs+CBLKSIZE-1)/CBLKSIZE, (aux1-aux0+RBLKSIZE-1)/RBLKSIZE);
+    auto blocks = make_grid((npairs+CBLKSIZE-1)/CBLKSIZE, (aux1-aux0+FP16_RBLKSIZE-1)/FP16_RBLKSIZE);
     LAUNCH_KERNEL(d_t_kernel_i16_blk_to_fp16_pair, blocks, threads, 0, stream,
                   out_hi, out_lo, (size_t)out_stride, cderi, scales, pair_idx, npairs, nblk, nao,
                   aux0, aux1, fill_triu, pre_scale);
@@ -1568,3 +1742,208 @@ int scatter_add(double *a, double *b, int *idx,
     return 0;
 }
 }
+
+#ifdef USE_SYCL
+// For uncontracted auxiliary shells a column of the spherical transform
+// references just one Cartesian shell. A work item owns four complete
+// output elements, with no scatter, clearing pass, or atomic additions.
+__global__ static void aux_columns_kernel(double *out, const double *src,
+                                         const int *index, const double *coeff,
+                                         int width, int np, int nc, int rows, int pitch)
+{
+    setup_context();
+    int x = global_x;
+    int r = global_y * 4;
+    if (x >= nc || r >= rows) return;
+    double sum[4] = {};
+    for (int t = 0; t < width; ++t) {
+        int i = index[x + t * nc];
+        if (i < 0) break;
+        double c = coeff[x + t * nc];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (r + k < rows) sum[k] += c * src[size_t(r + k) * np + i];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (r + k < rows) out[size_t(r + k) * pitch + x] = sum[k];
+    }
+}
+
+extern "C" int sycl_aux_columns(double *out, const double *src, const int *index,
+                                const double *coeff, int width, int np, int nc,
+                                int rows, int pitch, cudaStream_t stream)
+{
+    if (nc == 0 || rows == 0) return 0;
+    auto blocks = make_grid((nc + 127) / 128, (rows + 3) / 4);
+    auto threads = make_block(128);
+    LAUNCH_KERNEL(aux_columns_kernel, blocks, threads, 0, stream,
+                  out, src, index, coeff, width, np, nc, rows, pitch);
+    return cudaGetLastError() != cudaSuccess;
+}
+
+// Grid screening lists each active AO once. Scatter into the full
+// occupied projection without an intermediate array or atomic additions.
+template<bool Scatter>
+__global__ static void occupied_rows_kernel(double *dst, const double *src,
+                                            const int *idx, int rows, int nocc)
+{
+    setup_context();
+    int i = global_x;
+    if (i >= rows * nocc) return;
+    int j = idx[i / nocc] * nocc + i % nocc;
+    if constexpr (Scatter)
+        dst[j] += src[i];
+    else
+        dst[i] = src[j];
+}
+
+extern "C" int sycl_occupied_rows(double *dst, const double *src, const int *idx,
+                                  int rows, int nocc, int scatter, cudaStream_t stream)
+{
+    if (rows == 0 || nocc == 0) return 0;
+    auto threads = make_block(256);
+    auto blocks = make_grid((rows * nocc + 255) / 256);
+    if (scatter) {
+        LAUNCH_KERNEL(occupied_rows_kernel<true>, blocks, threads, 0, stream,
+                      dst, src, idx, rows, nocc);
+    } else {
+        LAUNCH_KERNEL(occupied_rows_kernel<false>, blocks, threads, 0, stream,
+                      dst, src, idx, rows, nocc);
+    }
+    return cudaGetLastError() != cudaSuccess;
+}
+
+// Collect first- and second-derivative MGGA weights on the much smaller
+// occupied-orbital index. The Python caller has already half-weighted the
+// density and kinetic-energy terms for the symmetric gradient contraction.
+__global__ static void occupied_mgga_kernel(double *out, const double *occ,
+                                           const double *wv, int nocc, int ng)
+{
+    setup_context();
+    int g = global_x;
+    if (g >= ng) return;
+    size_t i = size_t(blockIdx_y) * ng + g;
+    size_t stride = size_t(nocc) * ng;
+    double phi = occ[i];
+    double sum = 2. * phi * wv[g];
+#pragma unroll
+    for (int k = 1; k <= 3; ++k) {
+        double v = wv[k * ng + g];
+        double d = occ[i + k * stride];
+        sum += v * d;
+        out[i + k * stride] = phi * v + d * wv[4 * ng + g];
+    }
+    out[i] = sum;
+}
+
+extern "C" int mgga_occupied_weights(double *out, const double *occ, const double *wv,
+                                     int nocc, int ng, cudaStream_t stream)
+{
+    if (ng == 0 || nocc == 0) return 0;
+    auto blocks = make_grid((ng + 255) / 256, nocc);
+    auto threads = make_block(256);
+    LAUNCH_KERNEL(occupied_mgga_kernel, blocks, threads, 0, stream,
+                  out, occ, wv, nocc, ng);
+    return cudaGetLastError() != cudaSuccess;
+}
+
+// Reduce the derivative of each AO against the back-transformed orbital
+// weights. xy, xz and yz contribute to two components each. For GGA the
+// three derivative weights share the same occupied projection.
+template<bool mgga>
+static int projected_xc_gradient(const double *ao, const double *projected,
+                                 const double *wv, double *out,
+                                 int nao, int ng, cudaStream_t stream)
+{
+    constexpr size_t threads = 512;
+    const size_t stride = size_t(nao) * ng;
+    try {
+        stream.parallel_for(sycl::nd_range<1>(nao * threads, threads),
+                [=](sycl::nd_item<1> item) {
+            const size_t row = item.get_group_linear_id();
+            const int lane = item.get_local_linear_id();
+            double x = 0., y = 0., z = 0.;
+            for (int g = lane; g < ng; g += threads) {
+                const size_t p = row * ng + g;
+                const double *a = ao + p;
+                const double *w = projected + p;
+                double b = w[0], bx, by, bz;
+                if constexpr (mgga) {
+                    bx = w[stride];
+                    by = w[2*stride];
+                    bz = w[3*stride];
+                } else {
+                    const double q = w[stride];
+                    b += q * wv[g];
+                    bx = q * wv[g + ng];
+                    by = q * wv[g + 2*ng];
+                    bz = q * wv[g + 3*ng];
+                }
+                const double xy = a[5*stride], xz = a[6*stride], yz = a[8*stride];
+                x += a[stride]*b + a[4*stride]*bx + xy*by + xz*bz;
+                y += a[2*stride]*b + xy*bx + a[7*stride]*by + yz*bz;
+                z += a[3*stride]*b + xz*bx + yz*by + a[9*stride]*bz;
+            }
+            const auto group = item.get_group();
+            x = sycl::reduce_over_group(group, x, sycl::plus<double>());
+            y = sycl::reduce_over_group(group, y, sycl::plus<double>());
+            z = sycl::reduce_over_group(group, z, sycl::plus<double>());
+            if (lane == 0) {
+                out[row*3] = x;
+                out[row*3+1] = y;
+                out[row*3+2] = z;
+            }
+        });
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL XC gradient error: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" int sycl_projected_xc_gradient(const double *ao, const double *projected,
+                                           const double *wv, double *out,
+                                           int nao, int ng, cudaStream_t stream)
+{
+    if (nao == 0) return 0;
+    if (wv == nullptr) {
+        return projected_xc_gradient<true>(ao, projected, wv, out, nao, ng, stream);
+    }
+    return projected_xc_gradient<false>(ao, projected, wv, out, nao, ng, stream);
+}
+
+// The input can be larger than 2^31 elements. Reduce directly from the
+// compressed scale table or the FP32 fit, leaving only one float per group.
+extern "C" int sycl_cderi_max(const float *values, size_t count, int scales,
+                              float *partial, int groups, cudaStream_t stream)
+{
+    constexpr size_t threads = 256;
+    size_t stride = size_t(groups) * threads;
+    try {
+        stream.parallel_for(sycl::nd_range<1>(stride, threads), [=](sycl::nd_item<1> item) {
+            float local_max = 0.f;
+            for (size_t i = item.get_global_linear_id(); i < count; i += stride) {
+                float v = values[i];
+                // A zero integral block has scale one and all integer entries zero.
+                if (scales && v == 1.f) continue;
+                local_max = sycl::isfinite(v) ? sycl::fmax(local_max, sycl::fabs(v))
+                                               : std::numeric_limits<float>::infinity();
+            }
+            float result = sycl::reduce_over_group(item.get_group(), local_max,
+                                                    sycl::maximum<float>());
+            if (item.get_local_linear_id() == 0) partial[item.get_group_linear_id()] = result;
+        });
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in CDERI scale reduction: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
+
+#if __has_include(<sycl/ext/oneapi/matrix/matrix.hpp>) && \
+    __has_include(<sycl/ext/oneapi/experimental/device_architecture.hpp>)
+#include "sparse_exchange.cuh"
+#endif
+#endif

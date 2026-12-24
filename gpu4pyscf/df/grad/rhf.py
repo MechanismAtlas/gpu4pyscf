@@ -13,12 +13,13 @@
 # limitations under the License.
 
 import ctypes
+from functools import partial
 import os
 import numpy as np
 import cupy as cp
 from cupyx.scipy.linalg import solve_triangular
 from pyscf import lib
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _get_rys_table, _MIXED
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
@@ -86,10 +87,25 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
     for _attr in ('_jk_buf_by_dev', '_stf32_lo_by_dev', '_sfp16_rhok_by_dev', '_occ_rik_buf_by_dev'):
         if hasattr(dfobj, _attr):
             setattr(dfobj, _attr, None)
+    precise = getattr(dfobj, '_full_precision_gradient', False)
+    saved = getattr(dfobj, '_occupied_fit', None)
+    if saved is not None:
+        dfobj._occupied_fit = None
+        fit, factor = saved
+        if ((not precise or fit.dtype == np.float64) and n_devs == 1 and dm_l is dm_r and
+                not hasattr(dm, 'symmetrize') and factor.shape == dm_l.shape and
+                bool(cp.all(factor == dm_l)) and
+                get_avail_mem(exclude_memory_pool=True) > 2*fit.nbytes + 1e9):
+            b_mo_full = fit if fit.dtype == np.float64 else fit.astype(np.float64)
+            b = b_mo_full.ravel()
+            dfobj._last_grad_ek = -0.25 * float(b.dot(b))
+            log.timer_debug1('b_mo from final exchange build', *t0)
+            return b_mo_full
+        saved = fit = factor = None
     orig_comp_dt = getattr(dfobj, 'cderi_compute_dtype', None)
     _raw0 = dfobj._cderi[0].dtype
     if _raw0 in (np.float32, np.int16):
-        dfobj.cderi_compute_dtype = np.float32
+        dfobj.cderi_compute_dtype = np.float64 if precise else np.float32
 
     def proc():
         dev_id = cp.cuda.Device().id
@@ -98,19 +114,20 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
         if naux_slice == 0:
             return np.empty((0, nocc, nocc), dtype=np.float64)
         _raw_dt = cderi_sparse.dtype
-        cderi_dt = np.dtype(np.float32 if _raw_dt in (np.float32, np.int16) else np.float64)
+        mixed = not precise and _raw_dt in (np.float32, np.int16)
+        cderi_dt = np.dtype(np.float32 if mixed else np.float64)
         fl = cp.asarray(dm_l_h if dm_l_h is not None else dm_l, dtype=cderi_dt, order='C')
         fr = fl if dm_r is dm_l else cp.asarray(
             dm_r_h if dm_r_h is not None else dm_r, dtype=cderi_dt, order='C')
         _use_bmo_sbf16 = (
-            _raw_dt in (np.float32, np.int16) and
+            mixed and
             isinstance(cderi_sparse, cp.ndarray) and
             getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
             os.environ.get('GPU4PYSCF_K_SPLIT_BF16', '0') == '1'
         )
         _use_bmo_sfp16 = (
             not _use_bmo_sbf16 and
-            _raw_dt in (np.float32, np.int16) and
+            mixed and
             isinstance(cderi_sparse, cp.ndarray) and
             getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
             os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '1') == '1'
@@ -118,7 +135,7 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
         _use_bmo_stf32 = (
             not _use_bmo_sbf16 and
             not _use_bmo_sfp16 and
-            _raw_dt in (np.float32, np.int16) and
+            mixed and
             isinstance(cderi_sparse, cp.ndarray) and
             getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
             os.environ.get('GPU4PYSCF_K_SPLIT_TF32', '1') == '1'
@@ -205,12 +222,25 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
                 contract('jiL,jk->iLk', cderi_jiL, fr, out=tmp)
                 contract('iLk,il->Lkl', tmp, fl, out=b_mo[p0:p1])
                 p0 = p1
+        # A single tile needs neither the round trip through host memory
+        # nor the CPU concatenation. Promote before evaluating the norm.
+        if (n_devs == 1 and (_use_bmo_sfp16 or cderi_dt == np.float64) and dm_l is dm_r
+                and getattr(dfobj, '_fixed_geometry', False)
+                and get_avail_mem(exclude_memory_pool=True) > 2*b_mo.nbytes + 1e9):
+            return b_mo if b_mo.dtype == np.float64 else b_mo.astype(np.float64)
         return b_mo.get().astype(np.float64)
 
     try:
         b_mo_dev_parts = multi_gpu.run(proc, non_blocking=True)
     finally:
         dfobj.cderi_compute_dtype = orig_comp_dt
+    if n_devs == 1 and isinstance(b_mo_dev_parts[0], cp.ndarray):
+        b_mo_full = b_mo_dev_parts[0]
+        if dm_r is dm_l and not hasattr(dm, 'symmetrize'):
+            b = b_mo_full.ravel()
+            dfobj._last_grad_ek = -0.25 * float(b.dot(b))
+        log.timer_debug1('b_mo from cached cderi', *t0)
+        return b_mo_full
     b_mo_parts = []
     for d, part in enumerate(b_mo_dev_parts):
         if isinstance(part, np.ndarray):
@@ -256,10 +286,26 @@ def _dm_oo_from_cderi(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
     return _dm_oo_from_b_mo(dfobj, b_mo_full, aux_sorting_grad, verbose=verbose)
 
 
+def _exchange_gradient_kernel(dm_tol):
+    """Select a per-evaluation density screen without changing the process environment."""
+    if dm_tol is not None and hasattr(libvhf_rys, 'sum_ejk_int3c2e_ip1_with_tol'):
+        return partial(libvhf_rys.sum_ejk_int3c2e_ip1_with_tol, ctypes.c_double(dm_tol))
+    return libvhf_rys.sum_ejk_int3c2e_ip1
+
+
+def _exchange_gradient_stripes(nao, rys, dm_tol):
+    """Use independent force accumulators for the direct mixed SYCL kernel."""
+    if (nao >= 256 and rys.type == _MIXED and dm_tol is not None and dm_tol > 1e-12
+            and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+            and hasattr(libvhf_rys, 'sum_ejk_int3c2e_ip1_striped')):
+        return 256
+    return 1
+
+
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         auxbasis_response=True, verbose=None,
                         omega=None, lr_factor=None, sr_factor=None,
-                        dfobj_cache=None, dfobj_j=None):
+                        dfobj_cache=None, dfobj_j=None, dm_tol=None):
     '''
     Computes the first-order derivatives of the energy contributions from
     J and K terms per atom.
@@ -300,14 +346,22 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     )
     if can_reuse_cderi:
         b_mo_full = _b_mo_from_cderi(dfobj_cache, dm, hermi, verbose=log)
-        # Release cached cderi and SCF unpack buffers before sizing K-grad batch_size/blksize
-        # when HBM is tight (always true on 1-tile HBM-resident runs!), maximizing batch_size & blksize.
+        # A fixed-geometry batch can keep the integral tensor for the next
+        # environment. Always leave room for dm_oo and the gradient buffers.
         if multi_gpu.num_devices == 1 or get_avail_mem(exclude_memory_pool=True) < 28e9:
-            dfobj_cache._cderi = None
-            dfobj_cache._cderi_scales = None
+            dfobj_cache._sparse_exchange = None
             dfobj_cache._loop_work_by_dev = None
             dfobj_cache._loop_work_lo_by_dev = None
+            dfobj_cache._loop_work_fp16_by_dev = None
             cp.get_default_memory_pool().free_all_blocks()
+            keep = (getattr(dfobj_cache, '_retain_cderi', False) and
+                    multi_gpu.num_devices == 1 and
+                    get_avail_mem(exclude_memory_pool=True) >
+                    naux*nocc**2*16 + max(2e9, nao**2*80))
+            if not keep:
+                dfobj_cache._cderi = None
+                dfobj_cache._cderi_scales = None
+                cp.get_default_memory_pool().free_all_blocks()
         mem_free = get_avail_mem(exclude_memory_pool=True)
         mem_avail = mem_free - naux*nocc**2*8 - nao**2*8
         batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
@@ -316,6 +370,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             l_ctr_aux_offsets_pre, auxmol.uniq_l_ctr, batch_size)
         aux_sorting = argsort_aux(l_ctr_aux_offsets_pre, uniq_l_ctr_aux_pre)
         dm_oo = _dm_oo_from_b_mo(dfobj_cache, b_mo_full, aux_sorting, verbose=log)
+        b_mo_full = None
         blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
         if j_factor != 0:
             auxvec = dm_oo.trace(axis1=1, axis2=2)
@@ -408,7 +463,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
     rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
-    kern = libvhf_rys.sum_ejk_int3c2e_ip1
+    kern = _exchange_gradient_kernel(dm_tol)
     aux_splits = splits_by_blocksize(aux_offsets, batch_size)
     # Use smaller per-tile batch_size when sharding across multiple tiles so all tiles stay busy
     n_devs = multi_gpu.num_devices
@@ -439,6 +494,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         _pack_sym is not None and
         getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
         dfobj_cache is not None and
+        not getattr(dfobj_cache, '_full_precision_gradient', False) and
         getattr(dfobj_cache, 'cderi_dtype', None) in (np.float32, np.int16) and
         os.environ.get('GPU4PYSCF_KGRAD_FP32', '1') == '1'
     )
@@ -696,9 +752,18 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     else:
         aux0 = aux1 = 0
         buf = cp.empty((nao_pair*batch_size), dtype=np.float64)
-        buf1 = cp.empty((blksize, nao, nao), dtype=_kgrad_dt)
-        # Only non-Hermitian densities reuse this buffer for an AO-sized transpose.
-        buf2 = cp.empty((blksize, nocc if hermi == 1 else nao, nao), dtype=_kgrad_dt)
+        sparse = None
+        if (_use_kgrad_sbf16 and hermi == 1 and n_devs == 1 and nao >= 2048
+                and blksize >= 64 and getattr(dfobj_cache, '_fixed_geometry', False)):
+            from gpu4pyscf.df._sparse_exchange import ExchangeGradient
+            sparse = ExchangeGradient.plan(pair_addresses, dm_factor_r)
+        if sparse is not None:
+            blksize = 64
+            buf1 = buf2 = None
+        else:
+            buf1 = cp.empty((blksize, nao, nao), dtype=_kgrad_dt)
+            # Non-Hermitian densities reuse this buffer for an AO-sized transpose.
+            buf2 = cp.empty((blksize, nocc if hermi == 1 else nao, nao), dtype=_kgrad_dt)
         buf3 = cp.empty((blksize, nocc, nao), dtype=_kgrad_dt)
         if _use_kgrad_f32:
             dfl_k = cp.ascontiguousarray(dm_factor_l, dtype=np.float32)
@@ -715,8 +780,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                     _split_fp16_k(dfr_k, dfr_hi, dfr_lo)
                 dmoo_hi_buf = cp.empty((blksize, nocc, nocc), dtype=np.uint16)
                 dmoo_lo_buf = cp.empty((blksize, nocc, nocc), dtype=np.uint16)
-                t_hi_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
-                t_lo_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
+                if sparse is None:
+                    t_hi_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
+                    t_lo_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
             elif _use_kgrad_stf32:
                 dfl_hi = cp.empty_like(dfl_k); dfl_lo = cp.empty_like(dfl_k)
                 _split_tf32_k(dfl_k, dfl_hi, dfl_lo)
@@ -732,8 +798,14 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             dfr_k = dm_factor_r
             dm_oo_rij = dm_oo if (dm_factor_l is dm_factor_r) else cp.ascontiguousarray(dm_oo.transpose(0, 2, 1))
             mkl_k = None
-        ejk = cp.zeros((mol.natm, 3))
-        ejk_aux = cp.zeros((mol.natm, 3))
+        stripes = _exchange_gradient_stripes(nao, rys, dm_tol)
+        shape = (mol.natm, 3)
+        if stripes > 1:
+            kern = partial(libvhf_rys.sum_ejk_int3c2e_ip1_striped,
+                           ctypes.c_int(stripes), ctypes.c_double(dm_tol))
+            shape = (stripes, mol.natm, 3)
+        ejk = cp.zeros(shape)
+        ejk_aux = cp.zeros(shape)
         pair_addr_i32 = cp.asarray(pair_addresses, dtype=np.int32)
         for kbatch, kend in zip(aux_splits[:-1], aux_splits[1:]):
             naux_in_batch = aux_offsets[kend] - aux_offsets[kbatch]
@@ -742,8 +814,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             for k0, k1 in lib.prange(0, naux_in_batch, blksize):
                 dk = k1 - k0
                 aux0, aux1 = aux1, aux1 + dk
-                dm_tensor = ndarray((nao,nao,dk), dtype=_kgrad_dt, buffer=buf1)
-                tmp = ndarray((nocc,nao,dk), dtype=_kgrad_dt, buffer=buf2)
+                if sparse is None:
+                    dm_tensor = ndarray((nao,nao,dk), dtype=_kgrad_dt, buffer=buf1)
+                    tmp = ndarray((nocc,nao,dk), dtype=_kgrad_dt, buffer=buf2)
                 tmp_riq = ndarray((dk, nocc, nao), dtype=_kgrad_dt, buffer=buf3)
                 if _use_kgrad_sfp16:
                     gemm_u16 = mkl_k.onemkl_bfgemm_f32 if _use_kgrad_sbf16 else mkl_k.onemkl_hgemm_f32
@@ -758,6 +831,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                     gemm_u16(1, 0, nao, dk * nocc, nocc, 1.0, dfl_hi_p, nocc, s_hi_p, nocc, 0.0, tr_p, nao)
                     gemm_u16(1, 0, nao, dk * nocc, nocc, inv_s, dfl_lo_p, nocc, s_hi_p, nocc, 1.0, tr_p, nao)
                     gemm_u16(1, 0, nao, dk * nocc, nocc, inv_s, dfl_hi_p, nocc, s_lo_p, nocc, 1.0, tr_p, nao)
+                    if sparse is not None:
+                        sparse.contract(tmp_riq, -.5 * k_factor, compressed[:, k0:k1])
+                        continue
                     tmp[:] = tmp_riq.transpose(1, 2, 0)
                     t_hi = ndarray((nocc, nao, dk), dtype=np.uint16, buffer=t_hi_buf)
                     t_lo = ndarray((nocc, nao, dk), dtype=np.uint16, buffer=t_lo_buf)
@@ -845,6 +921,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             if err != 0:
                 raise RuntimeError('int3c2e_ejk_ip1 failed')
         buf = buf1 = buf2 = compressed = dm_tensor = tmp = None
+        if stripes > 1:
+            ejk = ejk.sum(axis=0)
+            ejk_aux = ejk_aux.sum(axis=0)
     if hermi == 1:
         ejk *= 2
         ejk_aux *= 2
@@ -904,14 +983,20 @@ def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose
         if hermi != 1:
             dm_je = transpose_sum(dm_je, inplace=True)
             dm_je[:] *= .5
-        rhoj = _j_eng.contract_dm(dm_je, hermi=1)
-        rhoj = _j_eng.auxmol.apply_CT_dot(rhoj, axis=-1)
-        j2c_cd, tag = _cd_entry
-        if tag == 'cd':
-            rhoj = solve_triangular(j2c_cd, rhoj, lower=True)
-            rhoj = solve_triangular(j2c_cd.T, rhoj, lower=False)
+        cached = getattr(dfobj_j, '_inc_j_cache', None)
+        if (hermi == 1 and cached is not None and cached[1] is _j_eng
+                and cached[5] is not None and cached[2].shape == dm_orig.shape
+                and bool(cp.all(dm_orig == cached[2]))):
+            rhoj = cached[5]
         else:
-            rhoj = rhoj.dot(j2c_cd).dot(j2c_cd.T)
+            rhoj = _j_eng.contract_dm(dm_je, hermi=1)
+            rhoj = _j_eng.auxmol.apply_CT_dot(rhoj, axis=-1)
+            j2c_cd, tag = _cd_entry
+            if tag == 'cd':
+                rhoj = solve_triangular(j2c_cd, rhoj, lower=True)
+                rhoj = solve_triangular(j2c_cd.T, rhoj, lower=False)
+            else:
+                rhoj = rhoj.dot(j2c_cd).dot(j2c_cd.T)
         auxvec = auxmol.C_dot_mat(rhoj)
         naux = len(auxvec)
         t0 = log.timer_debug1('contract dm (fast j_engine)', *t0)
@@ -1196,9 +1281,12 @@ class Gradients(rhf_grad.Gradients):
         # when mol/auxmol/cutoff match, avoiding a redundant ~3.5s pair-list rebuild.
         _opt_cache = getattr(self, '_int3c2e_opt_cache', None)
         _opt_key = (id(mol), id(auxmol), grad_cutoff, 0.0 if (omega is None or omega == 0 or (lr_factor is not None and lr_factor > 0)) else float(omega))
-        if _opt_cache is not None and _opt_cache[0] == _opt_key:
+        int3c2e_opt = None
+        if _opt_key[3] == 0 and getattr(mf.with_df, '_fixed_geometry', False):
+            int3c2e_opt = mf.with_df._fixed_geometry_intopt(mol, auxmol, grad_cutoff)
+        if int3c2e_opt is None and _opt_cache is not None and _opt_cache[0] == _opt_key:
             int3c2e_opt = _opt_cache[1]
-        else:
+        if int3c2e_opt is None:
             _om_build = None if _opt_key[3] == 0.0 else omega
             with mol.with_range_coulomb(_om_build), auxmol.with_range_coulomb(_om_build):
                 sorted_mol = SortedMole.from_mol(mol, decontract=True)
@@ -1208,6 +1296,7 @@ class Gradients(rhf_grad.Gradients):
             int3c2e_opt, dm, j_factor, k_factor, hermi=hermi,
             auxbasis_response=self.auxbasis_response, verbose=verbose,
             omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
-            dfobj_cache=df_cache, dfobj_j=(mf.with_df if k_factor == 0 else None))
+            dfobj_cache=df_cache, dfobj_j=(mf.with_df if k_factor == 0 else None),
+            dm_tol=getattr(self, '_kgrad_dm_tol', None))
 
 Grad = Gradients

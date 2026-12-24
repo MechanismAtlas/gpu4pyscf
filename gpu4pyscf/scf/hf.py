@@ -1041,8 +1041,8 @@ def _cast_rhf_init_guess(fn):
         return dm
     return fn_init_guess
 
-def check_linear_dependency(s, log=None):
-    e, v = eigh(s)
+def check_linear_dependency(s, log=None, *, solver=None):
+    e, v = (eigh if solver is None else solver)(s)
     if log is not None:
         abs_e = abs(e).get()
         emax = abs_e.max()

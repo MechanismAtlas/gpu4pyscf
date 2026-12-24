@@ -14,21 +14,11 @@
 
 '''OMol25-compatible fast range-separated hybrid DFT evaluator (RKS/UKS, QM & QM/MM).
 
-Combines the exact-fixed-point optimizations verified for ωB97M-V / def2-TZVPD on
-Intel Ponte Vecchio (Aurora XPU) and CUDA GPUs:
-  1. Single-pass `mix_inside_kernel` range-separated exchange with block-scaled
-     int16 (or float32) CDERI storage + adaptive Split-BF16 (early SCF) to
-     exact Split-TF32 XMX GEMM (converged cycles), paired with exact FP64
-     McMurchie-Davidson Coulomb (96 KB SLM, asymptotic Boys `t > 37`).
-  2. Coarse-to-fine single-loop SCF: coarse SG0 grid + adaptive Split-BF16
-     exchange/Vxc on early SCF cycles, switching cleanly in-place (with DIIS
-     reset) to exact `fine_grid_level` + exact Split-TF32 K / FP64 Vxc +
-     single-eval VV10 NLC potential on late cycles.
-  3. Zero-cost fused energy polish + single-pass fused MD Coulomb nuclear
-     gradient (`ej_ip1`) and Split-BF16 K-gradient `dm_tensor`: harvests exact
-     `E_K = -c ||b_mo||_F^2` and `E_nlc` already computed during the analytical
-     nuclear gradient evaluation so the returned total energy matches FP64
-     reference to < 0.05 meV/atom with zero extra post-SCF cycles.
+The coarse SCF stage accelerates initial guesses. The final grid uses
+range-separated DF exchange, FP64 McMurchie-Davidson Coulomb and a frozen
+VV10 potential. The analytical gradient also supplies exchange and VV10
+energies at the converged density. SYCL uses mixed-precision contractions
+with FP64 diagonalization and energy accumulation.
 '''
 
 import os
@@ -36,6 +26,7 @@ import time
 import numpy as np
 import cupy as cp
 from gpu4pyscf.dft import rks as gpu_rks, uks as gpu_uks, gen_grid
+from gpu4pyscf.lib import logger
 from gpu4pyscf.qmmm import itrf as gpu_qmmm
 from gpu4pyscf.qmmm.pbc import itrf as gpu_qmmm_pbc
 
@@ -55,8 +46,10 @@ def get_ri_rho_coeff(mf, dm=None):
         dfobj.build()
 
     # Use j_engine when built (exact path in df_jk.py), else fall back to cderi
-    intopt = getattr(dfobj, '_j_engine', None)
+    intopt = getattr(dfobj, 'j_engine', None)
     if intopt is not None and getattr(dfobj, '_cd_j2c', None) is not None:
+        # This observable requests the full fit, independent of the
+        # incremental screening history used for the SCF potential.
         dm_s = intopt.mol.apply_C_mat_CT(dm_tot)
         rhoj = intopt.contract_dm(dm_s, hermi=1)
         rhoj = intopt.auxmol.apply_CT_dot(rhoj, axis=-1)
@@ -79,6 +72,17 @@ def get_ri_rho_coeff(mf, dm=None):
     return np.linalg.solve(int2c, rhs)
 
 
+class _SpinStall(Exception):
+    """Leave the current DIIS subspace without declaring SCF convergence."""
+
+
+def _close_contact(mol):
+    """Identify near-coincident nuclei whose forces amplify roundoff."""
+    xyz = mol.atom_coords()
+    i, j = np.tril_indices(len(xyz), -1)
+    return bool(np.any(np.sum((xyz[i] - xyz[j])**2, axis=1) < 1.0))
+
+
 def evaluate_omol25(
     mol,
     mm_coords=None,
@@ -98,7 +102,7 @@ def evaluate_omol25(
     coarse_grid_level=0,
     fine_grid_level=3,
     nlc_grid_level=1,
-    switch_cycle=7,
+    switch_cycle=None,
     switch_ddm=0.15,
     conv_tol=None,
     conv_tol_grad=None,
@@ -114,6 +118,7 @@ def evaluate_omol25(
     return_mbis=False,
     return_ri_rho=False,
     verbose=0,
+    _workspace=None,
 ):
     '''Evaluate OMol25-parity ωB97M-V energy and analytical QM (+ optional MM) gradients.
 
@@ -131,6 +136,10 @@ def evaluate_omol25(
         Initial density matrix for warm-start (e.g. from an adjacent trajectory
         frame). When provided, SCF starts directly on `fine_grid_level` and exact
         `auxbasis`.
+    switch_cycle : int, optional
+        Latest potential evaluation at which to switch to the fine grid.
+        Defaults to five on compact SYCL restricted calculations and
+        seven otherwise. The density-change criterion can switch earlier.
 
     Returns
     -------
@@ -140,14 +149,48 @@ def evaluate_omol25(
     '''
     t_tot0 = time.perf_counter()
     is_uks = (mol.spin != 0)
+    sycl = getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+    molecular = (sycl and mm_lattice is None and
+                 isinstance(xc, str) and xc.lower() == 'wb97m-v')
+    rks = molecular and not is_uks
+    spin_refine = molecular and is_uks and mol.nao < 2048
+    allow_restart = (spin_refine and mol.nao <= 640 and dm0 is None
+                     and level_shift is None and _workspace is None)
+    # Amortize the extra precision only on severely compressed geometries.
+    precise = (rks and cderi_dtype == 'auto' and cderi_compute_dtype == np.float32
+               and mol.nao < 2048 and _close_contact(mol))
+    compact = (rks and mol.nao < 2048 and not precise and
+               cderi_compute_dtype == np.float32)
+    if switch_cycle is None:
+        switch_cycle = 5 if compact else 7
+    warm = _workspace is not None and _workspace.dm is not None
+    retain = _workspace is not None and _workspace.retain
     ks_cls = gpu_uks.UKS if is_uks else gpu_rks.RKS
     mf = ks_cls(mol, xc=xc).density_fit(auxbasis=auxbasis, only_dfj=False)
+    if warm:
+        mf.with_df = _workspace.df
+        mf._numint = _workspace.ni
+        mf.nlcgrids = _workspace.nlcgrids
+        dm0 = _workspace.dm
+    if sycl:
+        mf.with_df._fixed_geometry = True
+        mf.with_df._tabulate_j = (compact or spin_refine) and mol.nao <= 640
+        mf.with_df._full_precision_gradient = precise
+    if _workspace is not None:
+        mf._numint._return_nlc_matrix = retain and not warm
+        mf._numint._last_nlc_energy = None
+        for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+            obj._retain_cderi = retain
+            obj._last_grad_ek = None
+            obj._occupied_fit = None
     mf.verbose = verbose
     mf.init_guess = 'minao'
     mf.range_separated_mode = 'mix_inside_kernel'
     mf.with_df.int3c2e_cutoff = int3c2e_cutoff
     if cderi_dtype == 'auto':
-        eff_cderi_dtype = np.float32 if mol.nao < 1200 else np.int16
+        # On medium diffuse systems, storing the factors in FP32 also
+        # protects the last few FP64 contractions from quantization noise.
+        eff_cderi_dtype = np.float32 if mol.nao < 1200 or compact or precise else np.int16
     else:
         eff_cderi_dtype = cderi_dtype
     if eff_cderi_dtype is not None:
@@ -163,6 +206,27 @@ def evaluate_omol25(
         mf.level_shift = eff_level_shift
     eff_conv_tol = (1e-6 if (mol.natm < 40 or is_uks) else 5e-5) if conv_tol is None else conv_tol
     eff_conv_tol_grad = (1e-3 if (mol.natm < 40 or is_uks) else 2e-3) if conv_tol_grad is None else conv_tol_grad
+    if spin_refine:
+        # In radicals with nearly degenerate orbitals, small energy changes
+        # can coexist with large changes to the nuclear gradient.
+        if conv_tol is None:
+            eff_conv_tol = 1.e-7
+        if conv_tol_grad is None:
+            eff_conv_tol_grad = 5.e-6
+    if rks and conv_tol_grad is None:
+        if precise:
+            eff_conv_tol_grad = 1e-4
+        elif mol.nao < 1200 or compact:
+            # With diffuse valence functions a small energy change can
+            # precede convergence of the nuclear gradient by a cycle.
+            eff_conv_tol_grad = 4e-4
+    large = (rks and mol.nao >= 2048 and eff_level_shift == 0. and
+             eff_conv_tol_grad >= 2e-3 and cderi_compute_dtype == np.float32)
+    capture_threshold = 4.5e-4 if precise else 2.6e-3
+    if large and not warm:
+        capture_threshold = min(capture_threshold, eff_conv_tol_grad)
+    mf._numint._fp64_mgga_density = rks
+    mf._numint._device_wb97mv = rks
 
     has_mm = (mm_coords is not None and mm_charges is not None and len(mm_charges) > 0)
     is_pbc = (mm_lattice is not None)
@@ -176,6 +240,8 @@ def evaluate_omol25(
             else np.asarray(mm_radii, dtype=np.float64).reshape(-1)
         )
         n_mm_orig = len(mm_charges_arr)
+        if len(mm_coords_arr) != n_mm_orig or (mm_radii_arr is not None and len(mm_radii_arr) != n_mm_orig):
+            raise ValueError('MM coordinates, charges and radii must have the same length')
         mm_mask = (mm_charges_arr != 0.0)
         if np.any(mm_mask):
             rad_sub = None if mm_radii_arr is None else mm_radii_arr[mm_mask]
@@ -198,13 +264,22 @@ def evaluate_omol25(
                     radii=rad_sub,
                     unit=mm_unit,
                 )
+                if (sycl and rad_sub is None and mf.mm_mol.charge_model == 'point'
+                        and mm_mask.sum() >= 128 and mol._bas[:, 1].max() <= 3):
+                    previous = _workspace.mm_plan if _workspace is not None else None
+                    mf._mm_integrals = gpu_qmmm._PointChargeIntegrals(mol, mf.mm_mol, previous)
+                    if retain:
+                        _workspace.mm_plan = mf._mm_integrals
         else:
             has_mm = False
             is_pbc = False
 
-    grids_fine = gen_grid.Grids(mol)
-    grids_fine.level = fine_grid_level
-    grids_fine.build()
+    if warm:
+        grids_fine = _workspace.grids
+    else:
+        grids_fine = gen_grid.Grids(mol)
+        grids_fine.level = fine_grid_level
+        grids_fine.build()
 
     use_coarse = (dm0 is None and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
     if use_coarse:
@@ -218,13 +293,18 @@ def evaluate_omol25(
         mf.grids = grids_fine
 
     do_nlc = mf.do_nlc()
-    if do_nlc:
+    if do_nlc and not warm:
         mf.nlcgrids.level = nlc_grid_level
         mf.nlcgrids.build()
 
     orig_nlc = mf._numint.nr_nlc_vxc
     orig_get_veff = mf.get_veff
     orig_DIIS = mf.DIIS
+    hooks = ('get_veff', 'get_k', 'get_fock', 'eig', '_eigh', 'get_ovlp', 'check_linear_dependency',
+             'check_convergence', 'callback', 'DIIS', 'get_occ', 'make_rdm1', 'get_grad')
+    original = {name: vars(mf)[name] for name in hooks if name in vars(mf)}
+    had_nlc = 'nr_nlc_vxc' in vars(mf._numint)
+    had_rks = 'nr_rks' in vars(mf._numint)
 
     live_diis = [None]
     class _TrackDIIS(orig_DIIS):
@@ -239,6 +319,11 @@ def evaluate_omol25(
         'exact_prec': not use_coarse,
         'dm_prev': None,
         'cached_nlc': None,
+        'fine_steps': 0,
+        'predicted_step': 0,
+        'last_gradient': np.inf,
+        'refreshed': False,
+        'live_nlc_steps': 0,
     }
     _use_k_sfp16 = (os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '1') == '1')
     _adapt_sbf16_k = (os.environ.get('GPU4PYSCF_ADAPTIVE_SBF16', '0' if _use_k_sfp16 else '1') == '1')
@@ -253,7 +338,10 @@ def evaluate_omol25(
         mf.with_df._prefer_sbf16_k = bool(fast_on and _adapt_sbf16_k)
         for _rdf in getattr(mf.with_df, '_rsh_df', {}).values():
             _rdf._prefer_sbf16_k = bool(fast_on and _adapt_sbf16_k)
-        mf._numint._prefer_sbf16_vxc = bool(_always_sbf16_vxc or (fast_on and _adapt_sbf16_vxc))
+        # Keep the initial potential accurate. A coarse-grid error here
+        # can send DIIS down a different path in a diffuse basis.
+        fast_vxc = _always_sbf16_vxc or (fast_on and _adapt_sbf16_vxc)
+        mf._numint._prefer_sbf16_vxc = bool(fast_vxc and not (large and st['cyc'] <= 1))
 
     _set_fast_flags(use_coarse)
 
@@ -304,38 +392,219 @@ def evaluate_omol25(
                 _set_fast_flags(False)
         else:
             _set_fast_flags(not st['exact_prec'])
-        st['dm_prev'] = dm_.copy()
-        return orig_get_veff(mol_, dm_, dm_last, vhf_last, hermi, **kwargs)
+        # The precision transition is one way. Stop allocating and reducing
+        # a full density difference once both switches are complete.
+        st['dm_prev'] = None if st['exact_prec'] else dm_.copy()
+        if st['fine']:
+            st['fine_steps'] += 1
+            if spin_refine:
+                # Use the default level shift only to stabilize the initial
+                # occupied subspace. Keep any explicit caller choice intact.
+                if level_shift is None and st['fine_steps'] >= 2:
+                    mf.level_shift = None
+                # Near convergence recompute the VV10 potential at every
+                # density. Require two such energies for the final test.
+                if do_nlc and (st['live_nlc_steps'] or st['last_gradient'] < .003
+                               or st.get('restarted')):
+                    st['cached_nlc'] = None
+                    st['live_nlc_steps'] += 1
+        if warm and st['cyc'] == 1:
+            # The MM potential lives in hcore. The entire native two-electron
+            # potential is unchanged at this initial density.
+            st['cached_nlc'] = _workspace.nlc
+            return _workspace.veff
+        # For compact matrices the final few FP64 products cost less than
+        # extra SCF steps caused by noise near the orbital-gradient cutoff.
+        if ((compact and st['fine'] and st['cyc'] >= 8) or
+                (spin_refine and st['fine'] and (dm0 is not None or st['cyc'] >= 5)) or
+                (precise and (dm0 is not None or st['cyc'] >= 10))):
+            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                obj.cderi_compute_dtype = np.float64
+                obj._loop_work_fp16_by_dev = None
+                obj._sfp16_rhok_by_dev = None
+        if predictor is not None and 1 <= st['fine_steps'] <= 4:
+            if st['fine_steps'] == 1:
+                from gpu4pyscf.df._sparse_exchange import ExchangePrediction
+                st['exchange'] = ExchangePrediction(st)
+            elif st['fine_steps'] == 4 or st['last_gradient'] < .004:
+                st.pop('exchange', None)
+            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                obj._exchange_prediction = st.get('exchange')
+        if (large or precise) and compute_forces:
+            # Save the occupied projection only near convergence, when it
+            # is likely to match the factors used for the gradient.
+            capture = st['fine'] and st['last_gradient'] < capture_threshold
+            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                obj._occupied_fit = None
+                obj._capture_occupied_fit = capture
+        if ((compact or precise) and st['fine'] and hermi == 1
+                and getattr(dm_, 'mo_coeff', None) is not None):
+            from gpu4pyscf.dft._omol25_scf import OccupiedVxc
+            if 'occupied_vxc' not in st:
+                st['occupied_vxc'] = OccupiedVxc(mf.get_ovlp())
+            vxc = st['occupied_vxc']
+            vxc.enabled = st['fine_steps'] > 1 and st['exact_prec']
+            mf._numint._occupied_vxc = vxc
+        veff = orig_get_veff(mol_, dm_, dm_last, vhf_last, hermi, **kwargs)
+        if retain and not warm:
+            st['veff'] = veff
+        return veff
 
     mf.get_veff = _adapt_veff
     mf.conv_tol = eff_conv_tol
     mf.conv_tol_grad = eff_conv_tol_grad
     mf.max_cycle = max_cycle
 
+    if molecular:
+        from gpu4pyscf.dft._omol25_scf import _checked_overlap, _checked_fock
+        mf.check_linear_dependency = _checked_overlap
+        if is_uks:
+            mf._eigh = _checked_fock
+        else:
+            mf.eig = _checked_fock
+    if (large or compact or precise) and mf.verbose < logger.INFO:
+        from gpu4pyscf.dft._omol25_scf import ClosedShell
+        shell = ClosedShell(mf)
+        mf.get_occ = shell.get_occ
+        mf.make_rdm1 = shell.make_rdm1
+        mf.get_grad = shell.get_grad
+    if large:
+        from gpu4pyscf.dft._omol25_scf import OccupiedSolver
+        mf.eig = OccupiedSolver(mf, _workspace.coeff if warm else None)
+    predictor = None
+    correction = None
+    if (large or compact or precise) and use_coarse and level_shift is None:
+        from gpu4pyscf.dft._omol25_scf import CoarseExchange, GridCorrection
+        if large:
+            predictor = CoarseExchange(mf, st)
+            mf.get_k = predictor
+            mf.get_ovlp = lambda *a, **kw: predictor.s
+        # Return to full integration sooner when close contacts require
+        # tighter convergence. The correction never enters the gradient.
+        correction = GridCorrection(mf._numint.nr_rks, grids_coarse, grids_fine, st,
+                                    last=3 if precise else 4)
+        mf._numint.nr_rks = correction
+        original_fock = mf.get_fock
+
+        def _initial_fock(h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, *args, **kw):
+            if cycle == 1 and not st['fine'] and not precise:
+                kw['level_shift_factor'] = .4 if large else .1
+            return original_fock(h1e, s1e, vhf, dm, cycle, *args, **kw)
+        mf.get_fock = _initial_fock
+
+    if (compact or precise) and not warm:
+        # The occupied-space XC update needs the same overlap as the SCF.
+        overlap = mf.get_ovlp()
+        mf.get_ovlp = lambda *a, **kw: overlap
+    if warm:
+        mf.get_ovlp = lambda *a, **kw: _workspace.s
+        mf.check_linear_dependency = lambda *a, **kw: _workspace.x
+    elif predictor is not None or retain:
+        orthogonalize = mf.check_linear_dependency
+
+        def _orthogonalize(s, *args, **kw):
+            x = orthogonalize(s, *args, **kw)
+            if retain:
+                _workspace.s, _workspace.x = s, x
+            if predictor is not None and not st['fine']:
+                predictor.prepare(mol, x)
+            return x
+        mf.check_linear_dependency = _orthogonalize
+
+    if large or precise or spin_refine or correction is not None:
+        def _observe(env):
+            previous = st['last_gradient']
+            st['last_gradient'] = float(env['norm_gorb'])
+            # An ill-conditioned DIIS fit near a spin crossing can raise
+            # the energy and converge to an excited stationary point. Give
+            # a stalled solve one energy minimization within its budget.
+            if allow_restart and not st.get('restarted') and not env['scf_conv']:
+                count = env['cycle'] + 1
+                if (7 <= count <= 11 and max_cycle - count >= 26 and
+                        st['fine_steps'] >= 2 and
+                        st['last_gradient'] > max(.006, .82 * previous)):
+                    raise _SpinStall(count, env['mo_coeff'], env['mo_energy'])
+            if (precise and do_nlc and st['fine'] and not st['refreshed']
+                    and st['last_gradient'] < 5e-3):
+                st['cached_nlc'] = None
+                st['refreshed'] = True
+
+        def _converged(env):
+            # Compare energies from two consecutive full fine-grid builds.
+            if st['fine_steps'] - st['predicted_step'] < 2:
+                return False
+            if spin_refine and do_nlc and st['live_nlc_steps'] < 2:
+                return False
+            # A single small orbital gradient can precede convergence of
+            # the nuclear forces by a cycle on diffuse systems. On a cold
+            # solve require the preceding step to meet the cutoff too.
+            if large and not warm and st['last_gradient'] >= capture_threshold:
+                return False
+            if precise and ((do_nlc and not st['refreshed']) or
+                            mf.with_df.cderi_compute_dtype != np.float64):
+                return False
+            return (abs(env['e_tot'] - env['last_hf_e']) < eff_conv_tol and
+                    env['norm_gorb'] < eff_conv_tol_grad)
+
+        mf.callback = _observe
+        mf.check_convergence = _converged
+
     t_scf0 = time.perf_counter()
-    e_scf = float(mf.kernel(dm0=dm0))
-    cycles = int(mf.cycles)
-    if not st['fine']:
-        # Guard: if SCF converged early on coarse grid/j_auxbasis, switch and finish on exact fine grid.
-        dm_mid = mf.make_rdm1()
-        _activate_fine(dm_mid)
-        e_scf = float(mf.kernel(dm0=dm_mid))
-        cycles += int(mf.cycles)
+    try:
+        try:
+            e_scf = float(mf.kernel(dm0=dm0))
+            cycles = int(mf.cycles)
+        except _SpinStall as stalled:
+            cycles, coeff, energy = stalled.args
+            st['restarted'] = True
+        if st.get('restarted'):
+            from gpu4pyscf.dft._omol25_scf import spin_restart
+            live_diis[0] = None
+            dm_mid, count = spin_restart(mf, coeff, energy)
+            cycles += count
+            mf.max_cycle = max_cycle - cycles
+            e_scf = float(mf.kernel(dm0=dm_mid))
+            cycles += int(mf.cycles)
+        if not st['fine']:
+            # Never report convergence on the coarse grid.
+            dm_mid = mf.make_rdm1()
+            _activate_fine(dm_mid)
+            e_scf = float(mf.kernel(dm0=dm_mid))
+            cycles += int(mf.cycles)
+    finally:
+        for name in hooks:
+            vars(mf).pop(name, None)
+        vars(mf).update(original)
+        live_diis[0] = None
+        predictor = None
+        if correction is not None:
+            if had_rks:
+                mf._numint.nr_rks = correction.integrate
+            else:
+                vars(mf._numint).pop('nr_rks', None)
+            correction = None
+        if had_nlc:
+            mf._numint.nr_nlc_vxc = orig_nlc
+        else:
+            vars(mf._numint).pop('nr_nlc_vxc', None)
+        for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+            obj._prefer_sbf16_k = False
+            obj._capture_occupied_fit = False
+            vars(obj).pop('_exchange_prediction', None)
+        st.pop('exchange', None)
+        mf._numint._prefer_sbf16_vxc = False
+        if not retain:
+            mf.with_df._j_table = None
+        vars(mf._numint).pop('_occupied_vxc', None)
+        st.pop('occupied_vxc', None)
+        mf.grids = grids_fine
+        st['dm_prev'] = None
     t_scf = time.perf_counter() - t_scf0
 
     dm = mf.make_rdm1()
     converged = bool(mf.converged)
     ek_scf = float(mf.scf_summary.get('exx', 0.0))
     enlc_scf = float(st['cached_nlc'][1]) if st['cached_nlc'] is not None else float(mf.scf_summary.get('enlc', 0.0))
-
-    # Restore clean methods before gradients
-    mf.with_df._prefer_sbf16_k = False
-    for _rdf in getattr(mf.with_df, '_rsh_df', {}).values():
-        _rdf._prefer_sbf16_k = False
-    mf._numint._prefer_sbf16_vxc = False
-    mf.get_veff = orig_get_veff
-    mf._numint.nr_nlc_vxc = orig_nlc
-    mf.grids = grids_fine
 
     rsh_map = getattr(mf.with_df, '_rsh_df', None)
     rsh_df = next(iter(rsh_map.values())) if rsh_map else mf.with_df
@@ -351,14 +620,8 @@ def evaluate_omol25(
         g = mf.nuc_grad_method()
         g.auxbasis_response = auxbasis_response
         g.grid_response = grid_response
-        _prev_kgrad_tol = os.environ.get('GPU4PYSCF_KGRAD_DM_TOL')
-        if _prev_kgrad_tol is None:
-            os.environ['GPU4PYSCF_KGRAD_DM_TOL'] = '1e-7'
-        try:
-            g_qm = np.asarray(g.kernel(), dtype=np.float64)
-        finally:
-            if _prev_kgrad_tol is None:
-                os.environ.pop('GPU4PYSCF_KGRAD_DM_TOL', None)
+        g._kgrad_dm_tol = 1e-7
+        g_qm = np.asarray(g.kernel(), dtype=np.float64)
         t_gqm = time.perf_counter() - t0
 
         if has_mm:
@@ -376,6 +639,8 @@ def evaluate_omol25(
                 g_mm = np.zeros((n_mm_orig, 3), dtype=np.float64)
                 g_mm[mm_mask] = g_mm_nz
             t_gmm = time.perf_counter() - t0
+        elif mm_mask is not None:
+            g_mm = np.zeros((n_mm_orig, 3), dtype=np.float64)
 
         ek_final = ek_scf
         enlc_final = enlc_scf
@@ -453,6 +718,10 @@ def evaluate_omol25(
                 observables['mbis_r4_bohr4'] = None
         observables['obs_time_s'] = time.perf_counter() - t_obs0
 
+    if retain and not warm and converged:
+        _workspace.set_reference(mf, dm, st['veff'], st['cached_nlc'])
+    if _workspace is not None:
+        mf._numint._return_nlc_matrix = False
     t_tot = time.perf_counter() - t_tot0
     res = {
         'energy': float(e_final),
@@ -473,3 +742,38 @@ def evaluate_omol25(
     if return_dm:
         res['dm'] = dm.get() if hasattr(dm, 'get') else np.asarray(dm)
     return res
+
+
+def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
+    """Evaluate multiple external charge assignments at one fixed QM geometry.
+
+    Each entry of `mm_envs` is a pair of (coordinates, charges), or None
+    for vacuum. Coordinates may vary between entries. Results are in input
+    order and have the same keys and units as :func:`evaluate_omol25`.
+
+    On SYCL, closed-shell non-periodic point-charge calculations can reuse
+    the first converged density, integration grids, overlap factorization
+    and density-fitting tensors. Every environment gets a fresh QM/MM
+    wrapper, nuclear energy and SCF solution. The cache is local to this
+    call. Other cases use independent evaluations with the same options.
+    """
+    from gpu4pyscf.dft._omol25_scf import FixedGeometry
+
+    envs = list(mm_envs)
+    workspace = None
+    if (len(envs) > 1 and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+            and mol.spin == 0 and kwargs.get('mm_lattice') is None
+            and kwargs.get('mm_radii') is None
+            and str(kwargs.get('xc', 'wb97m-v')).lower() == 'wb97m-v'):
+        workspace = FixedGeometry()
+    results = []
+    for i, env in enumerate(envs):
+        coords, charges = (None, None) if env is None else env
+        if (coords is None) != (charges is None):
+            raise ValueError('Provide both MM coordinates and charges, or None for vacuum')
+        if workspace is not None:
+            workspace.retain = i + 1 < len(envs)
+        result = evaluate_omol25(mol, coords, charges, mm_unit=mm_unit,
+                                 _workspace=workspace, **kwargs)
+        results.append(result)
+    return results

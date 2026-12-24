@@ -53,7 +53,10 @@ struct RysOrderDesc {
     double dtau;        // Bin width in tau
     double inv_dtau;    // 1 / dtau
     double dsig;        // Bin width in sigma, 1 / ns
-    double inv_dsig;    // 1 / dsig for SR. The mixed rule uses ns directly.
+    union {
+        double inv_dsig;      // 1 / dsig for SR
+        double lr_sr_ratio;   // LR / SR for the mixed rule, which uses ns directly
+    };
 };
 
 // Device pointers to cached quadrature coefficients. RysDesc passes regular

@@ -23,6 +23,10 @@
 #include "unrolled_int3c2e.cu"
 #include "build_rys_gxyz.cuh"
 
+#ifdef USE_SYCL
+#include "direct_fill.cuh"
+#endif
+
 #define THREADS         256
 #define GOUT_WIDTH      54
 #define POOL_SIZE       25600
@@ -33,7 +37,7 @@ void int3c2e_kernel(double *out, RysIntEnvVars envs, RysDesc rys, double *pool,
                     int *ksh_offsets, int *gout_stride_lookup,
                     int *ao_pair_loc, int ao_pair_offset, int aux_offset, int naux,
                     int reorder_aux, int to_sph,
-                    int *head, int nbatches_shl_pair, int nbatches_ksh)
+                    int *head, int nbatches_shl_pair, int nbatches_ksh, bool direct)
 {
     setup_context();
     DECLARE_SHARED(int, shl_pair0);
@@ -107,6 +111,11 @@ while (1) {
         nst_per_block = THREADS / gout_stride;
     }
     __syncthreads();
+#ifdef USE_SYCL
+    if (direct && direct_fill::Kernels::handles(li, lj, lk)) {
+        continue;
+    }
+#endif
     if (int3c2e_unrolled(out, envs, rys, pool,
                          shl_pair0, shl_pair1, ksh0, ksh1,
                          iprim, jprim, kprim, li, lj, lk, bas_ij_idx,
@@ -1596,6 +1605,17 @@ int fill_int3c2e(double *out, RysIntEnvVars *envs, const RysDesc *rys, double *p
                  int ao_pair_offset, int aux_offset, int naux, int reorder_aux,
                  int to_sph, cudaStream_t stream)
 {
+    bool direct = false;
+#ifdef USE_SYCL
+    // Extra launches pay off only for substantial auxiliary bases.
+    direct = rys->type == RYS_MIXED && to_sph && !reorder_aux && naux >= 1536;
+    if (direct) {
+        direct_fill::Work w = {out, bas_ij_idx, shl_pair_offsets, ksh_offsets,
+                               ao_pair_loc, aux_offset, naux, ao_pair_offset};
+        direct_fill::Kernels::launch(*envs, *rys, w, nbatches_shl_pair, nbatches_ksh,
+                                     256, stream);
+    }
+#endif
     cudaFuncSetAttribute(int3c2e_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     int workers;
     cudaDeviceGetAttribute(&workers, cudaDevAttrMultiProcessorCount, 0);
@@ -1612,7 +1632,7 @@ int fill_int3c2e(double *out, RysIntEnvVars *envs, const RysDesc *rys, double *p
         out, *envs, *rys, pool,
         shl_pair_offsets, bas_ij_idx, ksh_offsets,
         gout_stride_lookup, ao_pair_loc, ao_pair_offset, aux_offset, naux,
-        reorder_aux, to_sph, head, nbatches_shl_pair, nbatches_ksh);
+        reorder_aux, to_sph, head, nbatches_shl_pair, nbatches_ksh, direct);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in fill_int3c2e: %s\n", cudaGetErrorString(err));

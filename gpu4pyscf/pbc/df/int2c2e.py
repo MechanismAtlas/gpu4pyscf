@@ -185,22 +185,33 @@ class Int2c2eOpt:
 
         nbas = cell.nbas
         self.bas_ij_cache = bas_ij_cache = {}
-        img = cp.arange(bvk_ncells, dtype=np.int32)
+        # For molecular auxiliaries the entire lower triangle is known.
+        # Build this small integer table on the host and transfer it once.
+        self._packed_pairs = None
+        xp = (np if isinstance(cell, Mole) and bvk_ncells == 1 and nbas <= 4096
+              and getattr(cp, '__gpu4pyscf_cupy_facade__', False) else cp)
+        img = xp.arange(bvk_ncells, dtype=np.int32)
         l_ctr_offsets = np.append(0, np.cumsum(cell.l_ctr_counts))
         uniq_l = cell.uniq_l_ctr[:,0]
         ij_tasks = [(i, j) for i in range(len(uniq_l)) for j in range(i+1)]
         for i, j in ij_tasks:
             ish0, ish1 = l_ctr_offsets[i], l_ctr_offsets[i+1]
             jsh0, jsh1 = l_ctr_offsets[j], l_ctr_offsets[j+1]
-            ish = cp.arange(ish0, ish1, dtype=np.int32)
-            jsh = cp.arange(jsh0, jsh1, dtype=np.int32)
+            ish = xp.arange(ish0, ish1, dtype=np.int32)
+            jsh = xp.arange(jsh0, jsh1, dtype=np.int32)
             ijsh = ish[:,None] * (nbas*bvk_ncells) + jsh
             if i == j:
-                ijsh = ijsh[cp.tril_indices(ish1-ish0)]
+                ijsh = ijsh[xp.tril_indices(ish1-ish0)]
             else:
                 ijsh = ijsh.ravel()
             idx = (img[:,None] * nbas + ijsh).ravel()
-            bas_ij_cache[i, j] = cp.asarray(idx, dtype=np.uint32)
+            bas_ij_cache[i, j] = xp.asarray(idx, dtype=np.uint32)
+        if xp is np:
+            self._packed_pairs = cp.asarray(np.concatenate(list(bas_ij_cache.values())))
+            offset = 0
+            for key, pairs in bas_ij_cache.items():
+                bas_ij_cache[key] = self._packed_pairs[offset:offset+len(pairs)]
+                offset += len(pairs)
 
     def int2c2e(self, kpts=None, sort_output=True,
                 omega=None, lr_factor=None, sr_factor=None):
@@ -219,7 +230,7 @@ class Int2c2eOpt:
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
         bas_ij_idx, shl_pair_offsets = cell.aggregate_shl_pairs(
-            self.bas_ij_cache, nsp_per_block*4)
+            self.bas_ij_cache, nsp_per_block*4, packed=self._packed_pairs)
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
         rys_envs = self._rys_envs
@@ -267,7 +278,7 @@ class Int2c2eOpt:
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
         bas_ij_idx, shl_pair_offsets = cell.aggregate_shl_pairs(
-            self.bas_ij_cache, nsp_per_block*4)
+            self.bas_ij_cache, nsp_per_block*4, packed=self._packed_pairs)
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
         rys_envs = self._rys_envs
@@ -329,7 +340,7 @@ class Int2c2eOpt:
         shm_size_max = shm_size[:lmax+1,:lmax+1].max()
 
         bas_ij_idx, shl_pair_offsets = cell.aggregate_shl_pairs(
-            self.bas_ij_cache, nsp_per_block)
+            self.bas_ij_cache, nsp_per_block, packed=self._packed_pairs)
 
         nbatches_shl_pair = len(shl_pair_offsets) - 1
         rys_envs = self._rys_envs

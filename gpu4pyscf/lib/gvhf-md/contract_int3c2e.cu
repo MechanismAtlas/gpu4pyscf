@@ -565,6 +565,10 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, Real *vj_out, const Real *dm
     }
 }
 
+#ifdef USE_SYCL
+#include "gvhf-md/md_direct.cuh"
+#endif
+
 __global__ static
 void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
                              int *shl_pair_offsets, uint32_t *bas_ij_idx,
@@ -573,6 +577,10 @@ void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
     setup_context();
     int ksh = gridDim_x - blockIdx_x - 1 + envs.nbas;
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
+#ifdef USE_SYCL
+    int p = shl_pair_offsets[gridDim_y - blockIdx_y - 1];
+    if (jk.omega == 0 && lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
+#endif
     switch (lk) {
     case 0: unrolled_contract_int3c2e<0,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
     case 1: unrolled_contract_int3c2e<1,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
@@ -782,6 +790,10 @@ void contract_auxvec_kernel(RysIntEnvVars envs, JKMatrix jk,
     int ksh_block_id = gridDim_y - blockIdx_y - 1;
     int ksh = ksh_offsets[ksh_block_id];
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
+#ifdef USE_SYCL
+    int p = shl_pair_offsets[gridDim_x - blockIdx_x - 1];
+    if (jk.omega == 0 && lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
+#endif
     switch (lk) {
     case 0: unroll_contract_auxvec<0,35,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
     case 1: unroll_contract_auxvec<1,21,35,0,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup); break;
@@ -1050,6 +1062,10 @@ void contract_auxvec_p1_fused_kernel(RysIntEnvVars envs, double *vj_out, double 
     int ksh_block_id = gridDim_y - blockIdx_y - 1;
     int ksh = ksh_offsets[ksh_block_id];
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
+#ifdef USE_SYCL
+    int p = shl_pair_offsets[gridDim_x - blockIdx_x - 1];
+    if (omega == 0 && lk + md_direct::pair_order(envs, bas_ij_idx[p]) < md_direct::max_order) return;
+#endif
     switch (lk) {
     case 0: unroll_contract_auxvec_p1_fused<0,35,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
     case 1: unroll_contract_auxvec_p1_fused<1,21,35>(envs, vj_out, ej_aux, dm_xyz, auxvec, omega, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc0, pair_ij_loc1, aux_loc, nsp_lookup); break;
@@ -1074,6 +1090,15 @@ int contract_int3c2e_auxvec_p1_fused(double *vj, double *ej_aux,
     cudaFuncSetAttribute(contract_auxvec_p1_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto threads = make_block(THREADS, 1);
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
+#ifdef USE_SYCL
+    if (omega == 0) {
+        md_direct::AuxArgs args = {vj, ej_aux, dm_xyz, auxvec, pair_ij_loc1, pair_ij_loc0, aux_loc};
+        LAUNCH_KERNEL(md_direct::ip1_kernel<2>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::ip1_kernel<5>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+    }
+#endif
     LAUNCH_KERNEL(contract_auxvec_p1_fused_kernel, blocks, threads, shm_size, stream,
                   *envs, vj, ej_aux, dm_xyz, auxvec, omega,
                   shl_pair_offsets, ksh_offsets, bas_ij_idx,
@@ -1087,7 +1112,7 @@ int contract_int3c2e_auxvec_p1_fused(double *vj, double *ej_aux,
 }
 
 // contract('ijP,ji->P', int3c2e, dm)
-int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int naux,
+static int contract_dm_impl(int npair, void *scratch, double *vj, double *dm, int n_dm, int naux,
                         RysIntEnvVars *envs, int shm_size,
                         int nbatches_shl_pair, int nksh,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
@@ -1098,6 +1123,25 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int naux,
     cudaFuncSetAttribute(contract_int3c2e_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto threads = make_block(THREADS, 1);
     auto blocks = make_grid(nksh, nbatches_shl_pair);
+#ifdef USE_SYCL
+    if (omega == 0) {
+        auto centers = static_cast<md_direct::Pair *>(scratch);
+        if (centers != nullptr) {
+            auto groups = make_grid((npair + THREADS - 1) / THREADS);
+            LAUNCH_KERNEL(md_direct::prepare_centers, groups, threads, 0, stream,
+                          *envs, npair, bas_ij_idx, centers);
+        }
+        // Smaller groups improve occupancy for long pair lists. The
+        // cooperative high-order fallback still uses its full layout.
+        auto direct = make_block(npair >= 16384 ? 64 : 128, 1);
+        LAUNCH_KERNEL(md_direct::dm_kernel<2>, blocks, direct, 0, stream,
+                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+        LAUNCH_KERNEL(md_direct::dm_kernel<4>, blocks, direct, 0, stream,
+                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+        LAUNCH_KERNEL(md_direct::dm_kernel<6>, blocks, direct, 0, stream,
+                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+    }
+#endif
     LAUNCH_KERNEL( contract_int3c2e_kernel, blocks, threads, shm_size, stream,
                         *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup);
     cudaError_t err = cudaGetLastError();
@@ -1107,6 +1151,30 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int naux,
     }
     return 0;
 }
+
+int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int naux,
+                        RysIntEnvVars *envs, int shm_size,
+                        int nbatches_shl_pair, int nksh,
+                        int *shl_pair_offsets, uint32_t *bas_ij_idx,
+                        int *pair_ij_loc, int *nsp_lookup, double omega, cudaStream_t stream)
+{
+    return contract_dm_impl(0, nullptr, vj, dm, n_dm, naux, envs, shm_size,
+                            nbatches_shl_pair, nksh, shl_pair_offsets, bas_ij_idx,
+                            pair_ij_loc, nsp_lookup, omega, stream);
+}
+
+#ifdef USE_SYCL
+int sycl_contract_dm_centers(int npair, double *scratch, double *vj, double *dm,
+                             int n_dm, int naux, RysIntEnvVars *envs, int shm_size,
+                             int nbatches_shl_pair, int nksh, int *shl_pair_offsets,
+                             uint32_t *bas_ij_idx, int *pair_ij_loc, int *nsp_lookup,
+                             double omega, cudaStream_t stream)
+{
+    return contract_dm_impl(npair, scratch, vj, dm, n_dm, naux, envs, shm_size,
+                            nbatches_shl_pair, nksh, shl_pair_offsets, bas_ij_idx,
+                            pair_ij_loc, nsp_lookup, omega, stream);
+}
+#endif
 
 // contract('ijP,P->ij', int3c2e, auxvec)
 int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
@@ -1121,6 +1189,17 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
     cudaFuncSetAttribute(contract_auxvec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto threads = make_block(THREADS, 1);
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
+#ifdef USE_SYCL
+    if (omega == 0) {
+        md_direct::AuxArgs args = {vj, nullptr, nullptr, auxvec, pair_ij_loc, nullptr, aux_loc};
+        LAUNCH_KERNEL(md_direct::aux_kernel<2>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::aux_kernel<4>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        LAUNCH_KERNEL(md_direct::aux_kernel<6>, blocks, threads, 0, stream,
+                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+    }
+#endif
     LAUNCH_KERNEL( contract_auxvec_kernel, blocks, threads, shm_size, stream,
                         *envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc,
                         aux_loc, nsp_lookup);

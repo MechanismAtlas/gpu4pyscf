@@ -979,10 +979,14 @@ def _j_engine_quartets_scheme(mol, l_ctr_pattern, shm_size=SHM_SIZE):
     gout_stride = THREADS // n
     return n, gout_stride, with_gout
 
-def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=True, rsh=None):
+def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=True, rsh=None,
+                               pairs_only=False, md_pairs=False):
     '''A fast routine to estimate the Schwarz inequality condition
     log(sqrt(absmax( (ij|ij) ))).
     Note the high angular momentum bases are excluded.
+    Set pairs_only for a DF caller requiring only the sorted pair IDs.
+    The molecular MD engine sorts by the exact bounds. Its single-pair
+    tiles do not require binning before that sort.
     '''
     from gpu4pyscf.pbc.scf.rsjk import libpbc, _group_by_split_points
     assert isinstance(mol, SortedMole)
@@ -1021,12 +1025,20 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
 
     l_ctr_offsets = np.append(0, np.cumsum(mol.l_ctr_counts))
     n = mol.l_ctr_counts.max()
-    pair_buf = cp.empty(n**2, dtype=np.int64)
     ovlp_mask = mol.shell_overlap_mask(precision=precision**2)
     if tril:
         ovlp_mask = cp.tril(ovlp_mask)
     ovlp_mask = ovlp_mask.ravel()
     nbas = mol.nbas
+    # SYCL boolean indexing synchronizes for every group. Make a single
+    # transfer each way for bounded molecular masks. The subsequent DF
+    # sort discards the tile ordering used by the direct J/K driver.
+    host_pairs = ((pairs_only or (md_pairs and tile == 1 and not pure_sr)) and nbas <= 4096
+                  and getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+    if host_pairs:
+        mask = ovlp_mask.reshape(nbas, nbas).get()
+    else:
+        pair_buf = cp.empty(n**2, dtype=np.int64)
     uniq_l = mol.uniq_l_ctr[:,0]
     n_groups = np.count_nonzero(uniq_l <= LMAX)
     if tril:
@@ -1042,6 +1054,14 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
         lj = uniq_l[j]
         ish0, ish1 = l_ctr_offsets[i], l_ctr_offsets[i+1]
         jsh0, jsh1 = l_ctr_offsets[j], l_ctr_offsets[j+1]
+        if host_pairs:
+            row, col = np.nonzero(mask[ish0:ish1, jsh0:jsh1])
+            ids = ((row + ish0) * nbas + col + jsh0).astype(np.uint32)
+            bas_ij_cache[i, j] = ids
+            sp0, sp1 = sp1, sp1 + len(ids)
+            shl_pair_offsets.append(np.arange(sp0, sp1, nsp_per_block[li, lj]*8,
+                                              dtype=np.int32))
+            continue
         ish = cp.arange(ish0, ish1, dtype=np.uint32)
         jsh = cp.arange(jsh0, jsh1, dtype=np.uint32)
         nish = len(ish)
@@ -1065,7 +1085,11 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
     shl_pair_offsets = cp.array(np.hstack(shl_pair_offsets), dtype=np.int32)
     bas_ij_counts = [len(x) for x in bas_ij_cache.values()]
     bas_ij_cum = np.cumsum(bas_ij_counts)
-    bas_ij_idx = cp.array(cp.hstack(bas_ij_cache.values()), dtype=np.uint32)
+    if host_pairs:
+        pairs = np.concatenate(list(bas_ij_cache.values()))
+        bas_ij_idx = cp.asarray(pairs)
+    else:
+        bas_ij_idx = cp.array(cp.hstack(bas_ij_cache.values()), dtype=np.uint32)
 
     nbatches_shl_pair = len(shl_pair_offsets) - 1
     q_out = cp.empty(len(bas_ij_idx), dtype=np.float32)
@@ -1101,6 +1125,25 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
             raise RuntimeError('fill_s_estimator kernel failed')
 
     split_points = cp.arange(math.log(precision), 2., Q_COND_MARGIN)
+    if host_pairs:
+        # Match _group_by_split_points' exclusion of just the first bin.
+        # Both np.nonzero and the filter preserve row-major pair order.
+        keep = cp.searchsorted(split_points, q_out).get() != 0
+        if md_pairs:
+            bounds = q_out.get()
+            offsets = np.r_[0, bas_ij_cum]
+            result = {}
+            for n, key in enumerate(bas_ij_cache):
+                region = slice(offsets[n], offsets[n+1])
+                valid = keep[region]
+                q = bounds[region][valid]
+                result[key] = pairs[region][valid], q, q
+            return result
+        packed = cp.asarray(pairs[keep])
+        ends = np.cumsum(keep, dtype=np.int32)
+        offsets = np.r_[0, ends][np.r_[0, bas_ij_cum]]
+        return {key: packed[offsets[i]:offsets[i+1]]
+                for i, key in enumerate(bas_ij_cache)}
     q_cond_cache = {}
     q_cond = cp.split(q_out, bas_ij_cum[:-1])
     if pure_sr:
@@ -1113,6 +1156,8 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision=1e-14, tile=4, tril=Tru
         if pure_sr:
             s_cond_ij = s_cond[i][idx]
         q_cond_cache[key] = pair_ij, q_cond_ij, s_cond_ij
+    if pairs_only:
+        return {key: cp.sort(v[0]) for key, v in q_cond_cache.items()}
     return q_cond_cache
 
 class _TimingCollector:

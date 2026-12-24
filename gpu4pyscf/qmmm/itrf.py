@@ -48,6 +48,7 @@ def qmmm_for_scf(method, mm_mol):
     if isinstance(method, QMMM):
         method.mm_mol = mm_mol
         method._e_nuc_ext = None
+        method._mm_integrals = None
         return method
 
     cls = QMMMSCF
@@ -61,6 +62,7 @@ _QMMM = QMMM
 
 class QMMMSCF(QMMM):
     _keys = {'mm_mol'}
+    _mm_integrals = None
 
     def __init__(self, method, mm_mol=None):
         self.__dict__.update(method.__dict__)
@@ -69,6 +71,7 @@ class QMMMSCF(QMMM):
         self.mm_mol = mm_mol
         # A bare method returned by undo_qmmm may still carry an old private cache.
         self._e_nuc_ext = None
+        self._mm_integrals = None
 
     def undo_qmmm(self):
         obj = lib.view(self, lib.drop_class(self.__class__, QMMM))
@@ -91,7 +94,11 @@ class QMMMSCF(QMMM):
         if mol is None:
             mol = self.mol
         h1e = super().get_hcore(mol)
-        h1e -= _mm_charge_integrals(self.mm_mol, mol, int1e_grids)
+        plan = self._mm_integrals
+        if plan is not None and plan.mol is mol and plan.mm is self.mm_mol:
+            h1e += plan.potential()
+        else:
+            h1e -= _mm_charge_integrals(self.mm_mol, mol, int1e_grids)
         return h1e
 
     def energy_nuc(self):
@@ -122,6 +129,7 @@ class QMMMSCF(QMMM):
 
     def reset(self, mol=None):
         self._e_nuc_ext = None
+        self._mm_integrals = None
         return super().reset(mol)
 
     to_gpu = utils.to_gpu
@@ -173,6 +181,39 @@ def _mm_charge_integrals(mm_mol, mol, integral_fn):
     else:
         expnts = None
     return integral_fn(mol, coords, charges = charges, charge_exponents = expnts)
+
+
+class _PointChargeIntegrals:
+    """Share the Hermite pair list between the external potential and its gradients.
+
+    This object belongs to one fixed-geometry OMol25 evaluation. Only the
+    integration plan depends on positions alone. Each charge assignment
+    gets its own signed coefficients and nuclear energy.
+    """
+
+    def __init__(self, mol, mm, previous=None):
+        from gpu4pyscf.df.j_engine_3c2e import Int3c2eOpt
+
+        self.mol, self.mm = mol, mm
+        self.coords = mm.atom_coords()
+        if (previous is not None and previous.mol is mol and
+                np.array_equal(previous.coords, self.coords)):
+            self.opt = previous.opt
+        else:
+            aux = gto.fakemol_for_charges(self.coords)
+            self.opt = Int3c2eOpt(mol, aux).build(cutoff=1e-12)
+        charges = cupy.asarray(-mm.atom_charges(), dtype=np.float64)
+        self.coeff = self.opt.auxmol.apply_C_dot(charges, axis=-1)
+
+    def potential(self):
+        return self.opt.mol.apply_CT_mat_C(self.opt.contract_auxvec(self.coeff))
+
+    def gradient(self, dm):
+        d = self.opt.mol.apply_C_mat_CT(dm)
+        qm, mm = self.opt.ej_ip1(d, self.coeff)
+        # ej_ip1 visits the lower triangle with half-weighted diagonal pairs.
+        return (2. * qm).get(), (2. * mm).get()
+
 
 def _mm_grad_rys(mol, mm_mol, dm):
     '''Compute (extra_force_qm, grad_hcore_mm) in a single Rys sum_ejk_int3c2e_ip1 pass.
@@ -309,7 +350,11 @@ class QMMMGrad:
         if (cache is not None and cache[0] == (id(mol), id(mm_mol)) and
                 cache[1].shape == dm2_gpu.shape and bool(cupy.array_equal(cache[1], dm2_gpu))):
             return cache[2], cache[3]
-        ef, gmm = _mm_grad_rys(mol, mm_mol, dm2_gpu)
+        plan = getattr(self.base, '_mm_integrals', None)
+        if plan is not None and plan.mol is mol and plan.mm is mm_mol:
+            ef, gmm = plan.gradient(dm2_gpu)
+        else:
+            ef, gmm = _mm_grad_rys(mol, mm_mol, dm2_gpu)
         self._mm_grad_rys_cache = ((id(mol), id(mm_mol)), dm2_gpu.copy(), ef, gmm)
         return ef, gmm
 

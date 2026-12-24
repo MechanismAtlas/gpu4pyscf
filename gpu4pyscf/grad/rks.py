@@ -148,6 +148,65 @@ def _get_denlc(ks_grad, mol, dm):
             ni, mol, nlcgrids, xc, dm, verbose=ks_grad.verbose)
     return enlc1_per_atom, enlc
 
+def _projected_xc_gradient(ao, coeff, orbitals, wv, work, projected, out, mkl):
+    """Contract the occupied index before summing the grid derivatives.
+
+    W0 = 2*w0*phi + w_grad.dphi and Wy = wy*phi + w_tau*dphi_y.
+    First form C @ W, then sum the products with the first and second AO
+    derivatives on the grid. This takes four products for MGGA. For GGA,
+    w_tau vanishes and C @ phi serves all three derivative terms.
+    """
+    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+    nao, nocc = coeff.shape
+    ng = ao.shape[2]
+    if wv.shape[0] == 5:
+        numint._mgga_occupied_weights(orbitals, wv, work)
+        sources = [int(work.data.ptr) + k*nocc*ng*8 for k in range(4)]
+        extra = None
+    else:
+        wv = cupy.ascontiguousarray(wv)
+        # The kernel adds the second w0*phi contribution using C @ phi.
+        w0 = numint._scale_ao(orbitals, wv, out=work)
+        sources = (int(w0.data.ptr), int(orbitals.data.ptr))
+        extra = ctypes.c_void_p(wv.data.ptr)
+    assert projected.size >= len(sources)*nao*ng
+    for k, src in enumerate(sources):
+        mkl.onemkl_dgemm(0, 0, ng, nao, nocc, 1., src, ng,
+                         int(coeff.data.ptr), nocc, 0.,
+                         int(projected.data.ptr) + k*nao*ng*8, ng)
+    result = ndarray((nao, 3), dtype=numpy.float64, buffer=out)
+    err = libdpnp_helper.sycl_projected_xc_gradient(
+        ctypes.c_void_p(ao.data.ptr), ctypes.c_void_p(projected.data.ptr),
+        extra, ctypes.c_void_p(result.data.ptr), ctypes.c_int(nao), ctypes.c_int(ng),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('SYCL XC gradient reduction failed')
+    return result
+
+
+def _mgga_occupied_gradient(ao, orbitals, wv, work, out, mkl):
+    """Form the orbital contributions to all three gradient components.
+
+    Collect coefficients of the AO derivatives before contracting. For
+    direction x the first derivative multiplies 2*w0*phi + w_grad.dphi.
+    Each mixed derivative xy multiplies w_y*phi + w_tau*dphi_y. Adjacent
+    derivatives in the packed AO Hessian can share one matrix multiply.
+    """
+    _, nocc, ng = orbitals.shape
+    n = ao.shape[1]
+    numint._mgga_occupied_weights(orbitals, wv, work)
+    # (weight, output component, AO derivative, contiguous component count).
+    # Derivatives are ordered x, y, z, xx, xy, xz, yy, yz, zz.
+    for y, x, a, count in ((0, 0, 1, 3), (1, 0, 4, 3),
+                           (2, 0, 5, 1), (2, 1, 7, 2),
+                           (3, 0, 6, 1), (3, 1, 8, 2)):
+        mkl.onemkl_dgemm(1, 0, nocc, count*n, ng, 1.,
+                         int(work.data.ptr) + y*nocc*ng*8, ng,
+                         int(ao.data.ptr) + a*n*ng*8, ng, float(y != 0),
+                         int(out.data.ptr) + x*n*nocc*8, nocc)
+    return out
+
+
 def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                   verbose=None, with_lapl=False, device_id=0):
     ''' Calculate the gradient of vxc on given device
@@ -200,8 +259,16 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             w_mo_buf = cupy.empty((4, nocc, MIN_BLK_SIZE), dtype=numpy.float64)
             g_mo_buf = cupy.empty((3, nao, nocc), dtype=numpy.float64)
             rho_buf = cupy.empty((5 if xctype == 'MGGA' else 4, MIN_BLK_SIZE), dtype=numpy.float64)
-            aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 4 * nocc, 5))
             mkl = cupy.cuda.cublas._onemkl()
+            use_occupied = xctype == 'MGGA' and getattr(ni, '_device_wb97mv', False)
+            project = False
+            if use_occupied:
+                from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+                use_occupied = hasattr(libdpnp_helper, 'mgga_occupied_weights')
+                project = (use_occupied and num_devices == 1
+                           and hasattr(libdpnp_helper, 'sycl_projected_xc_gradient'))
+            components = 4 if project else 3
+            aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * components, 4 * nocc, 5))
             _tau_map = ((4, 5, 6), (5, 7, 8), (6, 8, 9))
             for ao_mask, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
                                                          grid_range=(grid_start, grid_end)):
@@ -231,6 +298,16 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 wv[0] *= .5
                 if xctype == 'MGGA':
                     wv[4] *= .5
+                if use_occupied and ao_mask.flags.c_contiguous:
+                    if project:
+                        exc1_ao[idx] += _projected_xc_gradient(
+                            ao_mask, cpos_mask, c_mo, wv, w_mo_buf, aow_buf,
+                            g_mo_buf, mkl)
+                        continue
+                    g_mo = ndarray((3, nao_sub, nocc), dtype=numpy.float64, buffer=g_mo_buf)
+                    _mgga_occupied_gradient(ao_mask, c_mo, wv, w_mo_buf, g_mo, mkl)
+                    exc1_ao[idx] += (g_mo * cpos_mask[None, :, :]).sum(axis=2).T
+                    continue
                 w0 = numint._scale_ao(c_mo, wv[:4], out=w_mo_buf[0])
                 w0_ptr = int(w0.data.ptr)
                 g_mo = ndarray((3, nao_sub, nocc), dtype=numpy.float64, buffer=g_mo_buf)
@@ -594,13 +671,21 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         rho = cupy.hstack(vvrho)
         vvrho = None
 
-    exc_vv, vxc = numint._vv10nlc(rho, grids.coords, grids.weights, nlc_pars)
+    exc_vv, vxc = numint._vv10nlc(rho, grids.coords, grids.weights, nlc_pars,
+                                  symmetric=getattr(ni, '_device_wb97mv', False))
     ni._last_nlc_energy = float(cupy.sum(rho[0] * grids.weights * exc_vv))
     vv_vxc = xc_deriv.transform_vxc(rho, vxc, 'GGA', spin=0)
 
     ao_deriv = 2
     if nset == 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
         # Low-rank MO-factored NLC gradient (both 1-tile and multi-tile)
+        save_vnlc = num_devices == 1 and getattr(ni, '_return_nlc_matrix', False)
+        project = num_devices == 1 and getattr(ni, '_device_wb97mv', False)
+        if project:
+            from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+            project = hasattr(libdpnp_helper, 'sycl_projected_xc_gradient')
+        if save_vnlc:
+            native_vnlc = cupy.zeros((nao, nao), dtype=numpy.float64)
         ngrids_nlc = grids.coords.shape[0]
         if getattr(grids, '_coords_host_ref', None) is not grids.coords:
             grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else numpy.asarray(grids.coords)
@@ -655,6 +740,11 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                         continue
                     wv = st['vv'][:, p0:p1] * weight
                     wv[0] *= .5
+                    if save_vnlc:
+                        # Reuse the native quadrature for the first Fock build
+                        # of subsequent external potentials at this geometry.
+                        aow = numint._scale_ao(ao_mask[:4], wv[:4], out=st['aow_buf'])
+                        numint.add_sparse(native_vnlc, ao_mask[0].dot(aow.T), mask)
                     cpos_mask = cupy.take(st['cpos'], mask, axis=0, out=st['cpos_buf'][:nao_sub])
                     c_mo = ndarray((4, nocc_nlc, ng), dtype=numpy.float64, buffer=st['c_mo_buf'])
                     mkl = cupy.cuda.cublas._onemkl()
@@ -667,6 +757,11 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                         mkl.onemkl_dgemm(0, 1, ng, nocc_nlc, nao_sub, 1.0,
                                          ao_base + i * ao_step, ng, cpos_ptr, nocc_nlc,
                                          0.0, c_base + i * c_step, ng)
+                    if project and ao_mask.flags.c_contiguous:
+                        st['exc1'][mask] += _projected_xc_gradient(
+                            ao_mask, cpos_mask, c_mo, wv, st['w0_buf'],
+                            st['aow_buf'], st['g_mo_buf'], mkl)
+                        continue
                     w0 = numint._scale_ao(c_mo, wv[:4], out=st['w0_buf'])
                     w0_ptr = int(w0.data.ptr)
                     g_mo = ndarray((3, nao_sub, nocc_nlc), dtype=numpy.float64, buffer=st['g_mo_buf'])
@@ -685,6 +780,9 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                     st['exc1'][mask] += (g_mo * cpos_mask[None, :, :]).sum(axis=2).T
             active = nxt
         exc1 = reduce_to_device([st['exc1'] for st in p2_states]) if use_multi else p2_states[0]['exc1']
+        if save_vnlc:
+            numint.transpose_sum(native_vnlc)
+            ni._native_nlc_matrix = opt.unsort_orbitals(native_vnlc, axis=[0, 1])
         p2_states = None
     elif num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= MIN_BLK_SIZE * 2:
         ngrids_nlc = grids.coords.shape[0]

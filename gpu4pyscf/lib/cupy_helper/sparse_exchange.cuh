@@ -1,0 +1,365 @@
+#pragma once
+
+// Private PVC specializations. The portable paths use the same screened
+// AO pairs, the same split precision, and dense oneMKL multiplications.
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#if __has_include(<sycl/ext/oneapi/experimental/prefetch.hpp>)
+#include <sycl/ext/oneapi/experimental/prefetch.hpp>
+#endif
+
+extern "C" int sycl_pvc_exchange_supported(cudaStream_t stream) {
+    try {
+        auto device = stream.get_device();
+        return device.ext_oneapi_architecture_is(
+            sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc);
+    } catch (const sycl::exception &) {
+        return 0;
+    }
+}
+
+// Contract Q[L,i,j] * C[j,o] over the stored j indices for each i.
+// The sparse row patterns are shared between equivalent AOs. The
+// decompressed matrix uses the packed (VNNI) layout for operand B.
+namespace sp_k {
+namespace jm = sycl::ext::oneapi::experimental::matrix;
+namespace jmi = sycl::ext::intel::experimental::matrix;
+using F = sycl::half;
+using SG = sycl::sub_group;
+__global__ static void decode(const int16_t *q, const float *scale, const int *loc, uint16_t *bh,
+                              uint16_t *bl, int np, int dL, int valid, int pitch, int shift,
+                              float sc, const int *rows) {
+    setup_context();
+    int tid = threadIdx_x;
+    int p0 = blockIdx_x * 32;
+    int l0 = blockIdx_y * 64;
+    DECLARE_SHARED(uint32_t, buf, [64][33]);
+#pragma unroll
+    for (int s = 0; s < 32 * 64; s += 256) {
+        int x = (tid + s) % 32, y = (tid + s) / 32;
+        int p = p0 + x, l = l0 + y;
+        float val = 0.f;
+        if (p < np && l < valid) {
+            const size_t row = rows ? rows[l] : l;
+            val = scale[row * pitch + (p >> shift)] * float(q[row * np + p]);
+        }
+        uint16_t a, b;
+        _split_f32_to_fp16_pair_scaled(val, sc, a, b);
+        buf[y][x] = a | (uint32_t(b) << 16);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < 32 * 64; s += 256) {
+        int x = (tid + s) % 64, y = (tid + s) / 64;
+        int p = p0 + y, l = l0 + x;
+        if (p < np && l < dL) {
+            uint32_t u = buf[x][y];
+#pragma unroll
+            for (int z = 0; z < 2; z++) {
+                int k = loc[2 * p + z];
+                if (k >= 0) {
+                    size_t off = size_t(k & ~1) * dL + 2 * l + (k & 1);
+                    bh[off] = uint16_t(u);
+                    bl[off] = uint16_t(u >> 16);
+                }
+            }
+        }
+    }
+}
+
+__global__ static void arows(const uint16_t *fi, const uint16_t *fj, const int *idx, uint16_t *hi,
+                             uint16_t *lo, int width, int nocc) {
+    setup_context();
+    int x = blockIdx_x * 32 + threadIdx_x;
+    int y = blockIdx_y * 8 + threadIdx_y;
+    if (x < width && y < nocc) {
+        int j = idx[x];
+        // Pack columns in panels of 16. The matrix engine then reads
+        // each 8 x 16 fragment contiguously, even for very wide gathers.
+        int padded = (nocc + 15) / 16 * 16;
+        int dst = (x & ~15) * padded + 16 * y + (x & 15);
+        hi[dst] = j < 0 ? 0 : fi[size_t(j) * nocc + y];
+        lo[dst] = j < 0 ? 0 : fj[size_t(j) * nocc + y];
+    }
+}
+template <class T> inline auto ptr(const T *p) {
+    return sycl::address_space_cast<sycl::access::address_space::global_space,
+                                    sycl::access::decorated::no>(p);
+}
+
+// One subgroup computes a 16 x 64 tile of the result R[i,o,L].
+// Separate accumulators keep the scaled residual out of the high
+// product. The low parts have been multiplied by 1024 on input.
+static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, const F *bl,
+                     const int *meta, float *out, int n, int nocc, int nl, float alpha) {
+    constexpr int R = 2, C = 4, M = 8 * R, N = 16 * C;
+    constexpr int nw = 8;
+    int mt = (nocc + M - 1) / M, nt = nl / N;
+    int total = mt * nt * n;
+    sycl::nd_range<1> range{sycl::range<1>((total + nw - 1) / nw * nw * 16),
+                            sycl::range<1>(16 * nw)};
+    q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        int u = item.get_global_linear_id() / 16;
+        if (u >= total) {
+            return;
+        }
+        auto sg = item.get_sub_group();
+        int r = u / (mt * nt);
+        int rc = u % (mt * nt);
+        int i = meta[4 * r], a0 = meta[4 * r + 1], b0 = meta[4 * r + 2], k = meta[4 * r + 3];
+        int om = rc / nt * M, ln = rc % nt * N;
+        jm::joint_matrix<SG, F, jm::use::a, 8, 16, jm::layout::row_major> x[R], dx[R];
+        jm::joint_matrix<SG, F, jm::use::b, 16, 16, jm::layout::ext_intel_packed> y[C], dy[C];
+        jm::joint_matrix<SG, float, jm::use::accumulator, 8, 16> s[R][C], ds[R][C];
+#pragma unroll
+        for (int a = 0; a < R; a++) {
+#pragma unroll
+            for (int b = 0; b < C; b++) {
+                jm::joint_matrix_fill(sg, s[a][b], 0.f);
+                jm::joint_matrix_fill(sg, ds[a][b], 0.f);
+            }
+        }
+#pragma unroll 1
+        for (int t = 0; t < k; t += 16) {
+#if defined(SYCL_EXT_ONEAPI_PREFETCH) && __INTEL_LLVM_COMPILER >= 20250000
+            // The B panel is shared across all occupied rows for this AO.
+            // Spread the four column blocks over consecutive subgroups and
+            // request the matching A panel two iterations in advance.
+            int ahead = t + 32;
+            if (ahead < k) {
+                namespace sx = sycl::ext::oneapi::experimental;
+                auto prop = sx::properties{sx::prefetch_hint_L1};
+                int ia = (a0 + ahead) * ((nocc + 15) / 16 * 16) + om * 16;
+                int ib = (b0 + ahead) * nl + 2 * ln + 32 * ((om / M) % 4);
+                jm::joint_matrix_prefetch<16, 16>(sg, ah + ia, 16, jm::layout::row_major, prop);
+                jm::joint_matrix_prefetch<16, 16>(sg, al + ia, 16, jm::layout::row_major, prop);
+                jm::joint_matrix_prefetch<8, 32>(sg, bh + ib, 2 * nl, jm::layout::row_major, prop);
+                jm::joint_matrix_prefetch<8, 32>(sg, bl + ib, 2 * nl, jm::layout::row_major, prop);
+            }
+#endif
+#pragma unroll
+            for (int a = 0; a < R; a++) {
+                int padded = (nocc + 15) / 16 * 16;
+                int ix = (a0 + t) * padded + (om + a * 8) * 16;
+                jm::joint_matrix_load(sg, x[a], ptr(ah + ix), 16);
+                jm::joint_matrix_load(sg, dx[a], ptr(al + ix), 16);
+            }
+#pragma unroll
+            for (int b = 0; b < C; b++) {
+                int iy = (b0 + t) * nl + 2 * (ln + 16 * b);
+                jm::joint_matrix_load(sg, y[b], ptr(bh + iy), 2 * nl);
+                jm::joint_matrix_load(sg, dy[b], ptr(bl + iy), 2 * nl);
+            }
+#pragma unroll
+            for (int a = 0; a < R; a++) {
+#pragma unroll
+                for (int b = 0; b < C; b++) {
+                    jm::joint_matrix_mad(sg, s[a][b], x[a], y[b], s[a][b]);
+                    jm::joint_matrix_mad(sg, ds[a][b], x[a], dy[b], ds[a][b]);
+                    jm::joint_matrix_mad(sg, ds[a][b], dx[a], y[b], ds[a][b]);
+                }
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < R; a++) {
+#pragma unroll
+            for (int b = 0; b < C; b++) {
+                jm::joint_matrix_apply(sg, s[a][b], ds[a][b],
+                                       [=](float v, float &d) { d = alpha * (v + d / 1024.f); });
+                if (om + a * 8 + 8 <= nocc) {
+                    auto dest = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                         sycl::access::decorated::no>(
+                        out + (i * nocc + om + a * 8) * nl + ln + b * 16);
+                    jm::joint_matrix_store(sg, ds[a][b], dest, nl, jm::layout::row_major);
+                } else if (om + a * 8 < nocc) {
+                    jmi::joint_matrix_apply(sg, ds[a][b], [=](float &d, size_t row, size_t col) {
+                        size_t o = om + a * 8 + row;
+                        if (o < nocc)
+                            out[(i * nocc + o) * nl + ln + b * 16 + col] = d;
+                    });
+                }
+            }
+        }
+    });
+}
+} // namespace sp_k
+extern "C" int spk_decode_selected(const int16_t *q, const float *scale, const int *loc,
+                                   uint16_t *bh, uint16_t *bl, int np, int dl, int valid,
+                                   int pitch, int shift, float sc, const int *rows,
+                                   cudaStream_t stream) {
+    auto threads = make_block(256);
+    auto blocks = make_grid((np + 31) / 32, (dl + 63) / 64);
+    LAUNCH_KERNEL(sp_k::decode, blocks, threads, 0, stream, q, scale, loc, bh, bl, np, dl, valid,
+                  pitch, shift, sc, rows);
+    return cudaGetLastError() != cudaSuccess;
+}
+extern "C" int spk_decode_group(const int16_t *q, const float *scale, const int *loc,
+                                uint16_t *bh, uint16_t *bl, int np, int dl, int valid,
+                                int pitch, int shift, float sc, cudaStream_t stream) {
+    return spk_decode_selected(q, scale, loc, bh, bl, np, dl, valid, pitch, shift, sc,
+                               nullptr, stream);
+}
+extern "C" int spk_arows(const uint16_t *fi, const uint16_t *fj, const int *idx, uint16_t *hi,
+                         uint16_t *lo, int width, int nocc, cudaStream_t stream) {
+    auto threads = make_block(32, 8);
+    auto blocks = make_grid((width + 31) / 32, (nocc + 7) / 8);
+    LAUNCH_KERNEL(sp_k::arows, blocks, threads, 0, stream, fi, fj, idx, hi, lo, width, nocc);
+    return cudaGetLastError() != cudaSuccess;
+}
+extern "C" int spk_gemm(const sp_k::F *ah, const sp_k::F *al, const sp_k::F *bh, const sp_k::F *bl,
+                        const int *meta, float *out, int n, int width, int nocc, int nl,
+                        float alpha, cudaStream_t stream) {
+    try {
+        sp_k::multiply(stream, ah, al, bh, bl, meta, out, n, nocc, nl, alpha);
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in exchange: %s\n", e.what());
+        return 2;
+    }
+    return 0;
+}
+
+namespace sparse_w {
+namespace jm = sycl::ext::oneapi::experimental::matrix;
+namespace jmi = sycl::ext::intel::experimental::matrix;
+using BF = sycl::ext::oneapi::bfloat16;
+using SG = sycl::sub_group;
+
+// tmp[k,occ,j] -> transpose + split + pair-pack for the XMX B operand.
+// The low and high parts have shape [j, occ/2, dk, 2], with zeros at
+// the tail of the occupied and auxiliary dimensions.
+__global__ static void transform(const float *tmp, uint32_t *hi, uint32_t *lo, int nao, int occ,
+                                 int padded, int dk, int pitch) {
+    setup_context();
+    int oi = blockIdx_z * 2;
+    int j0 = blockIdx_x * 32;
+    int k0 = blockIdx_y * 32;
+    int tx = threadIdx_x;
+    int ty = threadIdx_y;
+    DECLARE_SHARED(uint32_t, h, [32][33]);
+    DECLARE_SHARED(uint32_t, l, [32][33]);
+#pragma unroll
+    for (int y = ty; y < 32; y += 8) {
+        int j = j0 + tx, k = k0 + y;
+        float v0 = 0, v1 = 0;
+        if (j < nao && k < dk && oi < occ) {
+            size_t off = ((size_t)k * occ + oi) * nao + j;
+            v0 = tmp[off];
+            if (oi + 1 < occ) {
+                v1 = tmp[off + nao];
+            }
+        }
+        uint16_t h0, h1, l0, l1;
+        _split_f32_to_bf16_pair(v0, h0, l0);
+        _split_f32_to_bf16_pair(v1, h1, l1);
+        h[y][tx] = (uint32_t(h1) << 16) | h0;
+        l[y][tx] = (uint32_t(l1) << 16) | l0;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int y = ty; y < 32; y += 8) {
+        int j = j0 + y, k = k0 + tx;
+        if (j < nao && k < pitch) {
+            size_t off = (((size_t)j * padded + oi) / 2) * pitch + k;
+            hi[off] = h[tx][y];
+            lo[off] = l[tx][y];
+        }
+    }
+}
+
+template <class T> inline auto global_ptr(const T *p) {
+    return sycl::address_space_cast<sycl::access::address_space::global_space,
+                                    sycl::access::decorated::no>(p);
+}
+
+// Each subgroup contracts 32 rows of C with 64 auxiliaries at one
+// fixed AO j. Only indices requested by the derivative integrals are
+// scattered. The output pitch covers the entire current Rys batch.
+static void compute(sycl::queue &q, const BF *ah, const BF *al, const BF *bh, const BF *bl,
+                    double *out, const int *ij, const int *addr, int ngroup, int padded, int dk,
+                    int pitch, int stride, float alpha) {
+    constexpr int R = 4, C = 4, M = 8 * R, N = 16 * C;
+    constexpr int SGs = 4;
+    int nt = pitch / N;
+    int nsub = ngroup * nt;
+    sycl::nd_range<1> range{sycl::range<1>((nsub + SGs - 1) / SGs * SGs * 16),
+                            sycl::range<1>(16 * SGs)};
+    q.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        int u = item.get_global_linear_id() / 16;
+        if (u >= nsub) {
+            return;
+        }
+        auto sg = item.get_sub_group();
+        int job = u % ngroup;
+        int ct = u / ngroup;
+        int j = ij[2 * job + 1], i = ij[2 * job];
+        int k0 = ct * N;
+        jm::joint_matrix<SG, BF, jm::use::a, 8, 16, jm::layout::row_major> a[R], da[R];
+        jm::joint_matrix<SG, BF, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b[C], db[C];
+        jm::joint_matrix<SG, float, jm::use::accumulator, 8, 16> sum[R][C];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+#pragma unroll
+            for (int c = 0; c < C; c++)
+                jm::joint_matrix_fill(sg, sum[r][c], 0.f);
+        }
+#pragma unroll 1
+        for (int o = 0; o < padded; o += 16) {
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                size_t off = (i + r * 8) * padded + o;
+                jm::joint_matrix_load(sg, a[r], global_ptr(ah + off), padded);
+                jm::joint_matrix_load(sg, da[r], global_ptr(al + off), padded);
+            }
+#pragma unroll
+            for (int c = 0; c < C; c++) {
+                size_t off = ((size_t)j * padded + o) * pitch + 2 * (k0 + c * 16);
+                jm::joint_matrix_load(sg, b[c], global_ptr(bh + off), pitch * 2);
+                jm::joint_matrix_load(sg, db[c], global_ptr(bl + off), pitch * 2);
+            }
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+#pragma unroll
+                for (int c = 0; c < C; c++) {
+                    jm::joint_matrix_mad(sg, sum[r][c], a[r], b[c], sum[r][c]);
+                    jm::joint_matrix_mad(sg, sum[r][c], da[r], b[c], sum[r][c]);
+                    jm::joint_matrix_mad(sg, sum[r][c], a[r], db[c], sum[r][c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+#pragma unroll
+            for (int c = 0; c < C; c++) {
+                // Reconstruct a*b + da*b + a*db using FP32 accumulation.
+                jmi::joint_matrix_apply(sg, sum[r][c], [=](float &v, size_t row, size_t col) {
+                    int loc = addr[job * M + r * 8 + row];
+                    int k = k0 + c * 16 + col;
+                    if (loc >= 0 && k < dk)
+                        out[size_t(loc) * stride + k] = double(alpha * v);
+                });
+            }
+        }
+    });
+}
+} // namespace sparse_w
+
+extern "C" int sycl_spgrad_transform(const float *tmp, uint32_t *hi, uint32_t *lo, int nao,
+                                     int nocc, int padded, int dk, int pitch, cudaStream_t stream) {
+    auto blocks = make_grid((nao + 31) / 32, (pitch + 31) / 32, padded / 2);
+    auto threads = make_block(32, 8);
+    LAUNCH_KERNEL(sparse_w::transform, blocks, threads, 0, stream, tmp, hi, lo, nao, nocc, padded,
+                  dk, pitch);
+    return cudaGetLastError() != cudaSuccess;
+}
+extern "C" int sycl_spgrad(const sparse_w::BF *ah, const sparse_w::BF *al, const sparse_w::BF *bh,
+                           const sparse_w::BF *bl, double *out, const int *ij, const int *addr,
+                           int ngroup, int padded, int dk, int pitch, int stride, float alpha,
+                           cudaStream_t stream) {
+    try {
+        sparse_w::compute(stream, ah, al, bh, bl, out, ij, addr, ngroup, padded, dk, pitch, stride,
+                          alpha);
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in exchange gradient: %s\n", e.what());
+        return 2;
+    }
+    return 0;
+}

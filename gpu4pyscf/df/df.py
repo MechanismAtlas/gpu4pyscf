@@ -77,8 +77,7 @@ class DF(lib.StreamObject):
         self._cderi = None
         self._cderi_idx = None
         self._cderi_scales = None
-        self._loop_work_by_dev = None
-        self._jk_buf_by_dev = None
+        self._clear_cderi_workspace()
         self._cd_j2c = None
         self._rsh_df = {}
         self._rsh_parameters = None
@@ -103,6 +102,14 @@ class DF(lib.StreamObject):
         from pyscf.df.df import DF
         return utils.to_cpu(self, out=DF(self.mol, auxbasis=self.auxbasis))
 
+    def _fixed_geometry_intopt(self, mol, auxmol, cutoff):
+        """Return a full-Coulomb pair list from this evaluation, if compatible."""
+        if (getattr(self, '_fixed_geometry', False) and
+                self.intopt is not None and
+                getattr(self, '_pair_list_key', None) == (id(mol), id(auxmol), cutoff)):
+            return self.intopt
+        return None
+
     def build(self, *, direct_scf_tol=None,
               omega=None, lr_factor=None, sr_factor=None,
               build_cderi=True):
@@ -115,15 +122,33 @@ class DF(lib.StreamObject):
         self.nao = mol.nao
         self.naux = auxmol.nao
 
-        self.intopt = intopt = int3c2e_bdiv.Int3c2eOpt(mol, auxmol)
-        intopt.mol = SortedMole.from_mol(mol, decontract=True)
-        intopt.build(cutoff=self.int3c2e_cutoff)
+        # range_coulomb() makes a shallow DF copy. A full-Coulomb list
+        # also bounds the mixed short/long range exchange integrals.
+        intopt = None
+        if not omega or (lr_factor is not None and lr_factor > 0):
+            intopt = self._fixed_geometry_intopt(mol, auxmol, self.int3c2e_cutoff)
+        if intopt is None:
+            self.intopt = intopt = int3c2e_bdiv.Int3c2eOpt(mol, auxmol)
+            intopt.mol = SortedMole.from_mol(mol, decontract=True)
+            # Adjacent pairs share a quantization scale. A change in free
+            # memory between frames can otherwise reorder nearly every
+            # pair and change the SCF path. Still honor a tighter limit
+            # when memory is scarce.
+            quantized = (getattr(self, '_fixed_geometry', False)
+                         and self.cderi_dtype == np.int16)
+            intopt.build(cutoff=self.int3c2e_cutoff,
+                         max_group_size=384 if quantized else None)
+            if getattr(self, '_fixed_geometry', False):
+                self._pair_list_key = ((id(mol), id(auxmol), self.int3c2e_cutoff)
+                                       if not mol.omega and not auxmol.omega else None)
         if build_cderi:
+            self._clear_cderi_workspace()
             log.debug(f"Building cderi for omega={omega}, lr_factor={lr_factor}, sr_factor={sr_factor}")
             self._rsh_parameters = (omega, lr_factor, sr_factor)
             res = _cholesky_eri(
                 intopt, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
                 use_gpu_memory=self.use_gpu_memory, cderi_dtype=self.cderi_dtype,
+                sparse_aux=getattr(self, '_fixed_geometry', False),
                 return_aux_coef=True)
             self._cderi, self._cderi_idx, self._aux_coef_host, self._aux_sorting, self._cderi_scales = res
             log.timer_debug1('cholesky_eri', *t0)
@@ -343,6 +368,22 @@ class DF(lib.StreamObject):
                 pair_idx = cp.asarray(self._pair_idx_host, dtype=np.int32)
                 self._pair_idx_by_dev[device_id] = pair_idx
         npairs = len(pair_idx)
+        if (unpack and getattr(self, '_fixed_geometry', False)
+                and multi_gpu.num_devices == 1 and cderi_dt in (np.int16, np.float32)):
+            # A diagonal shell block can contain both (i,j) and (j,i).
+            # Keep all packed integrals and give the symmetric unpack a
+            # single writer even when the two values use different scales.
+            cached = getattr(self, '_unpack_indices', None)
+            if cached is None or cached[0] is not src_idx:
+                addr = cp.asnumpy(pair_idx).copy()
+                i, j = np.divmod(addr, nao)
+                key = np.minimum(i, j) * nao + np.maximum(i, j)
+                _, first = np.unique(key, return_index=True)
+                keep = np.zeros(npairs, dtype=bool)
+                keep[first] = True
+                addr[~keep] = -1
+                cached = self._unpack_indices = (src_idx, cp.asarray(addr))
+            pair_idx = cached[1]
         if on_gpu:
             if _fused_bf16:
                 from gpu4pyscf.lib.dpnp_helper import fill_symmetric_bf16_pair
@@ -419,8 +460,13 @@ class DF(lib.StreamObject):
                     yield None, cderi_blk
                 else:
                     w_out = work_full if (p1 - p0) == blksize else work_rem
-                    out = fill_symmetric(cderi_blk.T, pair_idx, nao, 0, p1-p0,
-                                         out=w_out)
+                    if dev_scales is None:
+                        out = fill_symmetric(cderi_blk.T, pair_idx, nao, 0, p1-p0,
+                                             out=w_out)
+                    else:
+                        scales = cp.asarray(dev_scales[p0:p1])
+                        out = fill_symmetric(cderi_blk.T, pair_idx, nao, 0, p1-p0,
+                                             out=w_out, scales=scales)
                     yield out.transpose(2,0,1), cderi_blk
 
     def ao2mo(self, mo_coeffs, compact=True):
@@ -479,28 +525,43 @@ class DF(lib.StreamObject):
 
     get_mo_eri = ao2mo
 
+    def _clear_cderi_workspace(self):
+        # A rebuild can change both the surviving pairs and the rank of
+        # the auxiliary metric. Unpack buffers are only zeroed at creation,
+        # and their extent also determines the block size in DF.loop.
+        self._loop_work_by_dev = None
+        self._loop_work_lo_by_dev = None
+        self._loop_work_fp16_by_dev = None
+        self._pair_idx_by_dev = None
+        self._pair_idx_host = None
+        self._pair_idx_src_id = None
+        self._jk_buf_by_dev = None
+        self._stf32_lo_by_dev = None
+        self._sfp16_rhok_by_dev = None
+        self._occ_rik_buf_by_dev = None
+        self._sparse_exchange = None
+        self._unpack_indices = None
+        self._cderi_fp16_scale_by_dev = None
+        self._occupied_fit = None
+
     def reset(self, mol=None):
         '''Reset mol and clean up relevant attributes for scanner mode'''
         if mol is not None:
             self.mol = mol
             self.auxmol = None
             self.intopt = None
+            self._pair_list_key = None
             self.j_engine = None
             self._j_engine_j = None
             self._j_auxmol = None
         self._cderi = None
         self._cderi_idx = None
         self._cderi_scales = None
-        self._loop_work_by_dev = None
-        self._loop_work_lo_by_dev = None
-        self._loop_work_fp16_by_dev = None
-        self._jk_buf_by_dev = None
-        self._stf32_lo_by_dev = None
-        self._sfp16_rhok_by_dev = None
-        self._occ_rik_buf_by_dev = None
+        self._clear_cderi_workspace()
         self._cd_j2c = None
         self._cd_j2c_j = None
         self._inc_j_cache = None
+        self._j_table = None
         self._rsh_df = {}
         self._rsh_parameters = None
         return self
@@ -726,15 +787,61 @@ def _cderi_task(intopt, cd_low, task_list, _cderi, aux_blksize,
             t1 = log.timer_debug1(f'transfer data for {cp_ij_id} / {nq} on Device {device_id}', *t1)
     return
 
+def _store_quantized_blocks(out, scales, values, block, count, start):
+    """Use the same block scales for device and host-backed CDERIs."""
+    from gpu4pyscf.lib.dpnp_helper import quantize_f64_to_i16_blk
+    naux, npairs = out.shape
+    if isinstance(out, np.ndarray):
+        # The full tensor does not fit on the device. Stage just this
+        # panel, including any partially filled final block.
+        groups = scales.shape[1] // ((npairs + 63) // 64)
+        p = 64 * block
+        width = min(count * 64, npairs - p)
+        q = cp.empty((naux, width), dtype=np.int16)
+        scale = cp.empty((naux, count * groups), dtype=np.float32)
+        quantize_f64_to_i16_blk(q, scale, values, 0, naux, 0, count, start)
+        out[:, p:p+width] = q.get()
+        scales[:, block*groups:(block+count)*groups] = scale.get()
+    else:
+        quantize_f64_to_i16_blk(out, scales, values, 0, naux, block, count, start)
+
+
+def _pack_auxiliary_block(out, scales, boundary, values, first):
+    """Quantize a consecutive panel, completing a split block on the GPU.
+
+    Panels are submitted in increasing pair order on one in-order queue.
+    A block straddling a panel boundary cannot be scaled until the last
+    pair arrives. Keep just this one block between panels, even when it
+    spans several small panels.
+    """
+    npairs = out.shape[1]
+    stop = first + len(values)
+    block, offset = divmod(first, 64)
+    start = 0
+    if offset:
+        start = min(len(values), 64 - offset)
+        boundary[offset:offset+start] = values[:start]
+        if offset + start == 64 or stop == npairs:
+            _store_quantized_blocks(out, scales, boundary, block, 1, 0)
+        if start == len(values):
+            return
+        block += 1
+    # The kernel masks pairs past the end of the complete integral tensor.
+    end = (stop + 63) // 64 if stop == npairs else stop // 64
+    if end > block:
+        _store_quantized_blocks(out, scales, values, block, end - block, start)
+    if end * 64 < stop:
+        boundary[:stop - end*64] = values[end*64 - first:]
+
+
 def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                   use_gpu_memory=None, cderi_dtype=np.float64,
-                  return_aux_coef=False):
+                  return_aux_coef=False, sparse_aux=False):
     assert isinstance(intopt, int3c2e_bdiv.Int3c2eOpt)
     if intopt._int3c2e_envs is None:
         intopt.build()
     cderi_dtype = np.dtype(cderi_dtype)
     is_i16 = (cderi_dtype == np.int16)
-    cderi_itemsize = 2.0625 if is_i16 else cderi_dtype.itemsize
     cderi_scales = None
     sorted_mol = intopt.mol
     mol = sorted_mol.mol
@@ -742,6 +849,15 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     auxmol = intopt.auxmol
     naux_sorted = auxmol.nao
     num_devices = multi_gpu.num_devices
+    # Keep 64-pair transfers but limit quantization noise from nearby core
+    # integrals. A scale per 16 pairs costs 0.25 extra bytes per integral.
+    # Compact systems can afford a scale per four pairs in explicit int16.
+    groups = 1
+    if is_i16 and sparse_aux and num_devices == 1:
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+        if not hasattr(libdpnp_helper, 'spk_decode_group'):
+            raise RuntimeError('Rebuild the SYCL libraries for grouped int16 scales')
+        groups = 16 if mol.nao < 1200 else 4
 
     # When the basis set does not contain general contractions, sorted_mol are
     # simply an reordering of the original mol bases.
@@ -809,12 +925,15 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
         word_avail -= batch_size * naux_per_device
 
     # Put cderi on GPU whenever possible
+    cderi_bytes = cderi_npairs * cderi_dtype.itemsize * naux
+    if is_i16:
+        cderi_bytes += ((cderi_npairs + 63) // 64) * groups * 4 * naux
     on_gpu = True
     if use_gpu_memory is False:
         on_gpu = False
-    elif cderi_npairs * naux * (cderi_itemsize / 8.0) > word_avail * 0.95 * num_devices:
+    elif cderi_bytes > word_avail * 8 * 0.95 * num_devices:
         if use_gpu_memory:
-            cderi_size = cderi_npairs * naux / num_devices * cderi_itemsize * 1e-9
+            cderi_size = cderi_bytes / num_devices * 1e-9
             raise MemoryError(f'Not enough GPU memory. cderi size = {cderi_size:.2f} GB')
         on_gpu = False
     log.debug1('mem_avail=%.3f MB on_gpu=%s, dtype=%s, nao_pairs=%d, naux_per_device=%d, batch_size=%d, num_batches=%d',
@@ -823,6 +942,16 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     aux_coef_host_ret = aux_coef.get() if return_aux_coef else None
 
     if not on_gpu:
+        host_scales = None
+        if is_i16 and _is_sycl_build:
+            if num_devices == 1:
+                host_scales = np.empty((naux, ((cderi_npairs + 63) // 64) * groups),
+                                       dtype=np.float32)
+                cderi_scales = [host_scales]
+            else:
+                # Distributed panels can arrive out of order and share a
+                # scale block. Never cast unscaled integrals to integers.
+                cderi_dtype = np.dtype(np.float32)
         mapped_cpu = True
         try:
             cderi_cpu = empty_mapped((naux, cderi_npairs), dtype=cderi_dtype)
@@ -847,6 +976,8 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
 
             work = cp.empty(naux_sorted * batch_size)
             work2 = cp.empty(naux * batch_size)
+            if host_scales is not None:
+                boundary = cp.empty((64, naux), dtype=np.float64)
             if needs_recontraction:
                 work1 = cp.empty(naux * cderi_batch_size)
 
@@ -860,7 +991,10 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     cderi_gpu = recontract(batch_id, cderi_gpu, out=work1)
 
                 p0, p1 = cderi_offsets[batch_id:batch_id+2]
-                if mapped_cpu and cderi_dtype == np.float64:
+                if host_scales is not None:
+                    _pack_auxiliary_block(cderi_cpu, host_scales, boundary,
+                                          cderi_gpu, int(p0))
+                elif mapped_cpu and cderi_dtype == np.float64:
                     # TODO: async-write to host memory in another stream
                     err = libvhf_rys.transpose_write(
                         cderi_cpu.ctypes,
@@ -1164,8 +1298,11 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
 
                 if is_i16:
                     out = cp.empty((naux_d, cderi_npairs), dtype=np.int16)
-                    out_sc = cp.empty((naux_d, nblk_total), dtype=np.float32)
+                    out_sc = cp.empty((naux_d, nblk_total * groups), dtype=np.float32)
                     bnd_views_1t = []
+                    boundary = None
+                    if _is_sycl_1 and sparse_aux:
+                        boundary = cp.empty((64, naux_d), dtype=np.float64)
                 elif cderi_dtype == np.float32:
                     out = cp.empty((naux_d, cderi_npairs), dtype=np.float32)
                     out_sc = None
@@ -1173,8 +1310,40 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     out = cp.empty((cderi_npairs, naux_d), dtype=np.float64)
                     out_sc = None
                 work = cp.empty(naux_sorted * batch_size)
-                sph_buf = cp.empty(naux_d * batch_size, dtype=np.float64) if _use_1t_trgemm else None
-                work2 = cp.empty(naux_d * batch_size, dtype=gemm_dt) if (cderi_dtype == np.float32 or is_i16) else None
+                trmm = None
+                if _use_1t_trgemm:
+                    columns = None
+                    if sparse_aux and num_batches >= 4:
+                        columns = _auxiliary_columns(auxmol)
+                    if (columns is not None and 2048 <= naux_d <= 16384
+                            and not needs_recontraction and (is_i16 or cderi_dtype == np.float32)):
+                        trmm = getattr(cp.cuda.cublas._onemkl(), 'onemkl_dtrmm_lower', None)
+                    pitch = naux_d
+                    if trmm is None and columns is not None and naux_d >= 2048 and naux_d % 64:
+                        # Align the input strides and panel boundaries. Leave
+                        # the result dense for the recontraction and packers.
+                        padded = (naux_d + 63) // 64 * 64
+                        extra = padded**2 + (padded - naux_d) * batch_size
+                        if extra < .05 * word_avail:
+                            c = cp.zeros((padded, padded), dtype=np.float64)
+                            c[:naux_d, :naux_d] = inv_lt
+                            pitch = padded
+                    sph_buf = cp.empty((batch_size, pitch), dtype=np.float64)
+                    if pitch > naux_d:
+                        sph_buf[:, naux_d:] = 0.
+
+                    def project(j3c, dest):
+                        if columns is None:
+                            sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
+                        else:
+                            sph = _apply_auxiliary_columns(columns, j3c, sph_buf)
+                        if trmm is not None:
+                            return _whiten_in_place(c, sph, trmm)
+                        return _trgemm_p8(c, sph, dest, nout=naux_d)
+
+                work2 = None
+                if trmm is None and (cderi_dtype == np.float32 or is_i16):
+                    work2 = cp.empty(naux_d * batch_size, dtype=gemm_dt)
                 if needs_recontraction:
                     work1 = cp.empty(naux_per_device * batch_size)
                     work_rec = cp.empty(naux_d * cderi_batch_size, dtype=gemm_dt) if is_i16 else None
@@ -1184,8 +1353,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     p0, p1 = int(cderi_offsets[batch_id]), int(cderi_offsets[batch_id+1])
                     if needs_recontraction:
                         if _use_1t_trgemm:
-                            j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
-                            tmp = _trgemm_p8(c, j3c_sph, work1)
+                            tmp = project(j3c, work1)
                         else:
                             tmp = ndarray((j3c.shape[0], naux_d), buffer=work1)
                             tmp = j3c.dot(c, out=tmp)
@@ -1202,15 +1370,13 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     else:
                         if is_i16:
                             if _use_1t_trgemm:
-                                j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
-                                rec = _trgemm_p8(c, j3c_sph, work2)
+                                rec = project(j3c, work2)
                             else:
                                 rec = ndarray((j3c.shape[0], naux_d), dtype=np.float64, buffer=work2)
                                 j3c.dot(c, out=rec)
                         elif cderi_dtype == np.float32:
                             if _use_1t_trgemm:
-                                j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
-                                tmp = _trgemm_p8(c, j3c_sph, work2)
+                                tmp = project(j3c, work2)
                             else:
                                 tmp = ndarray((j3c.shape[0], naux_d), dtype=np.float64, buffer=work2)
                                 j3c.dot(c, out=tmp)
@@ -1223,11 +1389,12 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                                     out[:, p0 + r0:p0 + r1] = tmp[r0:r1].astype(np.float32).T
                         else:
                             if _use_1t_trgemm:
-                                j3c_sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
-                                _trgemm_p8(c, j3c_sph, out[p0:p1])
+                                project(j3c, out[p0:p1])
                             else:
                                 j3c.dot(c, out=out[p0:p1])
-                    if is_i16:
+                    if is_i16 and boundary is not None:
+                        _pack_auxiliary_block(out, out_sc, boundary, rec, p0)
+                    elif is_i16:
                         b_start = (p0 + 63) // 64
                         b_end = nblk_total if p1 == cderi_npairs else (p1 // 64)
                         if b_end < b_start:
@@ -1255,13 +1422,13 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                         bp0 = b_id * 64
                         bp1 = min(bp0 + 64, cderi_npairs)
                         blen = bp1 - bp0
-                        vals = blk_f64[:blen].T  # (naux_d, blen)
-                        max_abs = np.max(np.abs(vals), axis=1)
+                        vals = blk_f64.T.reshape(naux_d, groups, 64 // groups)
+                        max_abs = np.max(np.abs(vals), axis=-1)
                         sc_h = np.where(max_abs > 0.0, max_abs / 32767.0, 1.0).astype(np.float32)
                         inv_sc = np.where(max_abs > 0.0, 1.0 / sc_h.astype(np.float64), 0.0)
-                        q_h = np.clip(np.rint(vals * inv_sc[:, None]), -32767, 32767).astype(np.int16)
-                        out[:, bp0:bp1] = cp.asarray(q_h)
-                        out_sc[:, b_id] = cp.asarray(sc_h)
+                        q_h = np.rint(vals * inv_sc[:, :, None]).clip(-32767, 32767)
+                        out[:, bp0:bp1] = cp.asarray(q_h.reshape(naux_d, 64)[:, :blen], dtype=np.int16)
+                        out_sc[:, b_id * groups:(b_id + 1) * groups] = cp.asarray(sc_h)
                 scale_list[device_id] = out_sc
                 return out if (cderi_dtype == np.float32 or is_i16) else out.T
 
@@ -1272,26 +1439,93 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
         return cderi, cderi_idx, aux_coef_host_ret, aux_sorting, cderi_scales
     return cderi, cderi_idx
 
-def _trgemm_p8(inv_lt, j3c_sph, out_buf, panels=8):
+def _auxiliary_columns(auxmol):
+    """Build a sparse right transform for a singly segmented auxiliary basis."""
+    from pyscf.gto import NPRIM_OF
+    from gpu4pyscf.gto.mole import PTR_PBAS_IDX
+    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+
+    kernel = getattr(libdpnp_helper, 'sycl_aux_columns', None)
+    bas = auxmol.recontract_bas
+    if kernel is None or not len(bas) or np.any(bas[:, NPRIM_OF] != 1):
+        return None
+
+    # Each output column belongs to exactly one Cartesian input shell.
+    # Probe all shells simultaneously, once per within-shell component.
+    # This preserves the basis normalization used by the general transform.
+    p = auxmol.p_ao_loc
+    sizes = np.diff(p)
+    probes = np.zeros((sizes.max(), p[-1]))
+    cols = np.arange(p[-1])
+    probes[cols - np.repeat(p[:-1], sizes), cols] = 1.
+    w = auxmol.mat_dot_C(cp.asarray(probes)).get()
+    shell = auxmol.recontraction_idx[bas[:, PTR_PBAS_IDX]]
+    starts = np.repeat(p[shell], np.diff(auxmol.c_ao_loc.get()))
+    i, j = np.nonzero(w.T)
+    counts = np.bincount(i, minlength=w.shape[1])
+    slot = np.arange(len(i)) - np.repeat(counts.cumsum() - counts, counts)
+    index = np.full((counts.max(), w.shape[1]), -1, dtype=np.int32)
+    coeff = np.zeros(index.shape)
+    index[slot, i] = starts[i] + j
+    coeff[slot, i] = w[j, i]
+    return kernel, cp.asarray(index), cp.asarray(coeff)
+
+
+def _apply_auxiliary_columns(columns, mat, dest):
+    """Write the unpadded columns, preserving any zero padding in dest."""
+    kernel, index, coeff = columns
+    rows, np_ao = mat.shape
+    width, nc = index.shape
+    assert dest.shape[0] >= rows and dest.shape[1] >= nc
+    assert mat.flags.c_contiguous and dest.flags.c_contiguous
+    assert mat.dtype == dest.dtype == np.float64
+    err = kernel(ctypes.c_void_p(dest.data.ptr), ctypes.c_void_p(mat.data.ptr),
+                 ctypes.c_void_p(index.data.ptr), ctypes.c_void_p(coeff.data.ptr),
+                 ctypes.c_int(width), ctypes.c_int(np_ao), ctypes.c_int(nc),
+                 ctypes.c_int(rows), ctypes.c_int(dest.shape[1]),
+                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('SYCL auxiliary basis transform failed')
+    return dest[:rows]
+
+
+def _whiten_in_place(inv_lt, sph, trmm):
+    """Apply the inverse Cholesky factor to a contiguous panel of AO pairs."""
+    nrows, naux = sph.shape
+    assert inv_lt.shape == (naux, naux)
+    assert inv_lt.dtype == sph.dtype == np.float64
+    assert inv_lt.flags.c_contiguous and sph.flags.c_contiguous
+    # Very short panels are cheaper to handle with the existing products.
+    if nrows < 512:
+        return _trgemm_p8(inv_lt, sph, cp.empty_like(sph))
+    err = trmm(naux, nrows, int(inv_lt.data.ptr), naux, int(sph.data.ptr), naux)
+    if err:
+        raise RuntimeError('SYCL triangular integral transform failed')
+    return sph
+
+
+def _trgemm_p8(inv_lt, j3c_sph, out_buf, panels=8, nout=None):
     '''Exact FP64 block-triangular GEMM: j3c_sph (n_p, naux) @ inv_lt (naux, naux, upper tri).
 
     In column-major layout, inv_lt is lower triangular (naux, naux) so strip c0:c1
     only multiplies rows 0:c1 of j3c_sph^T, cutting FLOPs nearly in half at full DGEMM peak.
     '''
     n_p, naux = j3c_sph.shape
-    res = ndarray((n_p, naux), dtype=np.float64, buffer=out_buf)
+    if nout is None:
+        nout = naux
+    res = ndarray((n_p, nout), dtype=np.float64, buffer=out_buf)
     mkl = cp.cuda.cublas._onemkl()
     step = max(64, (naux + panels - 1) // panels)
     a_base = int(inv_lt.data.ptr)
     b_ptr = int(j3c_sph.data.ptr)
     c_base = int(res.data.ptr)
-    for c0 in range(0, naux, step):
+    for c0 in range(0, nout, step):
         c1 = min(c0 + step, naux)
-        nc = c1 - c0
+        nc = min(c1, nout) - c0
         mkl.onemkl_dgemm(0, 0, nc, n_p, c1, 1.0,
                          a_base + c0 * 8, naux,
                          b_ptr, naux,
-                         0.0, c_base + c0 * 8, naux)
+                         0.0, c_base + c0 * 8, nout)
     return res
 
 

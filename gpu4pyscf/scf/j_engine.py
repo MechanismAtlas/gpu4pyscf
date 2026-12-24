@@ -267,8 +267,9 @@ class _VHFOpt(jk._VHFOpt):
 
 def _cache_q_cond_and_non0pairs(mol, rys_envs, precision):
     assert all(mol.uniq_l_ctr[:,1] == 1)
-    bas_pair_cache = jk._cache_q_cond_and_non0pairs(mol, rys_envs, precision,
-                                                    tile=1)
+    host_sort = getattr(cp, '__gpu4pyscf_cupy_facade__', False) and mol.nao < 2048
+    bas_pair_cache = jk._cache_q_cond_and_non0pairs(
+        mol, rys_envs, precision, tile=1, md_pairs=host_sort)
     uniq_l = mol.uniq_l_ctr[:,0]
     lmax = min(uniq_l.max(), LMAX)
     # The pairs for MD-J must include all pairs between angular moments.
@@ -280,6 +281,10 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision):
         li = uniq_l[i]
         lj = uniq_l[j]
         pair_ij, q_cond, s_cond = bas_pair_cache[i, j]
+        if isinstance(q_cond, np.ndarray):
+            idx = np.argsort(q_cond, kind='stable')[::-1]
+            out[li, lj] = cp.asarray(pair_ij[idx]), cp.asarray(q_cond[idx])
+            continue
         idx = cp.argsort(q_cond)[::-1]
         out[li, lj] = pair_ij[idx], q_cond[idx]
     return out

@@ -1,6 +1,7 @@
 #include "sycl/sycl_device.hpp"
 #include <oneapi/mkl/lapack.hpp>
 #include <oneapi/mkl/blas.hpp>
+#include <algorithm>
 #include <iostream>
 
 
@@ -70,6 +71,28 @@ extern "C" void onemkl_dgemm(int transa, int transb, long m, long n, long k,
   oneapi::mkl::blas::column_major::gemm(queue, _mkl_op(transa), _mkl_op(transb),
                                         m, n, k, alpha, a, lda, b, ldb,
                                         beta, c, ldc);
+}
+
+// Column-major B <- A B with lower triangular A, both FP64. Some PVC
+// builds produce incorrect results with a single B larger than 4 GiB.
+// Columns are independent. Limit each operation to at most 2 GiB.
+extern "C" int onemkl_dtrmm_lower(long m, long n, const double* a, long lda,
+                                  double* b, long ldb) {
+  namespace mk = oneapi::mkl;
+  if (m < 1 || n < 0 || lda < m || ldb < m || ldb > (1L << 28)) return 1;
+  try {
+    auto queue = *sycl_get_queue();
+    long step = std::min(32768L, (1L << 28) / ldb);
+    for (long i = 0; i < n; i += step) {
+      mk::blas::column_major::trmm(
+          queue, mk::side::left, mk::uplo::L, mk::transpose::N, mk::diag::N,
+          m, std::min(n - i, step), 1., a, lda, b + i * ldb, ldb);
+    }
+  } catch (const std::exception& ex) {
+    std::cerr << "oneMKL dtrmm failed: " << ex.what() << std::endl;
+    return 2;
+  }
+  return 0;
 }
 
 // Column-major FP32 sgemm. mode: 0 = standard FP32, 1 = float_to_tf32 (PVC XMX),

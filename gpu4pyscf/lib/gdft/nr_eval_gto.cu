@@ -45,6 +45,53 @@ static void _nabla1(double *fx1, double *fy1, double *fz1,
     }
 }
 
+#ifdef USE_SYCL
+// Use one work-group per (grid block, shell). A thread per shell leaves
+// small grids with only a handful of groups, each scanning many thousands
+// of points. Here adjacent lanes read adjacent coordinates. A group can
+// stop as soon as any point passes the original double-precision predicate.
+static void screen_shells(sycl::queue &queue, int8_t *mask, double log_cutoff,
+                          const double *coords, int ngrids, int block_size,
+                          const int *atm, const int *bas, int nbas, const double *env)
+{
+    constexpr int lanes = 128, points = 4;
+    size_t nblocks = (size_t(ngrids) + block_size - 1) / block_size;
+    if (nblocks == 0 || nbas == 0) return;
+    sycl::nd_range<1> range{sycl::range<1>(nblocks * nbas * lanes), sycl::range<1>(lanes)};
+    queue.parallel_for(range, [=](sycl::nd_item<1> item) {
+        size_t segment = item.get_group_linear_id();
+        int lane = item.get_local_linear_id();
+        int start = int(segment / nbas) * block_size;
+        int stop = sycl::min(start + block_size, ngrids);
+        const int *shell = bas + (segment % nbas) * BAS_SLOTS;
+        const double *r = env + atm[shell[ATOM_OF] * ATM_SLOTS + PTR_COORD];
+        const double *a = env + shell[PTR_EXP];
+        const double *c = env + shell[PTR_COEFF];
+        int ang = shell[ANG_OF], nprim = shell[NPRIM_OF];
+        bool active = false;
+        for (int grid = start; grid < stop; grid += lanes * points) {
+#pragma unroll
+            for (int k = 0; k < points; ++k) {
+                int j = grid + lane + k * lanes;
+                if (j < stop) {
+                    double x = coords[j] - r[0];
+                    double y = coords[ngrids + j] - r[1];
+                    double z = coords[2 * ngrids + j] - r[2];
+                    double rr = x * x + y * y + z * z + 1e-300;
+                    double sup = 1e-300;
+                    for (int p = 0; p < nprim; ++p) {
+                        sup += c[p] * exp(-a[p] * rr);
+                    }
+                    active |= log(fabs(sup)) + ang * log(rr) * .5 > log_cutoff;
+                }
+            }
+            active = sycl::any_of_group(item.get_group(), active);
+            if (active) break;
+        }
+        if (lane == 0) mask[segment] = active;
+    });
+}
+#else
 __global__
 static void _screen_index(int8_t *non0shl_mask, double log_cutoff,
                           double *coords, int ngrids, int block_size,
@@ -110,6 +157,8 @@ static void _screen_index(int8_t *non0shl_mask, double log_cutoff,
         non0shl_mask[grid_block_id*nbas + ish] = is_large;
     }
 }
+
+#endif
 
 __global__
 static void _screen_index_legacy(int *non0shl_idx, double cutoff, int ang, int nprim,
@@ -1988,6 +2037,15 @@ int GDFTscreen_index(int8_t *non0shl_mask, double log_cutoff,
                  double *grids, int ngrids, int block_size,
                  int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream)
 {
+#ifdef USE_SYCL
+    try {
+        screen_shells(stream, non0shl_mask, log_cutoff, grids, ngrids, block_size,
+                      atm, bas, nbas, env);
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in GDFTscreen_index: %s\n", e.what());
+        return 1;
+    }
+#else
     auto threads = make_block(NG_PER_BLOCK, 1);
     auto blocks  = make_grid((ngrids+block_size-1)/block_size,
                                   (nbas+NG_PER_BLOCK-1)/NG_PER_BLOCK);
@@ -1999,6 +2057,7 @@ int GDFTscreen_index(int8_t *non0shl_mask, double log_cutoff,
         fprintf(stderr, "CUDA Error of GDFTscreen_index: %s\n", cudaGetErrorString(err));
         return 1;
     }
+#endif
     return 0;
 }
 

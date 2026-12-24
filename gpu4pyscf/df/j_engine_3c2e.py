@@ -86,9 +86,12 @@ class Int3c2eOpt:
 
         shl_pair_idx = [x[0].get() for x in self.bas_pair_cache.values()]
         q_cond_list = [x[1].get() for x in self.bas_pair_cache.values()]
-        # Subdivide large (l_i, l_j) shell-pair classes into chunks of <= 1024 pairs so
-        # multi-tile sharding achieves exact load balance and both kernels saturate all XVEs.
-        _sp_chunk = 1024
+        # Shorter blocks expose more parallel work for small FP64 Coulomb
+        # contractions. Keep the same class boundaries and screening mask.
+        small = (getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                 and sum(map(len, shl_pair_idx)) < 1 << 17)
+        self._pair_chunk = 512 if small else 1024
+        aux_chunk = 8 if small else 16
         sp_offsets = [0]
         pair_class_spans = []
         cur = 0
@@ -97,7 +100,7 @@ class Int3c2eOpt:
             if n_arr == 0:
                 continue
             pair_class_spans.append((cur, cur + n_arr))
-            for o in range(_sp_chunk, n_arr, _sp_chunk):
+            for o in range(self._pair_chunk, n_arr, self._pair_chunk):
                 sp_offsets.append(cur + o)
             cur += n_arr
             sp_offsets.append(cur)
@@ -126,7 +129,7 @@ class Int3c2eOpt:
         k0 = k1 = mol.nbas
         for n in auxmol.l_ctr_counts:
             k0, k1 = k1, k1 + n
-            ksh_offsets.append(np.arange(k0, k1, 16, dtype=np.int32))
+            ksh_offsets.append(np.arange(k0, k1, aux_chunk, dtype=np.int32))
         ksh_offsets.append(np.int32(k1))
         self.ksh_offsets = np.hstack(ksh_offsets).astype(np.int32)
         self._gpu_cache = {}
@@ -167,7 +170,6 @@ class Int3c2eOpt:
             return 'empty'
         if n_act > int(0.95 * n_tot):
             return None
-        _sp_chunk = 1024
         idx_parts = []
         ll_parts = []
         xyz_parts = []
@@ -182,7 +184,7 @@ class Int3c2eOpt:
             idx_parts.append(sub)
             ll_parts.append(self._ll_all[c0:c1][m])
             xyz_parts.append(self._xyz_size_all[c0:c1][m])
-            for o in range(_sp_chunk, n_sub, _sp_chunk):
+            for o in range(self._pair_chunk, n_sub, self._pair_chunk):
                 sp_offsets.append(cur + o)
             cur += n_sub
             sp_offsets.append(cur)
@@ -309,9 +311,20 @@ class Int3c2eOpt:
         else:
             dm_xyz = cp.empty(dm_xyz_size)
             vj_aux = cp.zeros((n_dm, naux))
+            fn_dm = libvhf_md.contract_int3c2e_dm
+            prefix = ()
+            # Build four FP64 values per active pair on this same queue.
+            # Keep the working buffer below 32 MiB even on very large bases.
+            npair = len(shl_pair_idx)
+            if omega == 0 and 256 <= npair <= 2**20:
+                prepared = getattr(libvhf_md, 'sycl_contract_dm_centers', None)
+                if prepared is not None:
+                    centers = cp.empty((npair, 4), dtype=np.float64)
+                    fn_dm = prepared
+                    prefix = (ctypes.c_int(npair), ctypes.c_void_p(centers.data.ptr))
             for i_dm in range(n_dm):
                 _dm_to_Rt(mol, dm[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz)
-                err = libvhf_md.contract_int3c2e_dm(
+                err = fn_dm(*prefix,
                     ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
                     ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(1), ctypes.c_int(naux),
@@ -333,7 +346,8 @@ class Int3c2eOpt:
         log.timer_debug1('processing contract_int3c2e_dm', *t0)
         return vj_aux
 
-    def contract_auxvec(self, auxvec, screen_tol=None, max_q_aux=20.0):
+    def contract_auxvec(self, auxvec, screen_tol=None, max_q_aux=20.0,
+                        coulomb_norm=None):
         if self.int3c2e_envs is None:
             self.build()
         log = logger.new_logger(self.mol)
@@ -364,7 +378,14 @@ class Int3c2eOpt:
 
         nao = mol.nao
         if screen_tol is not None and n_dm == 1 and len(self.shl_pair_idx) > 0:
-            s_aux = max_q_aux * float(cp.sum(cp.abs(auxvec[0])))
+            # For a fitted charge with metric M, Schwarz gives
+            # |(ij|a)| <= sqrt((ij|ij)) sqrt(a.T M a). The metric norm
+            # can be obtained before the second triangular solve. Keep
+            # the conservative bound for arbitrary auxiliary vectors.
+            if coulomb_norm is None:
+                s_aux = max_q_aux * float(cp.sum(cp.abs(auxvec[0])))
+            else:
+                s_aux = float(coulomb_norm)
             if s_aux <= 0.0:
                 vj = cp.zeros((1, nao, nao))
                 return vj[0] if auxvec_ndim == 1 else vj
@@ -580,7 +601,7 @@ class Int3c2eOpt:
                     aux_xyz_d = cp.asarray(aux_xyz_h)
                     vj_p1_d = cp.zeros(vj_xyz_p1_size, dtype=np.float64)
                     off_d = td['pair_ij_offsets'][sb0:sb1 + 1]
-                    ej_aux_d = cp.zeros((mol.natm, 3), dtype=np.float64) if auxbasis_response else None
+                    ej_aux_d = cp.zeros((auxmol.natm, 3), dtype=np.float64) if auxbasis_response else None
                     dm_xyz_d = cp.asarray(dm_xyz_h) if auxbasis_response else None
                     err = libvhf_md.contract_int3c2e_auxvec_p1_fused(
                         ctypes.cast(vj_p1_d.data.ptr, ctypes.c_void_p),
@@ -602,7 +623,7 @@ class Int3c2eOpt:
                         raise RuntimeError('contract_int3c2e_auxvec_p1_fused failed')
                     partials.append((d, lo, hi, vj_p1_d, ej_aux_d, aux_xyz_d, dm_xyz_d, off_d))
             vj_p1_h = np.empty(vj_xyz_p1_size, dtype=np.float64)
-            ej_aux_sum = np.zeros((mol.natm, 3), dtype=np.float64) if auxbasis_response else None
+            ej_aux_sum = np.zeros((auxmol.natm, 3), dtype=np.float64) if auxbasis_response else None
             for d, lo, hi, vj_p1_d, ej_aux_d, *_rest in partials:
                 with cp.cuda.Device(d):
                     vj_p1_h[lo:hi] = vj_p1_d[lo:hi].get()
@@ -612,7 +633,7 @@ class Int3c2eOpt:
             ej_aux = cp.asarray(ej_aux_sum) if auxbasis_response else None
         else:
             vj_p1 = cp.zeros(vj_xyz_p1_size, dtype=np.float64)
-            ej_aux = cp.zeros((mol.natm, 3), dtype=np.float64) if auxbasis_response else None
+            ej_aux = cp.zeros((auxmol.natm, 3), dtype=np.float64) if auxbasis_response else None
             dm_xyz = None
             if auxbasis_response:
                 dm_xyz = cp.empty(dm_xyz_size, dtype=np.float64)

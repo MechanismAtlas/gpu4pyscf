@@ -369,7 +369,29 @@ def eval_rho4(mol, ao, mo0, mo1, non0tab=None, xctype='LDA', hermi=0,
     t0 = log.timer_debug2('contract rho', *t0)
     return rho
 
-def _vv10nlc(rho_drho, coords, weights, nlc_pars, vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE):
+def _vv10_pairs(u, w, e, coords, rho_weight, omega, kappa, budget):
+    """Evaluate symmetric VV10 interactions if a stripe fits the budget."""
+    workspace = getattr(libgdft, 'VXC_vv10_pair_workspace', None)
+    if workspace is None:
+        return False
+    n = len(coords)
+    workspace.restype = ctypes.c_size_t
+    row = workspace(ctypes.c_int(n))
+    stripe = min(128, int(budget) // row)
+    if stripe < 16:
+        return False
+    scratch = cupy.empty(row * stripe, dtype=np.uint8)
+    err = libgdft.VXC_vv10_pairs(
+        *(ctypes.c_void_p(x.data.ptr) for x in (u, w, e, coords, rho_weight, omega, kappa)),
+        ctypes.c_int(n), ctypes.c_void_p(scratch.data.ptr), ctypes.c_int(stripe),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('SYCL VV10 pair evaluation failed')
+    return True
+
+
+def _vv10nlc(rho_drho, coords, weights, nlc_pars,
+             vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE, *, symmetric=False):
     assert isinstance(vv10_emulation_mode, VV10EmulationMode)
 
     kappa_prefactor = nlc_pars[0] * 1.5 * np.pi * (9 * np.pi)**(-1.0/6.0)
@@ -486,6 +508,10 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars, vv10_emulation_mode=VV10Emulat
                     W_i[i0:i1] = cupy.asarray(w_h)
                     E_i[i0:i1] = cupy.asarray(e_h)
             err = 0
+        elif (symmetric and ngrids >= 65536 and
+              _vv10_pairs(U_i, W_i, E_i, coords, rho_weight_i, omega_i, kappa_i,
+                          min(2 << 30, get_avail_mem(exclude_memory_pool=True) // 16))):
+            err = 0
         else:
             err = libgdft.VXC_vv10nlc_fock_eval_UWE(
                 ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
@@ -545,11 +571,63 @@ def gen_grid_range(ngrids, device_id, blksize=MIN_BLK_SIZE):
         grid_end = grid_start
     return grid_start, grid_end
 
+def _device_wb97mv(ni, xc_code, omega):
+    if (getattr(ni, '_device_wb97mv', False) and omega in (None, 0., .3)
+            and isinstance(xc_code, str) and xc_code.lower() == 'wb97m-v'):
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+        return getattr(libdpnp_helper, 'sycl_wb97mv', None)
+    return None
+
+
+def _eval_wb97mv(kernel, rho, exc, vxc, weight=None, den=None):
+    """FP64 restricted MGGA. With weights, write the AO contraction inputs."""
+    rho = cupy.ascontiguousarray(rho, dtype=np.float64)
+    n = rho.shape[1]
+    assert rho.shape == vxc.shape == (5, n)
+    assert exc.shape == (n,) and exc.dtype == vxc.dtype == np.float64
+    assert exc.flags.c_contiguous and vxc.flags.c_contiguous
+    ptr = ctypes.c_void_p
+    wptr = dptr = None
+    if weight is not None:
+        weight = cupy.ascontiguousarray(weight, dtype=np.float64)
+        assert den.shape == weight.shape == (n,)
+        assert den.dtype == np.float64 and den.flags.c_contiguous
+        wptr, dptr = ptr(weight.data.ptr), ptr(den.data.ptr)
+    err = kernel(ptr(vxc.data.ptr), ptr(exc.data.ptr), dptr, ptr(rho.data.ptr),
+                 wptr, ctypes.c_int(n), ptr(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('SYCL wB97M-V evaluation failed')
+
+
+def _occupied_rows(kernel, dst, src, idx, scatter=False):
+    """Gather active AO rows or accumulate them into the full projection."""
+    ptr = ctypes.c_void_p
+    err = kernel(ptr(dst.data.ptr), ptr(src.data.ptr), ptr(idx.data.ptr),
+                 len(idx), dst.shape[1], int(scatter),
+                 ptr(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('SYCL occupied orbital row transfer failed')
+
+
+def _mgga_occupied_weights(orbitals, wv, out):
+    """Value and derivative weights for applying Vxc to occupied orbitals."""
+    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+    _, nocc, ng = orbitals.shape
+    wv = cupy.ascontiguousarray(wv)
+    err = libdpnp_helper.mgga_occupied_weights(
+        ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(orbitals.data.ptr),
+        ctypes.c_void_p(wv.data.ptr), ctypes.c_int(nocc), ctypes.c_int(ng),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('mgga_occupied_weights failed')
+
+
 def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                  verbose=None, with_lapl=False, device_id=0, hermi=1):
     ''' nr_rks task on given device
     '''
     with cupy.cuda.Device(device_id):
+        shell_occ = getattr(dm, '_closed_shell', None)
         if dm is not None:
             dm = cupy.asarray(dm)
             assert dm.ndim == 2
@@ -578,17 +656,25 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             buf = cupy.empty(MIN_BLK_SIZE * max(nao, 10))
             dm_mask_buf = cupy.empty(nao*nao)
         else:
-            mo_coeff = cupy.asarray(mo_coeff[:,mo_occ>0], order='C')
-            mo_coeff *= mo_occ[mo_occ>0]**.5
+            if num_devices == 1 and shell_occ == mo_occ.size:
+                mo_coeff = mo_coeff * np.sqrt(2.)
+            else:
+                mo_coeff = cupy.asarray(mo_coeff[:,mo_occ>0], order='C')
+                mo_coeff *= mo_occ[mo_occ>0]**.5
             nocc = mo_coeff.shape[1]
             mo_buf = cupy.empty(nao*nocc)
             buf = cupy.empty(MIN_BLK_SIZE * max(4*nocc, nao, 10))
 
-        vtmp_buf = cupy.empty(nao*nao)
-        vmat = cupy.zeros((nao, nao))
         xc_work = cupy.empty((10, MIN_BLK_SIZE))
         nelec = cupy.zeros((), dtype=np.float64)
         excsum = cupy.zeros((), dtype=np.float64)
+        wb97mv = None if with_lapl else _device_wb97mv(ni, xc_code, ni.omega)
+        if wb97mv is not None:
+            # Accumulate over the actual grid blocks (empty blocks can be
+            # skipped) with two reductions per device instead of per block.
+            density = cupy.empty(ngrids_local)
+            energy = cupy.empty(ngrids_local)
+            pos = 0
         _use_vxc_sbf16 = (
             xctype == 'MGGA' and
             getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and
@@ -603,10 +689,30 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         )
         _use_vxc_u16 = (_use_vxc_sbf16 or _use_vxc_sfp16)
         _vxc_sc_c = 1.0
+        # Mixed precision applies only to the potential contraction.
+        # Keep the density, hence the XC energy and its derivatives, in FP64.
+        _exact_rho = _use_vxc_sbf16 and getattr(ni, '_fp64_mgga_density', False)
+        subspace = getattr(ni, '_occupied_vxc', None)
+        action = (subspace is not None and subspace.enabled and subspace.reference is not None
+                  and num_devices == 1 and wb97mv is not None and mo_coeff is not None
+                  and hermi == 1 and nocc > 0 and bool(cupy.all((mo_occ == 0) | (mo_occ == 2))))
+        if action:
+            _use_vxc_u16 = False
+            _exact_rho = True
+            _mkl_vxc = cupy.cuda.cublas._onemkl()
+            vx = cupy.zeros((nao, nocc), dtype=np.float64)
+            weight_buf = cupy.empty(4 * nocc * MIN_BLK_SIZE, dtype=np.float64)
+        else:
+            vtmp_buf = cupy.empty(nao*nao)
+            vmat = cupy.zeros((nao, nao))
+        _fused_weights = None
         if _use_vxc_u16:
             if _use_vxc_sbf16:
                 from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_u16_vxc
                 _vxc_inv_lo = 1.0
+                if _exact_rho and not with_lapl:
+                    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+                    _fused_weights = getattr(libdpnp_helper, 'mgga_bf16_pair', None)
             else:
                 from gpu4pyscf.lib.dpnp_helper import (
                     split_to_fp16_pair as _split_u16_vxc,
@@ -620,14 +726,21 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             vtmp_f32_buf = cupy.empty(nao * nao, dtype=np.float32)
             a_hi_buf = cupy.empty(4 * nao * MIN_BLK_SIZE, dtype=np.uint16)
             a_lo_buf = cupy.empty(4 * nao * MIN_BLK_SIZE, dtype=np.uint16)
-            b_hi_buf = cupy.empty(nao * MIN_BLK_SIZE, dtype=np.uint16)
+            weight_size = (4 if _fused_weights else 1) * nao * MIN_BLK_SIZE
+            b_hi_buf = cupy.empty(weight_size, dtype=np.uint16)
             b_lo_buf = cupy.empty(nao * MIN_BLK_SIZE, dtype=np.uint16)
-            if mo_coeff is not None:
+            if mo_coeff is not None and not _exact_rho:
                 c_hi_buf = cupy.empty(nao * nocc, dtype=np.uint16)
                 c_lo_buf = cupy.empty(nao * nocc, dtype=np.uint16)
                 rho_f32_buf = cupy.empty(4 * nocc * MIN_BLK_SIZE, dtype=np.float32)
             else:
                 c_hi_buf = c_lo_buf = rho_f32_buf = None
+
+        rows_kernel = None
+        if (wb97mv is not None and mo_coeff is not None and mo_coeff.dtype == np.float64
+                and mo_coeff.flags.c_contiguous and mo_coeff.size < 2**31 - 256):
+            from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+            rows_kernel = getattr(libdpnp_helper, 'sycl_occupied_rows', None)
 
         # Single-pass fused block loop: evaluate AO once per block instead of twice.
         for ao_mask, idx, weight, _ in ni.block_loop(
@@ -647,8 +760,26 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             else:
                 assert hermi == 1
                 cpos = mo_buf[:nao_sub*nocc].reshape(nao_sub,nocc)
-                cpos = cupy.take(mo_coeff, idx, axis=0, out=cpos)
-                if _use_vxc_u16 and not with_lapl and ao_mask.flags.c_contiguous:
+                row_transfer = (rows_kernel is not None and idx.dtype == np.int32
+                                and isinstance(idx, cupy.ndarray) and idx.flags.c_contiguous)
+                if row_transfer:
+                    _occupied_rows(rows_kernel, cpos, mo_coeff, idx)
+                else:
+                    cpos = cupy.take(mo_coeff, idx, axis=0, out=cpos)
+                if action:
+                    ao_mask = cupy.ascontiguousarray(ao_mask)
+                if _exact_rho and not with_lapl and ao_mask.flags.c_contiguous:
+                    ng_b = ao_mask.shape[2]
+                    rbuf64 = ndarray((4, nocc, ng_b), dtype=np.float64, buffer=buf)
+                    for k in range(4):
+                        _mkl_vxc.onemkl_dgemm(
+                            0, 1, ng_b, nocc, nao_sub, 1.0,
+                            int(ao_mask.data.ptr) + k*ng_b*nao_sub*8, ng_b,
+                            int(cpos.data.ptr), nocc, 0.0,
+                            int(rbuf64.data.ptr) + k*ng_b*nocc*8, ng_b)
+                    rho = cupy.empty((5, ng_b), dtype=np.float64)
+                    _contract_rho_mgga(rbuf64, rbuf64, rho=rho)
+                elif _use_vxc_u16 and not with_lapl and ao_mask.flags.c_contiguous:
                     ng_b = ao_mask.shape[2]
                     c_hi = ndarray((nao_sub, nocc), dtype=np.uint16, buffer=c_hi_buf)
                     c_lo = ndarray((nao_sub, nocc), dtype=np.uint16, buffer=c_lo_buf)
@@ -688,21 +819,43 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                 else:
                     rho = _eval_rho2(ao_mask, cpos, xctype, with_lapl, buf=buf)
 
-            den = (rho if rho.ndim == 1 else rho[0]) * weight
-            nelec += den.sum()
-            if xctype == 'HF':
-                continue
-            exc, vxc = ni.eval_xc_eff(xc_code, rho, deriv=1, xctype=xctype,
-                                      spin=0, work=xc_work)[:2]
-            excsum += cupy.dot(den, exc)
-            wv = vxc
-            wv *= weight
-            if xctype == 'GGA':
-                wv[0] *= .5
-            elif xctype == 'MGGA':
-                wv[0] *= .5
-                wv[4] *= .5
+            if wb97mv is not None:
+                end = pos + len(weight)
+                wv = ndarray((5, len(weight)), dtype=np.float64, buffer=xc_work)
+                _eval_wb97mv(wb97mv, rho, energy[pos:end], wv, weight, density[pos:end])
+                pos = end
+            else:
+                den = (rho if rho.ndim == 1 else rho[0]) * weight
+                nelec += den.sum()
+                if xctype == 'HF':
+                    continue
+                exc, vxc = ni.eval_xc_eff(xc_code, rho, deriv=1, xctype=xctype,
+                                          spin=0, work=xc_work)[:2]
+                excsum += cupy.dot(den, exc)
+                wv = vxc
+                wv *= weight
+                if xctype == 'GGA':
+                    wv[0] *= .5
+                elif xctype == 'MGGA':
+                    wv[0] *= .5
+                    wv[4] *= .5
 
+            if action:
+                # Four smaller products share the occupied values already
+                # computed for rho. cpos is scratch once rho is available.
+                weights = ndarray((4, nocc, ng_b), dtype=np.float64, buffer=weight_buf)
+                _mgga_occupied_weights(rbuf64, wv, weights)
+                for k in range(4):
+                    _mkl_vxc.onemkl_dgemm(
+                        1, 0, nocc, nao_sub, ng_b, 1.,
+                        int(weights.data.ptr) + k*nocc*ng_b*8, ng_b,
+                        int(ao_mask.data.ptr) + k*nao_sub*ng_b*8, ng_b,
+                        0. if k == 0 else 1., int(cpos.data.ptr), nocc)
+                if row_transfer:
+                    _occupied_rows(rows_kernel, vx, cpos, idx, scatter=True)
+                else:
+                    vx[idx] += cpos
+                continue
             vtmp = cupy.ndarray((nao_sub, nao_sub), memptr=vtmp_buf.data)
             if xctype == 'LDA':
                 aow = _scale_ao(ao_mask, wv[0], out=buf)
@@ -719,7 +872,11 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                     vt32_p = int(vt32.data.ptr)
                     a4_hi = ndarray((4, nao_sub, ng_b), dtype=np.uint16, buffer=a_hi_buf)
                     a4_lo = ndarray((4, nao_sub, ng_b), dtype=np.uint16, buffer=a_lo_buf)
-                    if not _blk_ao_split:
+                    fused = (_fused_weights is not None and wv.shape == (5, ng_b)
+                             and wv.dtype == np.float64 and ao_mask.dtype == np.float64)
+                    if fused:
+                        _blk_s_ao = 1.0
+                    elif not _blk_ao_split:
                         if _use_vxc_sbf16:
                             _split_u16_vxc(ao_mask, a4_hi, a4_lo)
                             _blk_s_ao = 1.0
@@ -729,37 +886,53 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                     a4_hi_base = int(a4_hi.data.ptr)
                     a4_lo_base = int(a4_lo.data.ptr)
                     a4_step = nao_sub * ng_b * 2
-                    b_hi = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=b_hi_buf)
-                    b_lo = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=b_lo_buf)
-                    b_hi_p, b_lo_p = int(b_hi.data.ptr), int(b_lo.data.ptr)
-                    for _k in (1, 2, 3):
-                        aow = _scale_ao(ao_mask[_k], wv[4], out=buf)
-                        if _use_vxc_sbf16:
-                            _split_u16_vxc(aow, b_hi, b_lo)
-                            _s_b = 1.0
-                        else:
-                            _s_b = _fp16_scale_vxc(float(cupy.max(cupy.abs(aow))))
-                            _split_u16_vxc(aow, b_hi, b_lo, pre_scale=_s_b)
+                    b_hi_p = int(b_hi_buf.data.ptr)
+                    b_lo_p = int(b_lo_buf.data.ptr)
+                    if fused:
+                        wv = cupy.ascontiguousarray(wv)
+                        err = _fused_weights(
+                            ctypes.c_void_p(b_hi_p), ctypes.c_void_p(b_lo_p),
+                            ctypes.c_void_p(a4_hi_base), ctypes.c_void_p(a4_lo_base),
+                            ctypes.c_void_p(ao_mask.data.ptr), ctypes.c_void_p(wv.data.ptr),
+                            ctypes.c_int(nao_sub), ctypes.c_int(ng_b),
+                            ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+                        if err:
+                            raise RuntimeError('Failed to form MGGA quadrature weights')
+                    else:
+                        b_hi = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=b_hi_buf)
+                        b_lo = ndarray((nao_sub, ng_b), dtype=np.uint16, buffer=b_lo_buf)
+                    # Three tau terms and one weighted AO contraction.
+                    for _k in (1, 2, 3, 0):
+                        _s_b = 1.0
+                        if not fused:
+                            if _k:
+                                aow = _scale_ao(ao_mask[_k], wv[4], out=buf)
+                            else:
+                                aow = _scale_ao(ao_mask, wv[:4], out=buf)
+                            if _use_vxc_sbf16:
+                                _split_u16_vxc(aow, b_hi, b_lo)
+                            else:
+                                _s_b = _fp16_scale_vxc(float(cupy.max(cupy.abs(aow))))
+                                _split_u16_vxc(aow, b_hi, b_lo, pre_scale=_s_b)
                         _b0 = 0.0 if _k == 1 else 1.0
-                        _a0_v = 0.5 / (_blk_s_ao * _s_b)
+                        _a0_v = (0.5 if _k else 1.0) / (_blk_s_ao * _s_b)
                         _a1_v = _a0_v * _vxc_inv_lo
                         ak_hi_p = a4_hi_base + _k * a4_step
                         ak_lo_p = a4_lo_base + _k * a4_step
-                        _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a0_v, b_hi_p, ng_b, ak_hi_p, ng_b, _b0, vt32_p, nao_sub)
-                        _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_lo_p, ng_b, ak_hi_p, ng_b, 1.0, vt32_p, nao_sub)
-                        _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_hi_p, ng_b, ak_lo_p, ng_b, 1.0, vt32_p, nao_sub)
-                    aow = _scale_ao(ao_mask, wv[:4], out=buf)
-                    if _use_vxc_sbf16:
-                        _split_u16_vxc(aow, b_hi, b_lo)
-                        _s_b = 1.0
-                    else:
-                        _s_b = _fp16_scale_vxc(float(cupy.max(cupy.abs(aow))))
-                        _split_u16_vxc(aow, b_hi, b_lo, pre_scale=_s_b)
-                    _a0_v = 1.0 / (_blk_s_ao * _s_b)
-                    _a1_v = _a0_v * _vxc_inv_lo
-                    _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a0_v, b_hi_p, ng_b, a4_hi_base, ng_b, 1.0, vt32_p, nao_sub)
-                    _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_lo_p, ng_b, a4_hi_base, ng_b, 1.0, vt32_p, nao_sub)
-                    _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, _a1_v, b_hi_p, ng_b, a4_lo_base, ng_b, 1.0, vt32_p, nao_sub)
+                        offset = _k * a4_step if fused else 0
+                        if _k and fused:
+                            # For tau, B = A sign(w) on the grid axis.
+                            # The two cross terms are transposes. Form one
+                            # here and recover the other in transpose_sum.
+                            terms = ((.5, ak_hi_p, b_hi_p), (1., ak_lo_p, b_hi_p))
+                        else:
+                            terms = ((_a0_v, ak_hi_p, b_hi_p),
+                                     (_a1_v, ak_hi_p, b_lo_p),
+                                     (_a1_v, ak_lo_p, b_hi_p))
+                        for alpha, ap, bp in terms:
+                            _gemm_u16_vxc(1, 0, nao_sub, nao_sub, ng_b, alpha,
+                                          bp + offset, ng_b, ap, ng_b, _b0, vt32_p, nao_sub)
+                            _b0 = 1.0
                     vtmp[:] = vt32.astype(np.float64)
                     add_sparse(vmat, vtmp, idx)
                 else:
@@ -769,6 +942,13 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                     add_sparse(vmat, vtmp, idx)
             else:
                 raise NotImplementedError(f'numint.nr_rks for functional {xc_code}')
+        if wb97mv is not None:
+            nelec = density[:pos].sum()
+            excsum = energy[:pos].sum()
+        if action:
+            x = opt.unsort_orbitals(mo_coeff, axis=[0])
+            vx = opt.unsort_orbitals(vx, axis=[0])
+            vmat = opt.sort_orbitals(subspace.half_matrix(x, vx), axis=[0, 1])
         dm_mask_buf = mo_buf = mo_coeff = xc_work = None
         t0 = log.timer_debug1(f'eval integration on {device_id}', *t0)
     return vmat, nelec, excsum
@@ -787,6 +967,11 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     mo_occ = getattr(dms,'mo_occ', None)
 
     if mo_coeff is not None:
+        # Restrict the AO permutation to known doubly occupied columns.
+        nocc = getattr(dms, '_closed_shell', None)
+        if num_devices == 1 and nocc is not None:
+            mo_coeff = cupy.ascontiguousarray(mo_coeff[:, :nocc])
+            mo_occ = mo_occ[:nocc]
         mo_coeff = opt.sort_orbitals(mo_coeff, axis=[0])
     else:
         assert dms.ndim == 2
@@ -941,6 +1126,9 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     if FREE_CUPY_CACHE:
         cupy.get_default_memory_pool().free_all_blocks()
 
+    subspace = getattr(ni, '_occupied_vxc', None)
+    if subspace is not None and (not subspace.enabled or subspace.reference is None):
+        subspace.reference = vmat.copy()
     t0 = log.timer_debug1('nr_rks', *t0)
     return nelec, excsum, vmat
 
@@ -2152,7 +2340,8 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     vxc = 0
     nlc_coefs = ni.nlc_coeff(xc_code)
     for nlc_pars, fac in nlc_coefs:
-        e, v = _vv10nlc(rho, grids.coords, grids.weights, nlc_pars, vv10_emulation_mode)
+        e, v = _vv10nlc(rho, grids.coords, grids.weights, nlc_pars, vv10_emulation_mode,
+                        symmetric=getattr(ni, '_device_wb97mv', False))
         exc += e * fac
         vxc += v * fac
     t1 = log.timer_debug1('eval vv on grids', *t1)
@@ -2294,6 +2483,14 @@ def eval_xc_eff(ni, xc_code, rho, deriv=1, omega=None, xctype=None,
             spin = 1
         else:
             spin = 0
+    if (spin == 0 and deriv == 1 and xctype == 'MGGA' and rho.ndim == 2
+            and rho.shape[0] == 5 and rho.dtype == np.float64):
+        wb97mv = _device_wb97mv(ni, xc_code, omega)
+        if wb97mv is not None:
+            exc = cupy.empty(rho.shape[1])
+            vxc = cupy.empty(rho.shape)
+            _eval_wb97mv(wb97mv, rho, exc, vxc)
+            return exc, vxc, None, None
     xcfuns = ni._init_xcfuns(xc_code, spin, omega)
 
     if len(xcfuns) == 0: # HF

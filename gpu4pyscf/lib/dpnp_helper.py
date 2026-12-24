@@ -731,6 +731,33 @@ def fp16_pow2_scale(max_abs, target=2048.0):
     return _math.ldexp(1.0, exp)
 
 
+def _cderi_max(values, scales):
+    """Compute a scale bound without allocating a second copy of the fit."""
+    if not values.size:
+        return 0.
+    if (isinstance(values, cupy.ndarray) and values.dtype == np.float32
+            and values.flags.c_contiguous and hasattr(libdpnp_helper, 'sycl_cderi_max')):
+        groups = min(8192, (values.size + 1023) // 1024)
+        partial = cupy.empty(groups, dtype=np.float32)
+        status = libdpnp_helper.sycl_cderi_max(
+            ctypes.c_void_p(values.data.ptr), ctypes.c_size_t(values.size),
+            ctypes.c_int(scales), ctypes.c_void_p(partial.data.ptr), ctypes.c_int(groups),
+            ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+        if status:
+            raise RuntimeError('Failed to compute the CDERI scaling bound')
+        return float(cupy.max(partial))
+    xp = np if isinstance(values, np.ndarray) else cupy
+    if not scales:
+        return max(float(xp.max(values)), -float(xp.min(values)))
+    # Host-resident scales or a strided table. Bound the mask allocation.
+    rows = max(1, 2**22 // (values.size // len(values)))
+    result = 0.
+    for i in range(0, len(values), rows):
+        chunk = values[i:i+rows]
+        result = max(result, float(xp.max(xp.where(chunk == 1., 0., chunk))))
+    return result
+
+
 def cderi_fp16_scale(dfobj, dev_id):
     '''Cached power-of-2 pre-scale for dfobj._cderi[dev_id], ignoring the 1.0f
     empty-block sentinel stored in int16 _cderi_scales.'''
@@ -746,9 +773,9 @@ def cderi_fp16_scale(dfobj, dev_id):
         sc_arr = c_sc[dev_id]
         # Empty 64-pair blocks store scale=1.0f (with q=0) to avoid div-by-zero;
         # mask those sentinels out before computing the true max amplitude.
-        cmax = float(cupy.max(cupy.where(sc_arr == 1.0, 0.0, sc_arr))) * 32767.0
+        cmax = _cderi_max(sc_arr, True) * 32767.0
     else:
-        cmax = float(cupy.max(cupy.abs(c_sp)))
+        cmax = _cderi_max(c_sp, False)
     sc = fp16_pow2_scale(cmax)
     cache[dev_id] = sc
     return sc

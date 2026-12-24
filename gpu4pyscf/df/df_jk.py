@@ -420,6 +420,8 @@ class _DFHF:
                 dm_orig = dm = cupy.asarray(dm)
                 if hasattr(_dm_in, 'mo_coeff'):
                     dm_orig = dm = tag_array(dm, mo_coeff=_dm_in.mo_coeff, mo_occ=_dm_in.mo_occ)
+                    if hasattr(_dm_in, '_closed_shell'):
+                        dm._closed_shell = _dm_in._closed_shell
                 elif hasattr(_dm_in, 'factor_l'):
                     dm_orig = dm = tag_array(dm, factor_l=_dm_in.factor_l, factor_r=_dm_in.factor_r)
                 if use_inc:
@@ -718,11 +720,21 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         # never reallocated when cached buffers lower reported free HBM.
         _use_u16_pair = (_use_split_bf16 or _use_split_fp16)
         _max_blk = 64 if (_use_u16_pair or _use_split_tf32) else 128
+        sparse = None
+        if _use_split_fp16 and getattr(dfobj, '_fixed_geometry', False) and nao >= 2048:
+            _max_blk = 32
+            if (multi_gpu.num_devices == 1 and not with_j and hermi == 1
+                    and nspin == n_dm == 1 and _raw_dt == numpy.int16
+                    and not hasattr(dms, 'symmetrize')):
+                from gpu4pyscf.df._sparse_exchange import Exchange
+                sparse = Exchange.plan(dfobj, nao, nocc, get_avail_mem(exclude_memory_pool=True))
         _loop_entry = getattr(dfobj, '_loop_work_fp16_by_dev' if _use_u16_pair else '_loop_work_by_dev', None)
         if _loop_entry is not None and dev_id in _loop_entry and (_use_u16_pair or _loop_entry[dev_id][0].dtype == cderi_dt):
             blksize = min(_loop_entry[dev_id][0].shape[2], _max_blk)
         else:
             blksize = min(dfobj.get_blksize(mem_fraction=0.30 if (_use_u16_pair or _use_split_tf32) else 0.35), _max_blk)
+        if sparse is not None:
+            blksize = sparse.block
         if with_k:
             if cderi_dt == numpy.float32 and factor_l.dtype != numpy.float32:
                 factor_l = factor_l.astype(numpy.float32)
@@ -772,6 +784,19 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     m_cache[dev_id] = m_cached
                 m_occ_buf = m_cached
 
+        # A near-converged RKS exchange build already forms B_L C_occ.
+        # Contract its small occupied projection before forming the Gram matrix.
+        # The gradient consumes it only for *identical* occupied factors.
+        occupied_fit = None
+        if (with_k and getattr(dfobj, '_capture_occupied_fit', False) and
+                multi_gpu.num_devices == 1 and dm_factor_mode == 0 and
+                (_use_split_fp16 or cderi_dt == numpy.float64) and
+                not with_j and hermi == 1 and n_dm == nspin == 1 and
+                hasattr(dms, 'mo_coeff') and not hasattr(dms, 'symmetrize')):
+            naux = dfobj._cderi[dev_id].shape[0]
+            if get_avail_mem(exclude_memory_pool=True) > 16*naux*nocc**2 + 2e9:
+                occupied_fit = cp.empty((naux, nocc, nocc), dtype=cderi_dt)
+                occ_start = 0
         _used_syrk = False
         vk_cross = None
         stf32_lo_buf = None
@@ -838,11 +863,21 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     _split_tf32(fl_c, fl_hi, fl_lo)
                     fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
 
-        for cderi, cderi_tril in dfobj.loop(blksize=blksize, unpack=with_k,
-                                            unpack_tf32_pair=_use_split_tf32,
-                                            unpack_fp16_pair=_use_split_fp16,
-                                            unpack_bf16_pair=_use_split_bf16,
-                                            fp16_scale=_fp16_sc_c):
+        selected = None
+        if sparse is None:
+            blocks = dfobj.loop(blksize=blksize, unpack=with_k,
+                                unpack_tf32_pair=_use_split_tf32,
+                                unpack_fp16_pair=_use_split_fp16,
+                                unpack_bf16_pair=_use_split_bf16,
+                                fp16_scale=_fp16_sc_c)
+        else:
+            prediction = getattr(dfobj, '_exchange_prediction', None)
+            if prediction is not None and occupied_fit is None:
+                selected = prediction.select(dfobj, blksize, nao, get_avail_mem(exclude_memory_pool=True))
+            blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, selected)
+        for ib, (cderi, cderi_tril) in enumerate(blocks):
+            if selected is not None and ib * blksize == prediction.cut:
+                prediction.capture(vk, vk_cross, _used_syrk)
             if with_j:
                 auxvec = contract('np,Lp->nL', _dm_sparse, cderi_tril)
                 contract('nL,Lp->np', auxvec, cderi_tril, beta=1, out=vj)
@@ -850,7 +885,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             if with_k:
                 if _use_u16_pair and isinstance(cderi, tuple):
                     c_hi, c_lo = cderi
-                    nL = c_hi.shape[2]
+                    nL = blksize if sparse is not None else c_hi.shape[2]
                     mkl = cp.cuda.cublas._onemkl()
                     gemm_u16 = mkl.onemkl_bfgemm_f32 if _use_split_bf16 else mkl.onemkl_hgemm_f32
                     inv_lo = 1.0 if _use_split_bf16 else (1.0 / 1024.0)
@@ -866,9 +901,22 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             a1 = 1.0 / (_fp16_sc_c * _fp16_sc_fl[(s, i0)])
                             rhok = ndarray((nao, nL, nocc), dtype=numpy.float32, buffer=buf)
                             r_p = int(rhok.data.ptr)
-                            gemm_u16(0, 1, nocc, n_iL, nao, a1, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
-                            gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
-                            gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc)
+                            if sparse is not None:
+                                rhok = rhok.reshape(nao, nocc, nL)
+                                sparse.contract(rhok, a1)
+                                if occupied_fit is not None:
+                                    stop = occ_start + len(cderi_tril)
+                                    contract('ikL,il->Lkl', rhok[:, :, :len(cderi_tril)], fl_c,
+                                             out=occupied_fit[occ_start:stop])
+                                    occ_start = stop
+                            else:
+                                gemm_u16(0, 1, nocc, n_iL, nao, a1, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
+                                gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
+                                gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fl_hi_p, nocc, c_lo_p, n_iL, 1.0, r_p, nocc)
+                                if occupied_fit is not None:
+                                    contract('iLk,il->Lkl', rhok, fl_c,
+                                             out=occupied_fit[occ_start:occ_start+nL])
+                                    occ_start += nL
                             r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
                             r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
                             if _use_split_bf16:
@@ -891,7 +939,16 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             r_lo_p = int(r_lo.data.ptr)
                             vk_p = int(vk[s, i0].data.ptr)
                             vkc_p = int(vk_cross[s, i0].data.ptr)
-                            gemm_u16(1, 0, nao, nao, k_dim, a2, r_hi_p, k_dim, r_hi_p, k_dim, 1.0, vk_p, nao)
+                            # Bound the FP32 reduction length as in a 32-auxiliary
+                            # dense block. A single long high product adds SCF noise.
+                            step = k_dim // 2 if sparse is not None else k_dim
+                            for start in range(0, k_dim, step):
+                                src = r_hi_p + 2 * start
+                                if sparse is not None and nao >= 3072:
+                                    sparse.add_gram(gemm_u16, src, vk_p, k_dim, step, a2)
+                                    _used_syrk = True
+                                else:
+                                    gemm_u16(1, 0, nao, nao, step, a2, src, k_dim, src, k_dim, 1.0, vk_p, nao)
                             gemm_u16(1, 0, nao, nao, k_dim, a2 * inv_lo, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
                     rhok = None
                     continue
@@ -945,6 +1002,10 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             for i0 in range(n_dm):
                                 rhok = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf)
                                 contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
+                                if occupied_fit is not None:
+                                    contract('iLk,il->Lkl', rhok, factor_l[s, i0],
+                                             out=occupied_fit[occ_start:occ_start+nL])
+                                    occ_start += nL
                                 if _use_occ_ri_k:
                                     k_dim = nL * nocc
                                     m_mat = ndarray((k_dim, nocc), dtype=cderi_dt, buffer=m_occ_buf)
@@ -1056,6 +1117,10 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 for s in range(nspin):
                     for i0 in range(n_dm):
                         hermi_triu(vk[s, i0], hermi=1, inplace=True)
+        if selected is not None:
+            prediction.complete(vk)
+        if occupied_fit is not None and occ_start == naux:
+            dfobj._occupied_fit = (occupied_fit, dm_factor_l.reshape(nao, nocc).copy())
         return vj, vk
 
     results = multi_gpu.run(proc, non_blocking=True)
@@ -1099,6 +1164,50 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         if not out_cupy: vk = vk.get()
     t1 = log.timer_debug1('vj and vk', *t1)
     return vj, vk
+
+def _coulomb_table(opt, nao, max_bytes):
+    """Tabulate the screened, unwhitened three-center integrals in FP64.
+
+    Use the compact table only when pair addresses already index the
+    original AO basis. General contractions stay on the direct engine.
+    """
+    from gpu4pyscf.df.int3c2e_bdiv import NCTR_OF
+    if (opt.mol.mol.cart or opt.mol.mol.omega or opt.auxmol.mol.omega
+            or numpy.any(cp.asnumpy(opt.mol.recontract_bas)[:, NCTR_OF] != 1)):
+        return None
+    naux = opt.auxmol.nao
+    addr = opt.pair_and_diag_indices()[0]
+    if not len(addr) or 8 * len(addr) * naux > max_bytes:
+        return None
+    # A diagonal shell block stores both orientations. Count each entry
+    # just once there and supply the missing transpose on off-diagonals.
+    idx = cp.asnumpy(addr)
+    i, j = divmod(idx, nao)
+    present = numpy.zeros(nao**2, dtype=bool)
+    present[idx] = True
+    if present.sum() != len(addr):
+        return None
+    weight = cp.asarray(numpy.where(present[j*nao+i], .5, 1.))
+    evaluate, _, offsets, _ = opt.int3c2e_evaluator(
+        ao_pair_batch_size=32768, reorder_aux=False)
+    integrals = cp.empty((len(addr), naux), dtype=numpy.float64)
+    for batch, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        evaluate(batch, out=integrals[start:end])
+    return integrals, addr, weight
+
+
+def _table_j(table, dm, aux, lower):
+    """Apply A M^-1 A.T to a symmetric density, with M = lower @ lower.T."""
+    integrals, addr, weight = table
+    d = dm.ravel()[addr] * (2. * weight)
+    rho = aux.apply_CT_dot(integrals.T @ d)
+    fit = solve_triangular(lower, rho, lower=True)
+    fit = solve_triangular(lower.T, fit, lower=False)
+    j = cp.zeros(dm.size, dtype=dm.dtype)
+    j[addr] = weight * (integrals @ aux.apply_C_dot(fit))
+    j = j.reshape(dm.shape)
+    return j + j.T, fit
+
 
 def get_j(dfobj, dm, hermi=1):
     from gpu4pyscf.df.int3c2e_bdiv import int2c2e
@@ -1153,12 +1262,26 @@ def get_j(dfobj, dm, hermi=1):
     )
     dm_orig = dm
     vj_base = None
+    fit_base = None
+    keep_fit = _inc_on and getattr(dfobj, '_fixed_geometry', False)
     inc_count = 0
     inc_key = (id(intopt), dm_shape, hermi)
+    if (keep_fit and getattr(dfobj, '_tabulate_j', False) and j_auxbasis is None
+            and num_devices == 1 and dm.dtype == numpy.float64 and dfobj._cd_j2c[1] == 'cd'):
+        if getattr(dfobj, '_j_table', None) is None:
+            # Bound this per-process optimization when several workers
+            # share a tile. A rejected plan stays on the direct engine.
+            budget = min(1 << 30, get_avail_mem(exclude_memory_pool=True) // 16)
+            dfobj._j_table = _coulomb_table(dfobj.intopt, len(dm), budget)
+            dfobj._tabulate_j = dfobj._j_table is not None
+        if dfobj._j_table is not None:
+            vj, fit = _table_j(dfobj._j_table, dm, dfobj.intopt.auxmol, dfobj._cd_j2c[0])
+            dfobj._inc_j_cache = (inc_key, intopt, dm.copy(), vj.copy(), 0, fit)
+            return vj
     if _inc_on:
         cache = getattr(dfobj, '_inc_j_cache', None)
         if cache is not None and cache[0] == inc_key and cache[1] is intopt:
-            _, _, dm_prev, vj_prev, prev_cnt = cache
+            _, _, dm_prev, vj_prev, prev_cnt, fit_prev = cache
             ddm = dm_orig - dm_prev
             ddm_max = float(cp.max(cp.abs(ddm)))
             if ddm_max == 0.0:
@@ -1167,6 +1290,7 @@ def get_j(dfobj, dm, hermi=1):
             if prev_cnt < 12 and ddm_max < 0.25 * max(dm_max, 1e-12):
                 dm = ddm
                 vj_base = vj_prev
+                fit_base = fit_prev
                 inc_count = prev_cnt + 1
 
     mol = intopt.mol
@@ -1179,11 +1303,15 @@ def get_j(dfobj, dm, hermi=1):
         rhoj = intopt.contract_dm(dm, hermi)
     rhoj = auxmol.apply_CT_dot(rhoj, axis=-1)
 
+    coulomb_norm = None
     j2c, tag = getattr(dfobj, cd_attr)
     if tag == 'cd':
         if rhoj.ndim == 1:
             # 1-d: .T is a no-op, but dpnp deprecates .T on non-2D arrays
             rhoj = solve_triangular(j2c, rhoj, lower=True)
+            if keep_fit:
+                # For M = L L.T and M a = rho, ||a||_M = ||L^-1 rho||_2.
+                coulomb_norm = cp.linalg.norm(rhoj)
             rhoj = solve_triangular(j2c.T, rhoj, lower=False)
         else:
             rhoj = solve_triangular(j2c, rhoj.T, lower=True)
@@ -1191,16 +1319,25 @@ def get_j(dfobj, dm, hermi=1):
     else:
         rhoj = rhoj.dot(j2c).dot(j2c.T)
 
+    # Keep the fit in the original auxiliary ordering, before applying the
+    # contraction coefficients. Accumulate exactly the same deltas as J.
+    fit = None
+    if keep_fit:
+        if vj_base is None:
+            fit = rhoj.copy()
+        elif fit_base is not None:
+            fit = fit_base + rhoj
     rhoj = auxmol.apply_C_dot(rhoj, axis=-1)
     if use_j_engine and os.environ.get('GPU4PYSCF_INC_J', '1') == '1':
-        vj = intopt.contract_auxvec(rhoj, screen_tol=j_screen_tol, max_q_aux=max_q_aux)
+        vj = intopt.contract_auxvec(rhoj, screen_tol=j_screen_tol,
+                                    max_q_aux=max_q_aux, coulomb_norm=coulomb_norm)
     else:
         vj = intopt.contract_auxvec(rhoj)
     vj = mol.apply_CT_mat_C(vj)
     if vj_base is not None:
         vj = vj_base + vj
     if _inc_on:
-        dfobj._inc_j_cache = (inc_key, intopt, dm_orig.copy(), vj.copy(), inc_count)
+        dfobj._inc_j_cache = (inc_key, intopt, dm_orig.copy(), vj.copy(), inc_count, fit)
     return vj.reshape(dm_shape)
 
 def factorize_dm(dm, hermi=0):
@@ -1222,6 +1359,9 @@ def factorize_dm(dm, hermi=0):
             mo_occ = cp.asarray(dm.mo_occ)
             assert mo_coeff.ndim == mo_occ.ndim + 1
             if mo_coeff.ndim == 2:
+                nocc = getattr(dm, '_closed_shell', None)
+                if nocc is not None:
+                    return cp.ascontiguousarray(mo_coeff[:, :nocc] * numpy.sqrt(2.)), None
                 mask = mo_occ > 0
                 dm_factor = mo_coeff[:,mask]
                 dm_factor *= cp.sqrt(mo_occ[mask])

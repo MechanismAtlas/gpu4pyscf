@@ -440,6 +440,31 @@ def _load_conf(mod, name, default):
     else:
         return var
 
+def _expand_grid_mask(mask, ao_loc, ctr_offsets):
+    """Expand screened shells into AO indices and block-local offsets.
+
+    All four tables are stored on the host for distribution to the tiles.
+    Read the shell mask once and form the prefix sums in the same row order
+    as the screening kernel. Each block needs a leading offset, even when
+    its shell list is empty.
+    """
+    nblocks, nbas = mask.shape
+    sums = np.zeros((nblocks, nbas + 1), dtype=np.int32)
+    np.cumsum(mask, axis=1, dtype=np.int32, out=sums[:, 1:])
+    ctr = np.ascontiguousarray(sums[:, ctr_offsets])
+    shl_sections = sums[:, -1].cumsum()[:-1]
+    shells = np.nonzero(mask)[1].astype(np.int32)
+
+    dims = np.diff(ao_loc)
+    np.cumsum(mask * dims, axis=1, dtype=np.int32, out=sums[:, 1:])
+    sections = sums[:, -1].cumsum()[:-1]
+    idx = np.nonzero(np.repeat(mask, dims, axis=1))[1].astype(np.int32)
+    keep = np.ones(sums.shape, dtype=bool)
+    keep[:, 1:] = mask
+    loc_sections = shl_sections + np.arange(1, nblocks)
+    return (idx, sections), (shells, shl_sections), ctr, (sums[keep], loc_sections)
+
+
 class Grids(lib.StreamObject):
 
     from gpu4pyscf.lib.utils import to_gpu, device
@@ -666,7 +691,6 @@ class Grids(lib.StreamObject):
         t1 = log.init_timer()
         stream = cp.cuda.get_current_stream()
 
-        coords = cp.asarray(self.coords.T, order='C')
         _sorted_mol = opt._sorted_mol
         ao_loc = _sorted_mol.ao_loc_nr()
         nao = ao_loc[-1]
@@ -681,7 +705,7 @@ class Grids(lib.StreamObject):
         _bas_gpu = cp.asarray(_sorted_mol._bas, dtype=np.int32)
         _env_gpu = cp.asarray(_sorted_mol._env, dtype=np.float64)
 
-        libgdft.GDFTscreen_index(
+        err = libgdft.GDFTscreen_index(
             ctypes.cast(non0shl_mask.data.ptr, ctypes.c_void_p),
             ctypes.c_double(np.log(cutoff)),
             ctypes.cast(coords.data.ptr, ctypes.c_void_p),
@@ -692,9 +716,15 @@ class Grids(lib.StreamObject):
             ctypes.c_int(len(_bas_gpu)),
             ctypes.cast(_env_gpu.data.ptr, ctypes.c_void_p),
             ctypes.cast(stream.ptr, ctypes.c_void_p))
+        if err:
+            raise RuntimeError("GDFTscreen_index failed")
 
         # offset of contraction pattern, used in eval_ao
         l_ctr_offsets = opt.l_ctr_offsets
+        if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+            tables = _expand_grid_mask(non0shl_mask.get().view(bool), ao_loc, l_ctr_offsets)
+            log.timer_debug2('init ao sparsity', *t1)
+            return tables
         non0shl_counts = cp.zeros(nblocks, dtype=np.int32)
         ctr_offsets_slice = [non0shl_counts]
         for i, (p0, p1) in enumerate(zip(l_ctr_offsets[:-1], l_ctr_offsets[1:])):

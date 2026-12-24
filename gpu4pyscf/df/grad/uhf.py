@@ -25,7 +25,7 @@ from gpu4pyscf.lib.cupy_helper import (
 from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.grad import uhf as uhf_grad
 from gpu4pyscf.df.grad.rhf import (
-    int3c2e_scheme, _factorize_dm, _gen_metric_solver)
+    int3c2e_scheme, _factorize_dm, _gen_metric_solver, _exchange_gradient_kernel)
 from gpu4pyscf.df.int3c2e_bdiv import (
     _split_l_ctr_pattern, argsort_aux, get_ao_pair_loc, int2c2e_ip1_per_atom,
     SHM_SIZE, LMAX, L_AUX_MAX, THREADS, libvhf_rys, Int3c2eOpt, int2c2e)
@@ -199,7 +199,7 @@ def _dm_oo_from_cderi_uhf(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         auxbasis_response=True, verbose=None,
                         omega=None, lr_factor=None, sr_factor=None,
-                        dfobj_cache=None):
+                        dfobj_cache=None, dm_tol=None):
     '''
     Computes the first-order derivatives of the energy contributions from
     J and K terms per atom.
@@ -346,7 +346,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
 
     int3c2e_envs = int3c2e_opt.int3c2e_envs
     rys = _get_rys_table(lmax + (laux + 1) // 2 + 1, omega, lr_factor, sr_factor)
-    kern = libvhf_rys.sum_ejk_int3c2e_ip1
+    kern = _exchange_gradient_kernel(dm_tol)
     aux0 = aux1 = 0
     buf = cp.empty((nao_pair*batch_size))
     buf1 = cp.empty((blksize, nao, nao))
@@ -493,6 +493,6 @@ class Gradients(uhf_grad.Gradients):
             int3c2e_opt, dm, j_factor, k_factor, hermi=hermi,
             auxbasis_response=self.auxbasis_response, verbose=verbose,
             omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
-            dfobj_cache=df_cache)
+            dfobj_cache=df_cache, dm_tol=getattr(self, '_kgrad_dm_tol', None))
 
 Grad = Gradients

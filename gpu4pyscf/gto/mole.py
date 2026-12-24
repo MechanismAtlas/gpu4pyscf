@@ -1099,6 +1099,25 @@ class SortedMole(Mole, SortedGTO):
             ij_tasks = [(i, j) for i in range(groups) for j in range(i+1)]
         else:
             ij_tasks = [(i, j) for i in range(groups) for j in range(groups)]
+        # Boolean indexing on the SYCL device synchronizes once per
+        # contraction group. Transfer a bounded mask once and return views
+        # into a single packed buffer, in exactly the same row-major order.
+        if (getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
+                0 < nbas <= 4096 and mask.dtype == np.bool_):
+            active = cp.asnumpy(mask)
+            chunks = []
+            for i, j in ij_tasks:
+                ish0, ish1 = l_ctr_offsets[i:i+2]
+                jsh0, jsh1 = l_ctr_offsets[j:j+2]
+                sub = active[ish0:ish1, jsh0:jsh1]
+                if hermi == 1 and i == j:
+                    sub = np.tril(sub)
+                row, col = np.nonzero(sub)
+                chunks.append(((row + ish0) * nbas + col + jsh0).astype(np.int32))
+            ends = np.cumsum([len(x) for x in chunks])
+            data = cp.asarray(np.concatenate(chunks))
+            bas_ij_cache = dict(zip(ij_tasks, cp.split(data, ends[:-1])))
+            return dict(self.iter_pair_by_contraction_group(bas_ij_cache))
         for i, j in ij_tasks:
             ish0, ish1 = l_ctr_offsets[i], l_ctr_offsets[i+1]
             jsh0, jsh1 = l_ctr_offsets[j], l_ctr_offsets[j+1]
@@ -1112,26 +1131,35 @@ class SortedMole(Mole, SortedGTO):
             bas_ij_cache[i,j] = t_ij[sub_mask]
         return dict(self.iter_pair_by_contraction_group(bas_ij_cache))
 
-    def aggregate_shl_pairs(self, bas_ij_cache=None, nsp_per_block=512):
+    def aggregate_shl_pairs(self, bas_ij_cache=None, nsp_per_block=512, *, packed=None):
         if bas_ij_cache is None:
             bas_ij_cache = self.generate_shl_pairs()
         bas_ij_idx = []
         shl_pair_offsets = []
+        # Block boundaries depend only on host-side counts. Transfer them
+        # together to avoid a queue submission per contraction group.
+        xp = np if getattr(cp, '__gpu4pyscf_cupy_facade__', False) else cp
+        if xp is np and isinstance(nsp_per_block, cp.ndarray):
+            nsp_per_block = nsp_per_block.get()
         sp0 = sp1 = 0
         for (i, j), bas_ij in bas_ij_cache.items():
-            bas_ij_idx.append(cp.asarray(bas_ij))
+            if packed is None:
+                bas_ij_idx.append(cp.asarray(bas_ij))
             sp0, sp1 = sp1, sp1 + len(bas_ij)
             if isinstance(nsp_per_block, (int, np.integer)):
                 batch_size = nsp_per_block
             else:
                 l = self.uniq_l_ctr[:,0]
                 batch_size = nsp_per_block[l[i], l[j]]
-            shl_pair_offsets.append(cp.arange(
+            shl_pair_offsets.append(xp.arange(
                 sp0, sp1, batch_size, dtype=np.int32))
-        bas_ij_idx = cp.asarray(cp.hstack(bas_ij_idx), dtype=np.uint32)
+        if packed is None:
+            packed = cp.asarray(cp.hstack(bas_ij_idx), dtype=np.uint32)
+        else:
+            assert len(packed) == sp1
         shl_pair_offsets.append(np.int32(sp1))
-        shl_pair_offsets = cp.asarray(cp.hstack(shl_pair_offsets), dtype=np.int32)
-        return bas_ij_idx, shl_pair_offsets
+        shl_pair_offsets = cp.asarray(xp.hstack(shl_pair_offsets), dtype=np.int32)
+        return packed, shl_pair_offsets
 
     def iter_pair_by_l(self, bas_ij_pairs):
         '''Iterate over the bas_ij pair in bas_ij_pairs based on the angular

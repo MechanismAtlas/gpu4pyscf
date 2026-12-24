@@ -23,6 +23,9 @@
 #include "gint/cuda_alloc.cuh"
 #include "nr_eval_gto.cuh"
 #include "contract_rho.cuh"
+#ifdef USE_SYCL
+#include "vv10_pairs.cuh"
+#endif
 
 #define NG_PER_BLOCK         128
 #define VV10_ROWS_PER_THREAD 4

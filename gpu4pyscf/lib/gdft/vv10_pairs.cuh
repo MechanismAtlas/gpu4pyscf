@@ -1,0 +1,178 @@
+// Licensed under the Apache License, Version 2.0.
+#pragma once
+
+// Each subgroup owns 64 rows and up to 1024 columns. Visit one triangle
+// of the blocks, evaluating both directions of each off-diagonal pair
+// from the same squared distance and denominator. On the diagonal, use
+// the full 64 x 64 square and discard the column contributions.
+namespace vv10_pairs {
+constexpr int lanes = 16, rows = 4 * lanes, columns = 1024;
+constexpr int subgroups = 4;
+
+struct Point {
+    double x, y, z, omega, kappa, weight;
+};
+
+struct Sum {
+    double u, w, e;
+    void add(const Sum &v) {
+        u += v.u;
+        w += v.w;
+        e += v.e;
+    }
+    Sum reduce(sycl::sub_group sg) const {
+        return {sycl::reduce_over_group(sg, u, sycl::plus<double>()),
+                sycl::reduce_over_group(sg, w, sycl::plus<double>()),
+                sycl::reduce_over_group(sg, e, sycl::plus<double>())};
+    }
+};
+
+struct Grid {
+    const double *xyz, *weight, *omega, *kappa;
+    int n;
+
+    Point read(int i) const {
+        if (i >= n)
+            return {0., 0., 0., 1., 1., 0.};
+        return {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2], omega[i], kappa[i], weight[i]};
+    }
+};
+
+// The denominator is g_i g_j (g_i + g_j). Factor the product of
+// four denominators as in the full VV10 kernel. Invalid tail entries
+// have zero quadrature weight and finite positive g.
+static inline Sum interact(const Point (&a)[4], Point b, Sum (&out)[4]) {
+    double rr[4], g[4], h[4], d[4], inv[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        double x = a[k].x - b.x, y = a[k].y - b.y, z = a[k].z - b.z;
+        rr[k] = x * x + y * y + z * z;
+        g[k] = a[k].omega * rr[k] + a[k].kappa;
+        h[k] = b.omega * rr[k] + b.kappa;
+        d[k] = g[k] * h[k] * (g[k] + h[k]);
+    }
+    double d01 = d[0] * d[1], d23 = d[2] * d[3], prod = d01 * d23;
+    if (prod > 1e-250 && prod < 1e250) {
+        double r = 1. / prod, r01 = r * d23, r23 = r * d01;
+        inv[0] = r01 * d[1];
+        inv[1] = r01 * d[0];
+        inv[2] = r23 * d[3];
+        inv[3] = r23 * d[2];
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            inv[k] = 1. / d[k];
+    }
+    Sum result = {};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        double s = g[k] + h[k], ei = b.weight * inv[k], ej = a[k].weight * inv[k];
+        double ui = ei * (s + g[k]) * h[k] * inv[k], uj = ej * (s + h[k]) * g[k] * inv[k];
+        out[k].add({ui, ui * rr[k], ei});
+        result.add({uj, uj * rr[k], ej});
+    }
+    return result;
+}
+
+static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid, Sum *work,
+                     int stripe) {
+    int n = grid.n;
+    int nr = (n + rows - 1) / rows, nc = (n + columns - 1) / columns;
+    Sum *by_col = work, *by_row = work + size_t(stripe) * n;
+    // Emit partial sums for one stripe at a time on the in-order queue.
+    // This bounds the workspace linearly in n and avoids global atomics.
+    for (int first = 0; first < nr; first += stripe) {
+        int height = std::min(nr - first, stripe);
+        int c0 = first * rows / columns, ng = height * (nc - c0);
+        int groups = (ng + subgroups - 1) / subgroups;
+        sycl::nd_range<1> range{sycl::range<1>(groups * subgroups * lanes),
+                                sycl::range<1>(subgroups * lanes)};
+        q.parallel_for(range, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int id = it.get_global_linear_id(), job = id / lanes, lane = id % lanes;
+            if (job >= ng)
+                return;
+            int row = job % height, col = c0 + job / height;
+            int i0 = (first + row) * rows, j0 = col * columns;
+            if (j0 + columns <= i0)
+                return;
+            auto sg = it.get_sub_group();
+            Point a[4];
+            Sum left[4] = {};
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                a[k] = grid.read(i0 + lane + k * lanes);
+            for (int start = sycl::max(i0, j0); start < sycl::min(n, j0 + columns);
+                 start += lanes) {
+                int j = start + lane;
+                Point b = grid.read(j);
+                Sum right = {};
+#pragma unroll 1
+                for (int l = 0; l < lanes; ++l) {
+                    Point other{sycl::select_from_group(sg, b.x, l),
+                                sycl::select_from_group(sg, b.y, l),
+                                sycl::select_from_group(sg, b.z, l),
+                                sycl::select_from_group(sg, b.omega, l),
+                                sycl::select_from_group(sg, b.kappa, l),
+                                sycl::select_from_group(sg, b.weight, l)};
+                    Sum x = interact(a, other, left).reduce(sg);
+                    if (lane == l)
+                        right = x;
+                }
+                if (j >= i0 + rows && j < n)
+                    by_col[size_t(row) * n + j] = right;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                by_row[(size_t(col) * stripe + row) * rows + lane + k * lanes] = left[k];
+        });
+        // Earlier rows contribute to a column. The row owning i and
+        // all later columns contribute to i in the second reduction.
+        q.parallel_for(sycl::range<1>(n - first * rows), [=](sycl::id<1> id) {
+            int i = first * rows + int(id[0]);
+            Sum sum = {};
+            int end = sycl::min(i / rows - first, height);
+            for (int row = 0; row < end; ++row)
+                sum.add(by_col[size_t(row) * n + i]);
+            u[i] = (first ? u[i] : 0.) + 1.5 * sum.u;
+            w[i] = (first ? w[i] : 0.) + 1.5 * sum.w;
+            e[i] = (first ? e[i] : 0.) - 1.5 * sum.e;
+        });
+        sycl::nd_range<1> reduce{sycl::range<1>(height * rows * lanes), sycl::range<1>(256)};
+        q.parallel_for(reduce, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int id = it.get_global_linear_id(), idx = id / lanes, lane = id % lanes;
+            int i = first * rows + idx;
+            if (i >= n)
+                return;
+            Sum sum = {};
+            for (int col = i / columns + lane; col < nc; col += lanes)
+                sum.add(by_row[size_t(col) * stripe * rows + idx]);
+            sum = sum.reduce(it.get_sub_group());
+            if (lane == 0) {
+                u[i] += 1.5 * sum.u;
+                w[i] += 1.5 * sum.w;
+                e[i] -= 1.5 * sum.e;
+            }
+        });
+    }
+}
+} // namespace vv10_pairs
+
+extern "C" size_t VXC_vv10_pair_workspace(int n) {
+    using namespace vv10_pairs;
+    return sizeof(Sum) * (size_t(n) + size_t(rows) * ((n + columns - 1) / columns));
+}
+
+extern "C" int VXC_vv10_pairs(double *u, double *w, double *e, const double *xyz, const double *rw,
+                              const double *omega, const double *kappa, int n, void *work,
+                              int stripe, cudaStream_t stream) {
+    if (n <= 0 || stripe <= 0)
+        return 1;
+    try {
+        vv10_pairs::evaluate(stream, u, w, e, {xyz, rw, omega, kappa, n},
+                             static_cast<vv10_pairs::Sum *>(work), stripe);
+    } catch (const sycl::exception &err) {
+        fprintf(stderr, "SYCL VV10 pair evaluation failed: %s\n", err.what());
+        return 2;
+    }
+    return 0;
+}
