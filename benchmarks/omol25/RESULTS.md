@@ -257,6 +257,72 @@ and parity, `3_GT` and `4_GT` for displaced geometries, and
 `5f_Gamma24P63`, `5g_Gamma24CF`, `5h_Gamma24Sust` and `5i_Gamma24Acc`
 for the benchmarks.
 
+## Third PVC checkpoint
+
+The third build uses FP64 exchange for small restricted calculations
+with automatic storage. It reuses occupied orbital projections for
+gradients and evaluates the spin-dependent functional on the device.
+On the counterfactual path, the first iterations can reuse a linear
+approximation to the native potential. The convergence test requires
+two full fine-grid updates after the last predicted step.
+
+A single cold enzyme calculation took **51.08 s**, including 38.90 s
+for SCF and 11.38 s for gradients. The second build was faster on this
+one-tile test. Twelve cold processes finished in **62.41 s**, or **692.2
+frames per node-hour** (3.18× the certified rate). The mean evaluation
+took 56.28 s. Eight tiles needed 12 cycles and four needed 13. These
+differences between builds are small relative to cycle-to-cycle variation.
+
+The sustained run finished **48 frames in 216.635 s**, or **797.66
+frames per node-hour**, 0.6% above the second build. The mean evaluator
+time was 52.86 s. All 48 passed, with 37 at 12 cycles and 11 at 13.
+The maximum differences were 0.00648 meV/atom, 2.317 meV/Å on QM atoms
+and 0.242 meV/Å on MM sites. This window includes cold evaluations and
+excludes interpreter startup.
+
+| Atoms | Workers per tile | Timed / checked | Wall, s | Per tile-h | Per node-h | Gain over certified |
+|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 28.09 | 3,844.8 | 46,138 | 4.27× |
+| 42 | 4 | 192 / 240 | 44.54 | 1,293.1 | 15,517 | 3.22× |
+| 63 | 2 | 96 / 120 | 74.75 | 385.3 | 4,623 | 2.30× |
+
+All 792 packed evaluations passed, including warmups. The worst errors
+were 0.00177 meV/atom and 1.404 meV/Å. There were no HBM allocation
+failures. The 21-atom rate increased by 7.4% over the second build.
+Both larger sizes were within 1% of their previous rates.
+
+All 12 native environments and 60 counterfactuals passed. The additional
+environments averaged **27.16 s** for SCF and both gradients (37.10 s
+maximum), down from 29.62 s. With setup, the mean was 27.22 s. The worst
+differences across the batch were 0.00679 meV/atom, 3.374 meV/Å on QM
+atoms and 0.405 meV/Å on MM sites.
+
+### Numerical checks for the third build
+
+A fresh build of all 14 libraries passed the 69 core tests, 62 additional
+tests, 10 small-system comparisons and 12 cold enzyme comparisons.
+The following are the maximum absolute errors across both requested
+storage types or across the 12 tiles.
+
+| System | Energy, meV/atom | Force, meV/Å |
+|---|---:|---:|
+| Acetate | 0.005260 | 0.8749 |
+| Iodomethane | 0.056868 | 2.3304 |
+| Hexaaquamagnesium | 0.008619 | 0.2819 |
+| Zinc complex | 0.017030 | 0.8748 |
+| High-spin hexaaquairon | 0.001793 | 0.0682 |
+| Enzyme | 0.006278 | 2.2272 |
+
+The original geometry and three displacements of each small molecule
+also passed in automatic, int16 and float32 storage modes (60/60).
+The maximum errors were 0.05687 meV/atom and 2.394 meV/Å.
+
+The third build, `2a07e8b6`, ran on PBS job 9257488. The source snapshot
+was `Frost25`, rebuilt as `CleanFrost25`. In the logs, append
+`gate`, `single`, `cert`, `P21`, `P42`, `P63`, `CF`, `Sust` and `Acc`
+to `022mja9z00fj1d807i{letter}_CleanFrost25` using letters a through i
+respectively. The only GPU4PySCF environment setting was backend selection.
+
 ## Comparison with stored OMol25 labels
 
 The initial comparison used 48 distinct records from a local validation

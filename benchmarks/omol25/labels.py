@@ -7,6 +7,7 @@ questions. Never replace a missing external label with a calculated one.
 
 import argparse
 from collections import defaultdict
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -49,8 +50,14 @@ def geometry(row):
     ne = sum(z) - q
     if ne < mult - 1 or (ne - mult + 1) % 2:
         raise ValueError('Inconsistent electron count and multiplicity')
-    return dict(id=row['id'], numbers=z, charge=q, multiplicity=mult,
-                positions_A=vectors(row['positions_A'], len(z)).tolist())
+    g = dict(id=row['id'], numbers=z, charge=q, multiplicity=mult,
+             positions_A=vectors(row['positions_A'], len(z)).tolist())
+    if 'unrestricted_singlet' in row:
+        flag = row['unrestricted_singlet']
+        if type(flag) is not bool or flag and mult != 1:
+            raise ValueError('unrestricted_singlet must be boolean and requires a singlet if true')
+        g['unrestricted_singlet'] = flag
+    return g
 
 
 def fingerprint(g):
@@ -86,23 +93,54 @@ def prepare(labels, output):
             emit(fp, g)
 
 
+@lru_cache(maxsize=118)
+def _atom_basis(symbol):
+    from pyscf import gto
+    return gto.basis.load('def2-tzvpd', symbol)
+
+
+@lru_cache(maxsize=118)
+def _atom_ecp(symbol):
+    from pyscf import gto
+    return gto.basis.load_ecp('def2-tzvpd', symbol)
+
+
+def molecule(g):
+    """Build a fresh molecule while reusing parsed atomic basis data."""
+    from pyscf import gto
+    from pyscf.data.elements import ELEMENTS
+
+    # Mirror the ordering used by Mole.build. Only Rb and heavier atoms
+    # use an ECP in this basis. Skip missing-ECP diagnostics for light atoms.
+    symbols = {ELEMENTS[z] for z in g['numbers']}
+    basis = {s: _atom_basis(s) for s in symbols}
+    ecp = {s: _atom_ecp(s) for s in symbols if gto.charge(s) >= 37}
+    return gto.M(atom=list(zip(g['numbers'], g['positions_A'])), unit='Angstrom',
+                 charge=g['charge'], spin=g['multiplicity'] - 1, verbose=0,
+                 basis=basis, ecp=ecp)
+
+
 def evaluate(g, fp64):
     from pyscf import gto
     from gpu4pyscf.dft.omol25 import evaluate_omol25
 
-    mol = gto.M(atom=list(zip(g['numbers'], g['positions_A'])), unit='Angstrom',
-                charge=g['charge'], spin=g['multiplicity'] - 1, verbose=0,
-                basis='def2-tzvpd', ecp='def2-tzvpd')
+    broken = g.get('unrestricted_singlet', False)
     if not fp64:
-        result = evaluate_omol25(mol)
+        result = evaluate_omol25(molecule(g), unrestricted_singlet=broken)
         return (result['converged'], result['cycles'], result['energy'],
                 result['grad_qm'])
 
     from gpu4pyscf.dft import rks, uks
     from gpu4pyscf.lib import cutensor
 
+    mol = gto.M(atom=list(zip(g['numbers'], g['positions_A'])), unit='Angstrom',
+                charge=g['charge'], spin=g['multiplicity'] - 1, verbose=0,
+                basis='def2-tzvpd', ecp='def2-tzvpd')
     cutensor.set_sycl_sgemm_mode(0)
-    ks = uks.UKS if mol.spin else rks.RKS
+    import cupy as cp
+
+    unrestricted = mol.spin != 0 or broken
+    ks = uks.UKS if unrestricted else rks.RKS
     mf = ks(mol, xc='wb97m-v').density_fit(auxbasis='def2-universal-jkfit')
     mf.with_df.cderi_dtype = mf.with_df.cderi_compute_dtype = np.float64
     mf.with_df.int3c2e_cutoff = 1.e-10
@@ -110,13 +148,30 @@ def evaluate(g, fp64):
     mf.grids.level, mf.nlcgrids.level = 3, 1
     mf.conv_tol, mf.conv_tol_grad = 1.e-9, 1.e-6
     mf.max_cycle = 85
+    if broken:
+        mf.max_cycle = 110
+        mf.diis_space = 12
+        diagonalize = mf.eig
+
+        def initial_eig(*args, **kwargs):
+            e, c = diagonalize(*args, **kwargs)
+            n = mol.nelec[1]
+            if not 0 < n < c.shape[2]:
+                raise ValueError('Singlet rotation requires occupied and virtual orbitals')
+            occupied, virtual = c[1, :, n-1:n+1].copy().T
+            a = math.radians(20)
+            c[1, :, n-1] = math.cos(a) * occupied + math.sin(a) * virtual
+            c[1, :, n] = math.cos(a) * virtual - math.sin(a) * occupied
+            mf.eig = diagonalize
+            return e, c
+
+        mf.eig = initial_eig
     energy = mf.kernel()
     if not mf.converged:
         return False, mf.cycles, None, None
-    import cupy as cp
 
     s = mf.get_ovlp()
-    for c in (mf.mo_coeff if mol.spin else (mf.mo_coeff,)):
+    for c in (mf.mo_coeff if unrestricted else (mf.mo_coeff,)):
         err = float(cp.linalg.norm(c.T @ s @ c - cp.eye(c.shape[1])))
         if not err < 1.e-6:
             raise RuntimeError('FP64 occupied and virtual orbitals are not orthonormal')
@@ -154,7 +209,7 @@ def predict(args):
 
 def values(g, prediction):
     if fingerprint(g) != prediction['geometry_sha256']:
-        raise ValueError(f"Geometry, order, charge or multiplicity changed for {g['id']}")
+        raise ValueError(f"Geometry, order, charge or spin state changed for {g['id']}")
     if type(prediction['converged']) is not bool:
         raise ValueError('Invalid convergence flag')
     if not prediction['converged']:

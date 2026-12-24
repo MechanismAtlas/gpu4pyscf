@@ -2,6 +2,7 @@
 """The offline checks run without a GPU runtime, PySCF, or dataset access."""
 
 import contextlib
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -28,6 +29,41 @@ class LabelAudit(unittest.TestCase):
                          method='default', converged=True, energy_Ha=-1.,
                          gradient_Ha_Bohr=[[-.1*self.b/self.h, 0., 0.], [.1*self.b/self.h, 0., 0.]])
         self.target.write_text(json.dumps(self.row) + '\n')
+
+    @unittest.skipUnless(importlib.util.find_spec('pyscf'), 'requires PySCF')
+    def test_atomic_basis_reuse(self):
+        import numpy as np
+        from pyscf import gto
+
+        for z in ([1, 1], [35, 53], [37, 17], [74, 6, 1, 1], [1, 1]):
+            coords = [[i, i * .1, 0.] for i in range(len(z))]
+            number = sum(z)
+            row = dict(numbers=z, charge=0, multiplicity=number % 2 + 1, positions_A=coords)
+            with contextlib.redirect_stderr(io.StringIO()):
+                full = gto.M(atom=list(zip(z, coords)), spin=number % 2, verbose=0,
+                             basis='def2-tzvpd', ecp='def2-tzvpd')
+            cached = labels.molecule(row)
+            self.assertEqual(cached.nelec, full.nelec)
+            self.assertEqual(cached._basis, full._basis)
+            self.assertEqual(cached._ecp, full._ecp)
+            for key in ('_atm', '_bas', '_ecpbas', '_env'):
+                np.testing.assert_array_equal(getattr(cached, key), getattr(full, key))
+
+    def test_singlet_identity(self):
+        row = dict(self.row, unrestricted_singlet=True)
+        self.target.write_text(json.dumps(row) + '\n')
+        labels.prepare(self.target, self.inputs)
+        g, = labels.records([self.inputs])
+        self.assertTrue(g['unrestricted_singlet'])
+        self.assertNotIn('energy_eV', g)
+        with self.assertRaises(ValueError):
+            labels.compare(row, self.pred, 'ase2014')
+        pred = dict(self.pred, geometry_sha256=labels.fingerprint(g))
+        self.assertTrue(labels.compare(row, pred, 'ase2014')['labels']['passed'])
+        for invalid in (dict(row, multiplicity=3), dict(row, unrestricted_singlet=1),
+                        dict(row, unrestricted_singlet='False')):
+            with self.assertRaises(ValueError):
+                labels.geometry(invalid)
 
     def test_sign_units_and_normalization(self):
         good = labels.compare(self.row, self.pred, 'ase2014')

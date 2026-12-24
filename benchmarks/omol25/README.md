@@ -143,6 +143,17 @@ an N-by-3 array of `forces_eV_A` in eV/Å. Use the original geometry, atom
 order and electronic state from the labeled frame. Use physical forces,
 which equal the negative gradient. Do not subtract atomic reference energies.
 
+Include the optional boolean `unrestricted_singlet` when the reference
+specifies how a singlet was prepared. Setting it to `true` selects UKS
+with equal spin populations and a 20° rotation of the beta HOMO and LUMO
+on the first SCF step. Both prediction paths use this input and its value
+is included in the geometry fingerprint. For ordinary singlets the default
+is RKS. The [OMol25 paper, section 2.7](https://arxiv.org/pdf/2505.08762#page=7)
+describes which metal and bond-breaking systems used UKS. Use the reference
+metadata when available. Neither multiplicity nor convergence identifies
+the electronic state uniquely. The evaluation API accepts the same keyword
+and preserves a caller-supplied initial density without rotating it.
+
 ```bash
 python "$bench/labels.py" prepare targets.jsonl geometries.jsonl
 # Only geometries.jsonl goes to the two independent prediction processes.
@@ -158,6 +169,43 @@ same `--parts N` and a distinct zero-based `--part I` and output path to
 each. Bind each process to a tile as in the examples above. Pass all trial
 shards together, then all control shards after `--control`. Keep each audit
 small enough for the results to fit in host memory.
+
+### Timing a mixed shard on a full node
+
+For a throughput run with independent geometries, give each Aurora node
+a separate prepared input file and a new output directory. Start a single
+parent process per node. Each child selects its PVC tile before importing
+the device runtime. The following example uses one worker per tile.
+
+```bash
+python "$bench/pool.py" geometries.jsonl node-run --tiles 12 --workers 1
+python "$bench/labels.py" score targets.jsonl node-run/predictions.jsonl --control control.jsonl
+```
+
+Measure the worker cap on the intended distribution. Additional processes
+can help with many small closed shells, and increase startup time and memory
+use. The available caps are 1, 2, 4 and 6. The scheduler also checks the
+atom, electron and basis counts against the packing fixtures. An open shell,
+an element past Ar or a record exceeding the largest fixture runs alone on
+its tile. These bounds cannot guarantee that an arbitrary molecule fits
+in memory.
+
+The parent orders each window of inputs by estimated cost within each
+packing group. A tile can move on as soon as its workers have released
+the preceding group's arrays. Each process keeps its runtime but computes
+a new SCF and gradient for every record. No worker reads target values.
+The default window is 4,096 records. The input reader also keeps a set
+of IDs for the whole shard to reject duplicates.
+
+Predictions are written in completion order with the input ID and geometry
+digest. `summary.json` gives rates for converged frames, measured both
+from the first evaluation through the last and including process setup
+and teardown. Only comparisons against reference data establish accuracy.
+Nonconvergence produces a complete output with a nonzero exit status.
+Treat a directory without a summary as incomplete. Keep the failed run
+for diagnosis and use a fresh directory for a retry.
+
+### Reading the comparison
 
 The reader checks the geometry digest and rejects duplicate, missing or
 unexpected IDs. Nonconvergence causes a nonzero exit and remains in the
