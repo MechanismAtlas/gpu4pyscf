@@ -8,7 +8,7 @@ The scheduler only uses elements, dimensions, charge and spin to order jobs.
 
 import argparse
 from collections import Counter, defaultdict
-from functools import lru_cache
+from functools import lru_cache, partial
 import gc
 from itertools import islice
 import json
@@ -33,17 +33,25 @@ def dimensions(z):
     return size('def2-tzvpd'), size('def2-universal-jkfit')
 
 
-def bucket(g, cap):
+def bucket(g, cap, grid_response=False):
     """Return the per-tile concurrency limit and an approximate sorting cost."""
     # Compare the main orbital, auxiliary and occupied-space dimensions
-    # with those of the certified packing fixtures. Reserve a whole tile
-    # for open shells, heavier elements and structures outside this range.
+    # with those of the certified packing fixtures. UKS retains both spin channels
+    # and response calculations can retain FP64 factors throughout SCF.
     z = g['numbers']
     nao, naux = map(sum, zip(*(dimensions(i) for i in z)))
     workers = 1
     unrestricted = g['multiplicity'] > 1 or g.get('unrestricted_singlet', False)
-    if not unrestricted and max(z) <= 18:
-        ne = sum(z) - g['charge']
+    ne = sum(z) - g['charge']
+    small = (len(z) <= 21 and nao <= 428 and naux <= 846 and max(z) <= 28
+             and ne + g['multiplicity'] - 1 <= 72)
+    if grid_response:
+        if small:
+            workers = min(2, cap)
+    elif unrestricted:
+        if small:
+            workers = min(3, cap)
+    elif max(z) <= 18:
         for copies, limit in ((1, 6), (2, 4), (3, 2)):
             if (len(z) <= 21 * copies and nao <= 428 * copies and
                     naux <= 846 * copies and ne <= 72 * copies):
@@ -53,7 +61,7 @@ def bucket(g, cap):
     return workers, weight
 
 
-def plan(rows, cap):
+def plan(rows, cap, grid_response=False):
     """Sort high-cost jobs first within each group, breaking ties by input order."""
     from labels import geometry
 
@@ -62,14 +70,14 @@ def plan(rows, cap):
         g = geometry(row)
         if g.keys() != row.keys():
             raise ValueError('Remove targets with labels.py prepare')
-        k, cost = bucket(g, cap)
+        k, cost = bucket(g, cap, grid_response)
         levels[k].append((cost, -idx, g))
     for queue in levels.values():
         queue.sort()
     return dict(sorted(levels.items()))
 
 
-def perform(pipe, tile, limit):
+def perform(pipe, tile, limit, grid_response=False):
     # Spawn imports only stdlib before pinning threads. Each process owns
     # one in-order queue for its entire lifetime.
     first = FIRST_CORE[tile]
@@ -96,14 +104,14 @@ def perform(pipe, tile, limit):
             pipe.send('released')
             continue
         begin = time.perf_counter()
-        result = prediction(g)
+        result = prediction(g, grid_response=grid_response)
         result.update(start=begin, end=time.perf_counter())
         pipe.send(result)
 
 
-def dispatch(windows, pipes, timeout):
+def dispatch(windows, pipes, timeout, *, grid_response=False):
     """Keep tiles busy across windows, draining each tile before a class change."""
-    from labels import values
+    from labels import method, values
     # Every active worker owns exactly one outstanding request. A tile
     # can advance independently once all its workers release their arrays.
     requests = {}
@@ -160,7 +168,7 @@ def dispatch(windows, pipes, timeout):
                 if not running[tile]:
                     advance(tile)
                 continue
-            if item['id'] != g['id'] or item['method'] != 'default':
+            if item['id'] != g['id'] or item['method'] != method(False, grid_response):
                 raise ValueError('Unexpected result')
             values(g, item)  # Check exact geometry identity and finite values.
             item.update(tile=tile, worker=rank, limit=k)
@@ -176,6 +184,9 @@ def dispatch(windows, pipes, timeout):
 def run(args, worker=perform):
     start = time.perf_counter()
     from labels import emit, records
+    grid_response = getattr(args, 'grid_response', False)
+    if grid_response:
+        worker = partial(worker, grid_response=True)
     rows = records([args.inputs])
     expected = 0
 
@@ -184,10 +195,10 @@ def run(args, worker=perform):
         while levels:
             expected += sum(map(len, levels.values()))
             yield levels
-            levels = plan(islice(rows, args.window), args.workers)
+            levels = plan(islice(rows, args.window), args.workers, grid_response)
 
     # Validate the first window before creating files or spawning workers.
-    batches = windows(plan(islice(rows, args.window), args.workers))
+    batches = windows(plan(islice(rows, args.window), args.workers, grid_response))
     args.output.mkdir()
     ctx = mp.get_context('spawn')
     limits = Counter()
@@ -211,7 +222,7 @@ def run(args, worker=perform):
                 if not p.poll(600) or p.recv() != 'ready':
                     raise RuntimeError('Worker startup failed')
         with (args.output / 'predictions.jsonl').open('x') as fp:
-            for item in dispatch(batches, pipes, 3600):
+            for item in dispatch(batches, pipes, 3600, grid_response=grid_response):
                 passed += int(item['converged'])
                 limits[item['limit']] += 1
                 first = min(first, item['start'])
@@ -257,8 +268,10 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('inputs', type=Path)
     p.add_argument('output', type=Path)
+    p.add_argument('--grid-response', action='store_true',
+                   help='Include motion of integration grids in analytical forces')
     p.add_argument('--tiles', type=int, choices=range(1, 13), default=12)
-    p.add_argument('--workers', type=int, choices=(1, 2, 4, 6), default=1,
+    p.add_argument('--workers', type=int, choices=(1, 2, 3, 4, 6), default=1,
                    help='Maximum concurrent processes per tile')
     p.add_argument('--window', type=int, default=4096,
                    help='Number of successive inputs to schedule together')

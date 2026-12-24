@@ -24,6 +24,8 @@ UNITS = {
     'ase2014': (27.211386024367243, 0.5291772105638411),
     'cert': (27.211386245988, 0.529177210903),
 }
+ENERGY_LIMIT = 0.15  # meV per atom
+FORCE_LIMIT = 5.0    # meV per angstrom
 
 
 def scalar(x):
@@ -120,13 +122,20 @@ def molecule(g):
                  basis=basis, ecp=ecp)
 
 
-def evaluate(g, fp64):
+def method(fp64, grid_response):
+    if grid_response:
+        return 'fp64-grid' if fp64 else 'grid'
+    return 'fp64' if fp64 else 'default'
+
+
+def evaluate(g, fp64, grid_response=False):
     from pyscf import gto
     from gpu4pyscf.dft.omol25 import evaluate_omol25
 
     broken = g.get('unrestricted_singlet', False)
     if not fp64:
-        result = evaluate_omol25(molecule(g), unrestricted_singlet=broken)
+        result = evaluate_omol25(molecule(g), unrestricted_singlet=broken,
+                                 grid_response=grid_response)
         return (result['converged'], result['cycles'], result['energy'],
                 result['grad_qm'])
 
@@ -176,19 +185,19 @@ def evaluate(g, fp64):
         if not err < 1.e-6:
             raise RuntimeError('FP64 occupied and virtual orbitals are not orthonormal')
     grad = mf.nuc_grad_method()
-    grad.auxbasis_response, grad.grid_response = True, False
+    grad.auxbasis_response, grad.grid_response = True, grid_response
     return True, mf.cycles, energy, grad.kernel()
 
 
-def prediction(row, fp64=False):
+def prediction(row, fp64=False, grid_response=False):
     g = geometry(row)
     if set(g) != set(row):
         raise ValueError('Run prepare to remove target data before prediction')
     t = time.perf_counter()
-    ok, cycles, energy, grad = evaluate(g, fp64)
+    ok, cycles, energy, grad = evaluate(g, fp64, grid_response)
     out = dict(id=g['id'], geometry_sha256=fingerprint(g), converged=bool(ok),
                cycles=int(cycles), seconds=time.perf_counter() - t,
-               method='fp64' if fp64 else 'default')
+               method=method(fp64, grid_response))
     if ok:
         out.update(energy_Ha=scalar(float(energy)),
                    gradient_Ha_Bohr=vectors(grad, len(g['numbers'])).tolist())
@@ -201,7 +210,7 @@ def predict(args):
         for idx, row in enumerate(records([args.inputs])):
             if idx % args.parts != args.part:
                 continue
-            out = prediction(row, args.fp64)
+            out = prediction(row, args.fp64, getattr(args, 'grid_response', False))
             failed += int(not out['converged'])
             emit(fp, out)
     return failed
@@ -222,7 +231,21 @@ def errors(de, df, n):
     de = de * 1000. / n
     df = float(np.max(np.abs(df))) * 1000.
     return dict(signed_energy_meV_atom=de, max_force_meV_A=df,
-                passed=abs(de) < .15 and df < 5.)
+                passed=abs(de) < ENERGY_LIMIT and df < FORCE_LIMIT)
+
+
+def disjoint_limits(reference_errors, units):
+    """Identify disjoint open intervals around the two reference values.
+
+    Express both half-widths in the published label units. If a pair of
+    intervals touches at one endpoint the strict inequalities still fail.
+    A force conflict on a single Cartesian component suffices.
+    """
+    h, b = UNITS[units]
+    hc, bc = UNITS['cert']
+    return dict(
+        energy=abs(reference_errors['signed_energy_meV_atom']) >= ENERGY_LIMIT * (1 + h / hc),
+        force=reference_errors['max_force_meV_A'] >= FORCE_LIMIT * (1 + (h / b) / (hc / bc)))
 
 
 class Diagnostics:
@@ -288,6 +311,8 @@ def compare(target, prediction, units, control=None, diagnostics=None):
     if control is not None:
         result['fp64_converged'] = ref is not None
         add('fp64_labels', external(ref))
+        if ref is not None:
+            result['fp64_labels']['disjoint_limits'] = disjoint_limits(result['fp64_labels'], units)
         # Use the certification constants for the internal numerical gate.
         hc, bc = UNITS['cert']
         delta = None
@@ -306,6 +331,12 @@ def summary(rows, field):
         result.update(median_abs_energy_meV_atom=statistics.median(e),
                       max_abs_energy_meV_atom=max(e),
                       median_max_force_meV_A=statistics.median(f), max_force_meV_A=max(f))
+        if field == 'fp64_labels':
+            conflicts = [x['disjoint_limits'] for x in vals]
+            result['disjoint_limits'] = dict(
+                energy=sum(x['energy'] for x in conflicts),
+                force=sum(x['force'] for x in conflicts),
+                either=sum(x['energy'] or x['force'] for x in conflicts))
     return result
 
 
@@ -313,13 +344,15 @@ def score(args):
     pred = {r['id']: r for r in records(args.predictions)}
     ref = {r['id']: r for r in records(args.control)} if args.control else {}
     rows = []
+    grid_response = getattr(args, 'grid_response', False)
     diagnostics = defaultdict(Diagnostics)
     for target in records([args.labels]):
         key = target['id']
         if key not in pred or (args.control and key not in ref):
             raise ValueError(f'Missing prediction or control for {key}')
         trial, base = pred.pop(key), ref.pop(key, None)
-        if trial['method'] != 'default' or (base and base['method'] != 'fp64'):
+        if (trial['method'] != method(False, grid_response) or
+                (base and base['method'] != method(True, grid_response))):
             raise ValueError(f'Unexpected method for {key}')
         rows.append(compare(target, trial, args.units, base, diagnostics))
     if pred or ref:
@@ -332,7 +365,7 @@ def score(args):
     stats = {name: summary(rows, name) for name in fields}
     for name, info in diagnostics.items():
         stats[name]['diagnostics'] = info.report()
-    print(json.dumps(dict(external_units=args.units, **stats), indent=2, allow_nan=False))
+    print(json.dumps(dict(external_units=args.units, method=method(False, grid_response), **stats), indent=2, allow_nan=False))
     return any(group['passed'] != len(rows) for group in stats.values())
 
 
@@ -345,12 +378,16 @@ def main():
     p = cmds.add_parser('predict')
     p.add_argument('inputs', type=Path)
     p.add_argument('output', type=Path)
+    p.add_argument('--grid-response', action='store_true',
+                   help='Include motion of integration grids in analytical forces')
     p.add_argument('--fp64', action='store_true')
     p.add_argument('--parts', type=int, default=1)
     p.add_argument('--part', type=int, default=0)
     p = cmds.add_parser('score')
     p.add_argument('labels', type=Path)
     p.add_argument('predictions', type=Path, nargs='+')
+    p.add_argument('--grid-response', action='store_true',
+                   help='Include motion of integration grids in analytical forces')
     p.add_argument('--control', type=Path, nargs='+')
     p.add_argument('--units', choices=UNITS, default='ase2014')
     p.add_argument('--details', type=Path)

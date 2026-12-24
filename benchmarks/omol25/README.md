@@ -170,6 +170,16 @@ each. Bind each process to a tile as in the examples above. Pass all trial
 shards together, then all control shards after `--control`. Keep each audit
 small enough for the results to fit in host memory.
 
+When a control is present, inspect `fp64_labels.disjoint_limits`. It
+counts structures where the open tolerance intervals around the FP64
+and published references do not overlap for energy, at least one force
+component, or either quantity. The calculation converts the numerical
+tolerance into the same units as the external comparison. For example,
+if both use the same constants, a gap of 0.30 meV/atom rules out satisfying
+both strict 0.15 meV/atom bounds. The count uses all converged controls,
+including those whose trial failed. A zero count does not establish
+agreement. Check the actual errors, convergence and pass counts separately.
+
 ### Timing a mixed shard on a full node
 
 For a throughput run with independent geometries, give each Aurora node
@@ -183,12 +193,21 @@ python "$bench/labels.py" score targets.jsonl node-run/predictions.jsonl --contr
 ```
 
 Measure the worker cap on the intended distribution. Additional processes
-can help with many small closed shells, and increase startup time and memory
-use. The available caps are 1, 2, 4 and 6. The scheduler also checks the
-atom, electron and basis counts against the packing fixtures. An open shell,
-an element past Ar or a record exceeding the largest fixture runs alone on
-its tile. These bounds cannot guarantee that an arbitrary molecule fits
-in memory.
+can help with many small molecules and increase startup time and memory
+use. The available caps are 1, 2, 3, 4 and 6. The scheduler limits the
+number of concurrent calculations per tile using the input dimensions.
+
+* For fixed-grid restricted calculations through Ar the limits are 6,
+  4 and 2 for molecules within the 21, 42 and 63 atom fixture dimensions,
+  respectively. Each limit also checks the orbital, auxiliary and
+  electron counts.
+* For fixed-grid unrestricted calculations the limit is 3 for small
+  molecules. With `--grid-response` the limit is 2 for small molecules
+  of either spin treatment. Both rules require at most 21 atoms, 428
+  spherical orbital functions, 846 auxiliary functions, atomic numbers
+  through Ni and at most 36 occupied orbitals per spin.
+* Other records run alone on their tile. These bounds cannot guarantee
+  that an arbitrary molecule fits in memory.
 
 The parent orders each window of inputs by estimated cost within each
 packing group. After assigning the last record, the parent can load
@@ -296,6 +315,30 @@ The command exits with a failure status if either field is false. Use
 `labels.py predict --fp64`. This scores the same diagnostics on the
 control. The engine certification and comparisons to independent FP64
 controls remain separate requirements.
+
+### Testing analytical grid response
+
+The default gradient holds the numerical quadrature fixed, as in the
+six-system certification. A finite difference that rebuilds grids at
+each displacement also differentiates the moving quadrature. To test
+that derivative on molecules, pass `grid_response=True` to
+`evaluate_omol25` or use the following commands on the same probes.
+Keep response and fixed-grid controls in separate files.
+
+```bash
+python pool.py probes.jsonl moving-run --tiles 12 --workers 1 --grid-response
+python gate0.py score targets.jsonl moving-run/predictions.jsonl --grid-response --details moving.jsonl
+```
+
+For independent controls add `--grid-response` to both
+`labels.py predict --fp64` and `gate0.py score --fp64`. For comparisons at
+the original geometries use `labels.py score --grid-response` with a
+matching control. The scoring commands check the method tags. On SYCL,
+automatic settings below 2048 orbital functions use FP64 integral
+storage and tighter convergence thresholds for response calculations.
+Allow more memory and time than for the default benchmark. The response
+check measures consistency with the calculated energy. It cannot establish
+agreement with external energy labels.
 
 Run the offline checks with
 `python -m unittest discover -s benchmarks/omol25 -p 'test_*.py'` from

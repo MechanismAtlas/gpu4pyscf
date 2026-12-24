@@ -609,3 +609,215 @@ from 154.80 to 14.80 meV/Å. All six still exceeded the absolute energy
 limit. This was a diagnostic only. The installed libraries and production
 basis settings were unchanged. The log is `022mja9z00fj1d807jz5_Ba`
 on PBS 9257488.
+
+### Independent controls for the twenty structures
+
+We ran tight, full-grid FP64 controls from the geometry file above. The
+ordinary initial guess converged for 18 records. Two Ag doublets hit the
+85-cycle limit. Four additional FP64 starts per Ag geometry used up to
+165 cycles, with three MINAO variants and one atomic start. We kept the
+lowest-energy converged control per structure, without using the published
+energies for selection. The atomic starts converged in 38 and 37 cycles,
+respectively. Five of the eight retries failed to converge. One MINAO variant
+converged to a higher state. The 18 original successes were unchanged.
+
+| Comparison, 20 records | Passed | Max energy difference, meV/atom | Max force difference, meV/Å |
+|---|---:|---:|---:|
+| Fourth build vs fixed-grid FP64 | 20 | 0.00574 | 2.081 |
+| Fixed-grid FP64 vs published | 0 | 1.376 | 36.550 |
+| Experimental grid response vs moving-grid FP64 | 20 | 0.00584 | 0.303 |
+| Moving-grid FP64 vs published | 0 | 1.376 | 38.291 |
+
+The FP64 energy exceeded the published value on every structure by
+0.327 to 1.375 meV/atom. This exceeds the sum of two 0.15 meV/atom
+tolerances even after accounting for the different unit conversions.
+On these records one raw energy cannot satisfy that absolute limit
+against both sources. Adjusting floating-point precision alone cannot
+close the gap while preserving numerical parity.
+
+An independent CPU PySCF 2.14.0 calculation used the same functional,
+orbital and auxiliary basis definitions, grid levels and spin on two
+singlets and a Ni quartet. In fixed-grid mode the fourth build agreed
+with CPU within 0.00124 meV/atom and 0.869 meV/Å. The CPU energies
+differed from the published labels by 0.740, 0.515 and 0.540 meV/atom,
+respectively. All three CPU controls used live VV10, an energy tolerance
+of 1e-11 Ha and an orbital-gradient tolerance of 2e-7.
+
+The independent GPU logs on PBS 9258115 use the prefix
+`022mja9z00fj1d807` and suffixes `ld0_New20FP`, `ld1_MovFP` and
+`le0_Silver`. The alternate starts used the same converged orbitals to
+compute both force conventions.
+
+### Response of the numerical grids
+
+The integration points move with their parent atoms. The analytical
+response also includes derivatives of Becke partition weights and of
+the distances in the nonlocal VV10 energy. The molecular SYCL path for
+`grid_response=True` computes these contributions on the tile. For
+the probes below the automatic settings store the fitting factors in
+FP64, refresh VV10 in the final SCF iterations and rebuild the final
+Coulomb potential from the full density. The fixed-grid option remains
+the default for comparison with the certification references.
+
+On PBS 9258115 all 120 calculations for the twenty structures converged.
+The two centers of each probe agreed within 1.82e-12 Ha. The twenty
+center calculations also passed against independent response controls,
+with maximum errors of 0.00584 meV/atom and 0.303 meV/Å. This used no
+adjustment to the energies or forces. The following comparisons use
+published labels for energy and force errors and independent displaced
+calculations for the derivative error.
+
+| Metric | Measured | Limit | Outcome |
+|---|---:|---:|---|
+| Relative energy MAE over 10 pairs, meV/atom | 0.06390 | < 0.15 | Pass |
+| Maximum relative energy error, meV/atom | 0.14579 | < 0.5 | Pass |
+| Force MAE over 1,350 components, meV/Å | 1.839 | < 5 | Pass |
+| Force p99, meV/Å | 9.452 | < 15 | Pass |
+| Worst sampled derivative error across 20 records, Ha/Bohr | 2.130e-6 | < 1e-5 | Pass |
+| Maximum absolute energy error, meV/atom | 1.381 | < 0.15 | Fail |
+| Maximum force component error, meV/Å | 38.309 | < 5 | Fail |
+
+The relative, statistical and directional checks passed as a group.
+All 20 absolute energy comparisons failed. One direction per geometry
+leaves the remaining force directions untested. An additional twelve
+tile run on just the 20 centers gave the same numerical pass counts in
+110.65 s including startup. The run used two workers per tile on 12
+small inputs and one on the other eight. Logs used the prefix above
+and suffixes `lfo_Bresp` and `lfp_Br20`.
+
+### Compatibility of the two sets of tolerances
+
+We assembled four panels with distinct geometries, including the 20
+structures above. The other three panels used stored validation records,
+with 48 and 96 selected by stratum and 342 for pairwise comparisons.
+This is a diagnostic sample. Its chemical composition and state
+distribution do not estimate those of the complete OMol25 dataset.
+The comparison uses the original unperturbed geometries, raw energies,
+physical forces and the spin treatment specified for each input. The
+test shard was left out.
+
+We compared the fixed-grid FP64 controls themselves with the stored
+labels, including every converged control. For each pair of references
+we also counted how often a single energy or force component could
+satisfy both sets of strict bounds. A gap at least as large as the
+sum of the two tolerances makes that impossible. The audit uses the
+corresponding unit conversions on both sides. This check depends only
+on the references, independent of the optimized solver.
+
+| Panel | Converged controls | Passed both absolute tests | Disjoint energy intervals | Disjoint force intervals | Either conflict |
+|---|---:|---:|---:|---:|---:|
+| First stratified panel | 48 / 48 | 0 | 40 | 13 | 42 |
+| Second stratified panel | 92 / 96 | 0 | 85 | 15 | 86 |
+| Pairwise panel | 340 / 342 | 0 | 292 | 8 | 293 |
+| Twenty structures | 20 / 20 | 0 | 20 | 4 | 20 |
+| Total | 500 / 506 | 0 | 437 | 40 | 441 |
+
+The median absolute FP64 differences were 0.4170 meV/atom for energy
+and 4.939 meV/Å for the largest force component on each molecule.
+The other six controls did not converge. The distribution includes
+large outliers, particularly among open shells. A different stationary
+point can lead to very different forces. Matching a reference also
+requires matching the electronic state.
+
+For example, a subset of 137 small unrestricted inputs from the first
+stratified and pairwise panels converged with analytical grid response.
+The end-to-end rate was 8,964 structures per node-hour with two workers
+per tile. The maximum component discrepancy exceeded 15 meV/Å on three
+doublets. The two most severe discrepancies exceeded 2,400 meV/Å,
+also seen in the independent fixed-grid controls. These inputs are
+included in the counts above. The additional timing log is
+`022mja9z00fj1d807li0_BrUKS`.
+
+**The six-system certification establishes accuracy against the
+corresponding engine references. It cannot certify that raw output
+can be combined with published OMol25 labels at the same tolerances.**
+
+## Fifth PVC checkpoint
+
+In `e11e1fe0` the VV10 kernel normalizes the product of four denominators
+by a power of two before
+forming an initial reciprocal. Two FP64 Newton steps use fused multiply
+and add operations to refine the result. The kernel retains a division
+fallback for extreme products. The analytical grid response described
+above is a separate, explicitly requested derivative convention.
+
+| Enzyme measurement | Certified baseline | Fourth build | Fifth build |
+|---|---:|---:|---:|
+| One tile, cold, s | 159.40 | 52.24 | 47.82 |
+| Twelve cold processes, wall, s | 198.22 | 63.38 | 60.55 |
+| Twelve cold processes, mean evaluation, s | 173.91 | 54.46 | 53.86 |
+| Cold wall rate, frames per node-hour | 217.9 | 681.6 | 713.5 |
+| Sustained wall rate, frames per node-hour | — | 827.9 | 837.4 |
+
+The single-tile calculation took 12 cycles, including 36.31 s in SCF
+and 10.72 s in the two gradients. Ten cold workers needed 12 cycles and
+two needed 13. The slowest took 56.53 s. Cold wall time includes process
+startup. The single-tile speedup over the certified baseline was 3.33×,
+and the cold node speedup was 3.27×. The cold times vary with convergence.
+Separate synchronized profiles measured 3.83 s in VV10 compared with
+3.93 s in the fourth build, while total profile time was 53.93 s versus
+53.83 s. The measured change in VV10 accounts for only a small fraction
+of the difference between cold runs.
+
+The sustained run completed **48/48 evaluations in 206.352 s**. The mean
+evaluation took 50.87 s. There were 37 evaluations with 12 cycles and 11
+with 13. The timing started at the first cold evaluation and excluded
+interpreter startup. The sustained rate was 1.15% above the fourth build.
+Maximum differences were 0.006981 meV/atom, 2.4376 meV/Å for QM forces
+and 0.2506 meV/Å for MM forces.
+
+| Atoms | Workers per tile | Timed / total | Timed wall, s | Frames per tile-hour | Frames per node-hour | Speedup over baseline |
+|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 28.38 | 3,804.8 | 45,658 | 4.22× |
+| 42 | 4 | 192 / 240 | 44.16 | 1,304.4 | 15,653 | 3.25× |
+| 63 | 2 | 96 / 120 | 70.88 | 406.3 | 4,876 | 2.43× |
+
+All 792 packed evaluations passed including warmups. No HBM allocation
+failed. The largest differences were 0.00177 meV/atom and 1.390 meV/Å.
+The 21- and 42-atom rates were 0.91% and 0.29% below the previous
+build. The 63-atom rate changed by less than 0.03%. These are repeated,
+independent fixture evaluations.
+
+The 12 native environments and 60 fixed-geometry counterfactuals all
+passed. The incremental SCF and gradient time averaged **26.44 s**,
+ranging from 18.12 to 35.66 s. With setup included the average was
+26.50 s. Maximum energy, QM and MM force errors were 0.00713 meV/atom,
+3.192 meV/Å and 0.404 meV/Å.
+
+### Numerical checks for the fifth build
+
+All 14 libraries were rebuilt on PBS 9258115. All 69 core tests,
+68 additional tests and six subtests passed. Both storage modes
+passed the five-system checks (10/10), and all cold enzyme workers
+passed (12/12). The table gives the largest absolute differences from
+the fixed-grid FP64 controls.
+
+| System | Energy, meV/atom | Force, meV/Å |
+|---|---:|---:|
+| Acetate | 0.005261 | 0.8581 |
+| Iodomethane | 0.056868 | 2.3246 |
+| Hexaaquamagnesium | 0.008619 | 0.2431 |
+| Zinc complex | 0.017030 | 0.8839 |
+| High-spin hexaaquairon | 0.001793 | 0.0683 |
+| Enzyme | 0.006956 | 2.2612 |
+
+All 60 additional comparisons against stored FP64 results passed in
+automatic, int16 and float32 storage across four geometries per system.
+The largest differences were 0.056868 meV/atom and 2.4132 meV/Å.
+
+The analytical response also passed separate derivative kernel checks
+on 120 semilocal cases and 108 VV10 cases. Across the original five
+molecules and three displacements each, all 20 response calculations
+agreed with moving-grid controls within 0.00173 meV/atom and
+0.080 meV/Å. Changing conventions moved some force components by more
+than 5 meV/Å. Controls and predictions must use the same convention.
+
+The code snapshot was `Brook26` with libraries from `CleanRiver26`.
+The only GPU4PySCF environment setting selected SYCL. Logs use prefix
+`022mja9z00fj1d807l`. Append `fa_Brook26gate`, `fc_Brook26cert` or
+`fj_Brook26Prot` for the main checks, cold node or profiles. The
+single-tile, three packing, counterfactual, sustained, displacement
+and small profile logs use `j{letter}_Brook26` with letters b, d, e,
+f, g, h, i and k and suffixes `single`, `P21`, `P42`, `P63`, `CF`,
+`Sust`, `Acc` and `Gas`. The response check logs end in `fm_GMM`
+and `fn_Mcheck`.

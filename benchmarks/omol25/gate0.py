@@ -87,7 +87,9 @@ def check_derivatives(g, values, cartesian):
                 passed=count == total and worst is not None and worst < 1.e-5)
 
 
-def score(targets, predictions, cartesian=False, fp64=False, units='ase2014'):
+def score(targets, predictions, cartesian=False, fp64=False, units='ase2014',
+          grid_response=False):
+    method = labels.method(fp64, grid_response)
     pred = {r['id']: r for r in labels.records(predictions)}
     diagnostics = defaultdict(labels.Diagnostics)
     rows, checks = [], []
@@ -97,7 +99,7 @@ def score(targets, predictions, cartesian=False, fp64=False, units='ase2014'):
         for probe in probes(g, cartesian):
             key = probe['id']
             p = pred.pop(key, None)
-            if p is None or p['method'] != ('fp64' if fp64 else 'default'):
+            if p is None or p['method'] != method:
                 raise ValueError(f'Missing prediction or wrong method for {key}')
             values.append(labels.values(probe, p))
             if probe is g:
@@ -115,7 +117,7 @@ def score(targets, predictions, cartesian=False, fp64=False, units='ase2014'):
              and metrics['force_p99_meV_A'] < 15.)
     derivatives = all(row['passed'] for row in checks)
     absolute = stats['passed'] == stats['total']
-    result = dict(method='fp64' if fp64 else 'default', external_units=units,
+    result = dict(method=method, external_units=units,
                   step_Bohr=STEP, directions='cartesian' if cartesian else 'sampled',
                   absolute=stats, diagnostics=metrics,
                   derivatives_tested=sum(c['tested'] for c in checks),
@@ -139,6 +141,8 @@ def main():
     p.add_argument('targets', type=Path)
     p.add_argument('predictions', type=Path, nargs='+')
     p.add_argument('--cartesian', action='store_true')
+    p.add_argument('--grid-response', action='store_true',
+                   help='Include motion of integration grids in analytical forces')
     p.add_argument('--fp64', action='store_true')
     p.add_argument('--units', choices=labels.UNITS, default='ase2014')
     p.add_argument('--details', type=Path)
@@ -146,7 +150,8 @@ def main():
     if args.command == 'prepare':
         prepare(args.inputs, args.output, args.cartesian)
         return 0
-    result, checks = score(args.targets, args.predictions, args.cartesian, args.fp64, args.units)
+    result, checks = score(args.targets, args.predictions, args.cartesian, args.fp64,
+                           args.units, args.grid_response)
     if args.details:
         with args.details.open('x') as fp:
             for row in checks:

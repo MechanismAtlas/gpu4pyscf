@@ -58,6 +58,19 @@ class Gate(unittest.TestCase):
         write(self.pred, reversed(predictions))
         return gate0.score(self.target, [self.pred], cartesian)
 
+    def test_force_convention(self):
+        p = self.simulate()
+        for fp64, name in ((False, 'grid'), (True, 'fp64-grid')):
+            write(self.pred, [dict(x, method=name) for x in p])
+            with self.assertRaises(ValueError):
+                gate0.score(self.target, [self.pred], fp64=fp64)
+            s, _ = gate0.score(self.target, [self.pred], fp64=fp64, grid_response=True)
+            self.assertTrue(s['gate0_pass'] and s['absolute_pass'])
+            self.assertEqual(s['method'], name)
+        write(self.pred, p)
+        with self.assertRaises(ValueError):
+            gate0.score(self.target, [self.pred], grid_response=True)
+
     def test_component_check(self):
         p = self.simulate(True)
         self.assertEqual(len(p), 52)

@@ -61,8 +61,14 @@ class Dispatch(unittest.TestCase):
         for n, limit in ((21, 6), (22, 4), (42, 4), (43, 2), (63, 2), (64, 1)):
             self.assertEqual(pool.bucket(record(0, n), 6)[0], limit)
             self.assertLessEqual(pool.bucket(record(0, n), 2)[0], 2)
-        self.assertEqual(pool.bucket(record(1, spin=3), 6)[0], 1)
-        self.assertEqual(pool.bucket(dict(record(1), unrestricted_singlet=True), 6)[0], 1)
+        self.assertEqual(pool.bucket(record(1, spin=3), 6)[0], 3)
+        self.assertEqual(pool.bucket(dict(record(1), unrestricted_singlet=True), 6)[0], 3)
+        self.assertEqual(pool.bucket(record(1, count=22, spin=3), 6)[0], 1)
+        self.assertEqual(pool.bucket(record(1, count=12, element=6, spin=3), 6)[0], 1)
+        self.assertEqual(pool.bucket(record(1, count=12, element=6), 6, True)[0], 2)
+        self.assertEqual(pool.bucket(record(1, count=22), 6, True)[0], 1)
+        self.assertEqual(pool.bucket(record(1, element=29, spin=3), 6)[0], 1)
+        self.assertEqual(pool.bucket(record(1, spin=3), 1)[0], 1)
         self.assertEqual(pool.bucket(record(2, element=26), 6)[0], 1)
         self.assertEqual(pool.bucket(record(3, count=12, element=8), 6)[0], 4)
         with patch.object(pool, 'dimensions', return_value=(22, 40)):

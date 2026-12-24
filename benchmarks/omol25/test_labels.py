@@ -82,6 +82,29 @@ class LabelAudit(unittest.TestCase):
         self.assertFalse(labels.errors(-.00015, 0., 1)['passed'])
         self.assertFalse(labels.errors(0., .005, 1)['passed'])
 
+    def test_disjoint_intervals(self):
+        def check(e, f, units='cert'):
+            ref = dict(signed_energy_meV_atom=e, max_force_meV_A=f)
+            return labels.disjoint_limits(ref, units)
+
+        self.assertEqual(check(-.3, 10.), dict(energy=True, force=True))
+        self.assertEqual(check(.299, 9.9), dict(energy=False, force=False))
+        # The tiny difference between editions matters at the boundary.
+        self.assertEqual(check(.3 - 5e-10, 10 - 2e-8), dict(energy=False, force=False))
+        self.assertEqual(check(.3 - 5e-10, 10 - 2e-8, 'ase2014'),
+                         dict(energy=True, force=True))
+
+    def test_conflicts_use_only_converged_references(self):
+        failed = dict(self.pred, converged=False)
+        shifted = dict(self.row, energy_eV=self.row['energy_eV'] + .001)
+        both = dict(shifted, forces_eV_A=[[0., 0., 0.]] * 2)
+        rows = [labels.compare(y, failed, 'ase2014', r) for y, r in
+                [(self.row, self.pred), (shifted, self.pred), (both, self.pred), (both, failed)]]
+        summary = labels.summary(rows, 'fp64_labels')
+        self.assertEqual(summary['compared'], 3)
+        self.assertEqual(summary['disjoint_limits'], dict(energy=2, force=1, either=2))
+        self.assertTrue(all(x['numerical'] is None for x in rows))
+
     def test_relative_energy_and_force_diagnostics(self):
         d = labels.Diagnostics()
         g = dict(numbers=[1, 3], charge=0, multiplicity=1)
@@ -141,7 +164,7 @@ class LabelAudit(unittest.TestCase):
             values = (part == 0, 12, -1., self.pred['gradient_Ha_Bohr'])
             with mock.patch.object(labels, 'evaluate', return_value=values) as call:
                 self.assertEqual(labels.predict(args), part)
-                call.assert_called_once_with(inputs[part], False)
+                call.assert_called_once_with(inputs[part], False, False)
             parts.append(out)
         args = SimpleNamespace(labels=self.target, predictions=parts[::-1],
                                control=None, details=None, units='ase2014')
