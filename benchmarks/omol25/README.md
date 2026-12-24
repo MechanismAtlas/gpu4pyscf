@@ -126,3 +126,62 @@ ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 python -m pytest -q \
 For release validation also run the external five-system parity suite in
 both storage modes and the 12-tile independent cold-start enzyme test.
 Inspect every result against the cutoffs, including runs with zero exit status.
+
+## Agreement with published OMol25 labels
+
+The numerical tests above compare against a PySCF density-fitting calculation.
+For a dataset extension, also test against stored ORCA labels. The
+[FAIR-Chem recipe](https://github.com/facebookresearch/fairchem/blob/main/packages/fairchem-data/fairchem-data-omol/src/fairchem/data/omol/orca/calc.py)
+uses RIJCOSX, def2/J and DEFGRID3. It also uses unrestricted broken-symmetry
+starts for selected singlets. A common functional and orbital basis alone
+do not establish agreement across these implementations.
+
+Prepare one JSON object per line from a held-out sample. Each record needs a
+unique string `id`, an array of atomic `numbers`, an N-by-3 array of nuclear
+`positions_A` in Å, integer `charge` and `multiplicity`, total `energy_eV` and
+an N-by-3 array of `forces_eV_A` in eV/Å. Use the original geometry, atom
+order and electronic state from the labeled frame. Use physical forces,
+which equal the negative gradient. Do not subtract atomic reference energies.
+
+```bash
+python "$bench/labels.py" prepare targets.jsonl geometries.jsonl
+# Only geometries.jsonl goes to the two independent prediction processes.
+export ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0
+python "$bench/labels.py" predict geometries.jsonl trial.jsonl
+python "$bench/labels.py" predict geometries.jsonl control.jsonl --fp64
+python "$bench/labels.py" score targets.jsonl trial.jsonl --control control.jsonl --details audit.jsonl
+```
+
+Use a clean reference build for the FP64 control. By default each process
+evaluates the entire file on one tile. For multiple processes supply the
+same `--parts N` and a distinct zero-based `--part I` and output path to
+each. Bind each process to a tile as in the examples above. Pass all trial
+shards together, then all control shards after `--control`. Keep each audit
+small enough for the results to fit in host memory.
+
+The reader checks the geometry digest and rejects duplicate, missing or
+unexpected IDs. Nonconvergence causes a nonzero exit and remains in the
+denominator. If a prediction process reports nonconvergence, run the
+scorer on the complete result files to see the affected records. The
+scorer reports trial versus labels, trial versus FP64 and FP64 versus
+labels separately. It exits nonzero if any requested comparison fails.
+The medians and maxima use pairs of converged results. Different initial
+guesses can lead to distinct SCF states, even for two converged runs.
+
+Each comparison includes additional diagnostics. The force MAE and 99th
+percentile pool the absolute errors of all Cartesian components. For relative
+energies, the scorer groups structures by elemental composition, charge and
+multiplicity, then compares all distinct pairs within each group. Each pair
+counts once. Isomers may occur within a group. The reported pair count
+includes unconverged cases, while the mean and maximum use converged pairs.
+Groups of size one give no information about relative energies. These
+statistics leave the individual absolute energy and maximum force checks
+unchanged.
+
+External comparisons use the [ASE ORCA reader](https://gitlab.com/ase/ase/-/blob/master/ase/io/orca.py)
+and [ASE 2014 unit convention](https://gitlab.com/ase/ase/-/blob/master/ase/units.py)
+for converting Hartree and Bohr. `--units cert` reproduces the constants in
+the numerical benchmarks. Internal comparisons always use the certification
+constants. Record the units used before comparing the absolute energies.
+
+Run the offline tests with `python -m unittest discover -s benchmarks/omol25 -p test_labels.py`.

@@ -5,7 +5,18 @@ guide](README.md) gives the fixtures, acceptance criteria and timing
 boundaries. All times below are seconds. A tile rate multiplied by twelve
 is a projection unless all twelve tiles were timed together.
 
+**Scope of validation.** These speed measurements use the project's
+PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-with-stored-omol25-labels)
+found discrepancies even in the tight FP64 control. Treat the PVC results
+as numerical benchmarks. They do not certify a direct dataset extension.
+
 ## Starting point
+
+The enzyme fixture is `haloalkane-dehalogenase/c0-w000-002500.npz`. Its
+stored QM charge is −2, with spin zero, 576 electrons, 3,384 orbital basis
+functions, 6,883 auxiliary functions and 6,393 MM sites. The original
+certification worker reads the charge from the bundle. The benchmarks do
+the same. Setting the charge to zero would change this comparison.
 
 The certified revision was `2f7156f7`. Its original 136-atom cold run took
 159.40 s with 14 SCF cycles. The original 12-tile wall time was 198.22 s
@@ -149,9 +160,12 @@ per atom, 4.234 meV/Å on QM sites and 0.483 meV/Å on MM sites.
 
 The seven core test files passed all 69 collected tests, including the
 original 68. The additional SYCL and batch suites passed 42 tests.
-All 10 external parity comparisons passed, covering each of the five
+All 10 FP64 parity comparisons passed, covering each of the five
 small systems in both int16 and float32 storage. All 12 enzyme tiles
-passed the external worker. The largest errors were as follows.
+passed the independent certification worker. These tests measure error
+against the project's own FP64 reference. Agreement with published ORCA
+labels requires a separate [dataset audit](README.md). The largest
+certification errors were as follows.
 
 | Fixture | Energy, meV/atom | Force, meV/Å |
 |---|---:|---:|
@@ -165,3 +179,121 @@ passed the external worker. The largest errors were as follows.
 The checkpoint logs share the prefix `022mja9z00fb`. The suffixes are
 `a_O23gate`, `b_O23single`, `c_O23cert`, `d_O23P21`, `e_O23P42`,
 `f_O23P63`, `g_O23CF` and `h_O23Sust`. The machine ran PBS job 9256098.
+
+## Second PVC checkpoint
+
+The second build used the same fixtures, thread allocation and timing
+boundaries. It used conservative full-Coulomb bounds for screening the
+range-separated exchange integrals and their derivatives. The FP64
+Coulomb calculation retained its independent screening. Coarse-grid
+exchange updates stop before the final fine-grid energies and gradients.
+
+| Enzyme metric | Certified, s | First build, s | Second build, s | Gain over certified |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation | 159.40 | 57.77 | 49.43 | 3.22× |
+| Twelve cold processes, wall | 198.22 | 72.00 | 63.15 | 3.14× |
+| Mean of twelve evaluations | 173.91 | 63.80 | 55.53 | 3.13× |
+
+The single evaluation used 37.72 s for SCF, 10.87 s for the QM gradient
+and 0.05 s for the MM gradient. The corresponding means on the full node
+were 43.01 s, 11.67 s and 0.05 s. The 12 cold processes delivered
+**684.04 frames per node-hour**. Ten tiles needed 12 cycles and two
+needed 13. Evaluator times ranged from 54.15 to 58.91 s.
+
+The sustained run finished 48 frames in 217.908 s, or **793.00 frames
+per node-hour**. This improves on the first build by 13.6% using the
+same timing window, including all cold frames and excluding interpreter
+startup. The mean evaluation took 52.62 s. All 48 passed, with 36 at
+12 cycles and 12 at 13 cycles. The largest differences were 0.01603
+meV/atom, 2.490 meV/Å on QM atoms and 0.251 meV/Å on MM sites.
+
+| Atoms | Workers per tile | Timed / checked | Wall, s | Per tile-h | Per node-h | Gain over certified |
+|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 30.17 | 3,579.7 | 42,956 | 3.97× |
+| 42 | 4 | 192 / 240 | 44.51 | 1,294.1 | 15,529 | 3.23× |
+| 63 | 2 | 96 / 120 | 75.12 | 383.4 | 4,601 | 2.29× |
+
+All 792 packed evaluations passed, including 144 warmups, with zero
+out-of-memory errors. The maxima were 0.00298 meV/atom and 1.228 meV/Å.
+On the 24 displaced enzyme structures, all workers converged in 12 or
+13 cycles. The maximum differences were 0.01082 meV/atom, 2.744 meV/Å
+on QM sites and 0.488 meV/Å on MM sites.
+
+With fixed QM geometry, the 12 native frames and all 60 charge
+counterfactuals passed. The 60 additional environments averaged 29.62 s
+for SCF plus both gradients, or 29.67 s with setup. The longest SCF
+plus gradients took 40.28 s. The mean total times were 33.17 s for half
+charges, 37.01 s for vacuum, 33.03 s for random charge changes, 25.85 s
+for local charge redistribution and 19.31 s for the remote quadrupole.
+The maximum errors across the batch were 0.01391 meV/atom, 3.508 meV/Å on
+QM sites and 0.415 meV/Å on MM sites.
+
+### Numerical checks for the second build
+
+The seven core test files passed all 69 tests. The additional SYCL and
+batch suites passed 49 tests. The table gives the maximum error over both
+storage modes for each small molecule (10/10 passes) and over the 12
+enzyme workers (12/12 passes).
+
+| System | Energy, meV/atom | Force, meV/Å |
+|---|---:|---:|
+| Acetate | 0.003214 | 1.5668 |
+| Iodomethane | 0.055178 | 1.2327 |
+| Hexaaquamagnesium | 0.013652 | 0.2549 |
+| Zinc complex | 0.018400 | 0.8422 |
+| High-spin hexaaquairon | 0.003032 | 0.0685 |
+| Enzyme | 0.012811 | 2.3686 |
+
+All 60 additional comparisons against independent frozen references
+passed at the original geometry and three displacements of each small
+molecule, using automatic, int16 and float32 storage. The largest
+differences were 0.05717 meV/atom and 2.206 meV/Å.
+
+The second build, `af721b25`, ran on PBS job 9256851. The source snapshot
+was `Gamma24` and its 14 libraries were built as `CleanBeta24`. The log
+prefix is `022mja9z00fj0z`. The suffixes are `0_GT` for the tests
+and parity, `3_GT` and `4_GT` for displaced geometries, and
+`5b_Gamma24single`, `5c_Gamma24cert`, `5d_Gamma24P21`, `5e_Gamma24P42`,
+`5f_Gamma24P63`, `5g_Gamma24CF`, `5h_Gamma24Sust` and `5i_Gamma24Acc`
+for the benchmarks.
+
+## Comparison with stored OMol25 labels
+
+The initial comparison used 48 distinct records from a local validation
+subset of the OMol25 training data. It included six records per chemical
+stratum, 12 open shells and 22 charged species. Molecules contained 6 to
+31 atoms. The sample covered eight strata and does not estimate their
+frequencies in the complete dataset. Only geometry, elements, charge
+and multiplicity were used to evaluate each molecule. The
+[audit procedure](README.md#agreement-with-published-omol25-labels)
+uses ASE 2014 constants for the external comparison.
+
+| Calculation | Converged / 48 | Both absolute checks passed / 48 | Median absolute energy error, meV/atom | Median maximum force error, meV/Å |
+|---|---:|---:|---:|---:|
+| First PVC build | 43 | 0 | 0.4934 | 5.833 |
+| Tight FP64 control | 47 | 0 | 0.4924 | 5.868 |
+
+Medians use only converged calculations. In a separate comparison of the
+first build directly with FP64, 40 of 43 converged pairs passed both
+limits. Different integral approximations, the response of atom-centred
+integration grids and convergence to different electronic states all
+require attention when comparing with the ORCA data. No fitted energy
+offset or electronic state selection based on target labels was used.
+
+### Derivative diagnostic
+
+On four closed-shell examples, the largest grid response component at
+each geometry was also checked with central energy differences at
+±0.0008 and ±0.0004 Bohr, followed by Richardson extrapolation. Every
+point used an independent SCF. With the same tight FP64 control on PVC,
+the largest mismatch to the analytical gradient was 0.000187 Ha/Bohr
+with fixed grids and 0.000000023 Ha/Bohr with grid response included.
+The reference used by the six-system benchmark holds the grids fixed.
+
+The second build's default evaluations gave differences up to
+0.00231 Ha/Bohr on those four components. Repeated energies varied by
+up to 0.000000518 Ha at identical coordinates. Small displacements
+amplify this variation in the finite difference. Passing a force
+comparison to the fixed-grid control does not establish energy
+conservation to 0.00001 Ha/Bohr, even at a geometry where it passes.
+The log suffix is `5hb_FD` under the second build's prefix.

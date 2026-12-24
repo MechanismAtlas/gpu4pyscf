@@ -1,0 +1,126 @@
+# Licensed under the Apache License, Version 2.0.
+"""The offline checks run without a GPU runtime, PySCF, or dataset access."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest import mock
+
+import labels
+
+
+class LabelAudit(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.inputs = root / 'inputs.jsonl'
+        self.target = root / 'labels.jsonl'
+        self.h, self.b = labels.UNITS['ase2014']
+        self.row = dict(id='H2', numbers=[1, 1], positions_A=[[0, 0, 0], [0, 0, .7]],
+                        charge=0, multiplicity=1, energy_eV=-self.h,
+                        forces_eV_A=[[.1, 0., 0.], [-.1, 0., 0.]])
+        self.pred = dict(id='H2', geometry_sha256=labels.fingerprint(labels.geometry(self.row)),
+                         method='default', converged=True, energy_Ha=-1.,
+                         gradient_Ha_Bohr=[[-.1*self.b/self.h, 0., 0.], [.1*self.b/self.h, 0., 0.]])
+        self.target.write_text(json.dumps(self.row) + '\n')
+
+    def test_sign_units_and_normalization(self):
+        good = labels.compare(self.row, self.pred, 'ase2014')
+        self.assertTrue(good['labels']['passed'])
+        self.assertAlmostEqual(good['labels']['max_force_meV_A'], 0.)
+        shifted = dict(self.pred, energy_Ha=-1. + .0002 / self.h)
+        stats = labels.compare(self.row, shifted, 'ase2014')
+        self.assertAlmostEqual(stats['labels']['signed_energy_meV_atom'], .1)
+        self.assertTrue(stats['labels']['passed'])
+        bad = dict(self.pred, gradient_Ha_Bohr=self.pred['gradient_Ha_Bohr'][::-1])
+        stats = labels.compare(self.row, bad, 'ase2014')
+        self.assertAlmostEqual(stats['labels']['max_force_meV_A'], 200.)
+        self.assertFalse(stats['labels']['passed'])
+
+    def test_strict_thresholds(self):
+        self.assertFalse(labels.errors(-.00015, 0., 1)['passed'])
+        self.assertFalse(labels.errors(0., .005, 1)['passed'])
+
+    def test_relative_energy_and_force_diagnostics(self):
+        d = labels.Diagnostics()
+        g = dict(numbers=[1, 3], charge=0, multiplicity=1)
+        for offset in (2., -1., 0., 4.):
+            item = dict(g, numbers=[3, 1]) if offset < 0 else g
+            d.update(item, dict(signed_energy_meV_atom=offset), [[.001, -.002, 0.]] * 2)
+        d.update(g, None)
+        for other in (dict(numbers=[1, 1]), dict(charge=2), dict(multiplicity=3)):
+            d.update(dict(g, **other), dict(signed_energy_meV_atom=100.), [[0., 0., 0.]] * 2)
+        info = d.report()
+        self.assertEqual((info['groups'], info['total_pairs'], info['compared_pairs']),
+                         (1, 10, 6))
+        self.assertAlmostEqual(info['relative_mae_meV_atom'], 17. / 6)
+        self.assertEqual(info['relative_max_meV_atom'], 5.)
+        self.assertEqual(info['force_components'], 42)
+        self.assertAlmostEqual(info['force_mae_meV_A'], 4. / 7)
+        self.assertEqual(info['force_p99_meV_A'], 2.)
+
+    def test_stale_or_invalid_input(self):
+        for wrong in (dict(charge=1, multiplicity=2), dict(numbers=[1, 3]),
+                      dict(positions_A=self.row['positions_A'][::-1]),
+                      dict(multiplicity=2), dict(charge=True),
+                      dict(forces_eV_A=[[0, 0, 0]]), dict(energy_eV=float('inf'))):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                labels.compare(dict(self.row, **wrong), self.pred, 'cert')
+        for wrong in (dict(energy_Ha=float('nan')), dict(gradient_Ha_Bohr=[[0, 0, 0]]),
+                      dict(converged='False')):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                labels.compare(self.row, dict(self.pred, **wrong), 'cert')
+
+    def test_independent_gates(self):
+        base = dict(self.pred, method='fp64')
+        changed = dict(self.row, energy_eV=self.row['energy_eV'] + .01)
+        row = labels.compare(changed, self.pred, 'ase2014', base)
+        self.assertFalse(row['labels']['passed'])
+        self.assertFalse(row['fp64_labels']['passed'])
+        self.assertTrue(row['numerical']['passed'])
+        base.update(converged=False)
+        row = labels.compare(self.row, self.pred, 'ase2014', base)
+        self.assertTrue(row['labels']['passed'])
+        self.assertIsNone(row['numerical'])
+        self.assertEqual(labels.summary([row], 'numerical'),
+                         dict(total=1, compared=0, passed=0))
+
+    def test_blind_and_join(self):
+        with self.target.open('a') as fp:
+            labels.emit(fp, dict(self.row, id='H2b'))
+        labels.prepare(self.target, self.inputs)
+        inputs = list(labels.records([self.inputs]))
+        self.assertEqual(set(inputs[0]), {'id', 'positions_A', 'numbers', 'charge', 'multiplicity'})
+        with self.assertRaises(FileExistsError):
+            labels.prepare(self.target, self.inputs)
+        parts = []
+        for part in range(2):
+            out = self.target.parent / f'tile{part}'
+            args = SimpleNamespace(inputs=self.inputs, output=out, part=part, parts=2, fp64=False)
+            values = (part == 0, 12, -1., self.pred['gradient_Ha_Bohr'])
+            with mock.patch.object(labels, 'evaluate', return_value=values) as call:
+                self.assertEqual(labels.predict(args), part)
+                call.assert_called_once_with(inputs[part], False)
+            parts.append(out)
+        args = SimpleNamespace(labels=self.target, predictions=parts[::-1],
+                               control=None, details=None, units='ase2014')
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertTrue(labels.score(args))
+        stats = json.loads(buf.getvalue())['labels']
+        self.assertEqual((stats['total'], stats['compared'], stats['passed']), (2, 1, 1))
+        self.assertEqual(stats['diagnostics']['total_pairs'], 1)
+        self.assertEqual(stats['diagnostics']['compared_pairs'], 0)
+        self.assertNotIn('relative_mae_meV_atom', stats['diagnostics'])
+        for files in (parts[:1], parts + parts, []):
+            args.predictions = files
+            with self.assertRaises(ValueError):
+                labels.score(args)
+
+
+if __name__ == '__main__':
+    unittest.main()
