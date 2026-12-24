@@ -6,6 +6,12 @@ converge, have an absolute energy error below 0.15 meV per QM atom and
 have every Cartesian gradient component within 5 meV/Å of the reference.
 For QM/MM, both QM and MM gradients must pass.
 
+**Dataset compatibility is unresolved.** A successful PVC certification
+shows agreement with the specified FP64 engine. The [published-label
+comparison](COMPATIBILITY.md) found conflicting energy tolerances on
+real molecules. Score the raw outputs against independent OMol25 labels
+before combining datasets.
+
 ## Environment
 
 Use a fresh SYCL build for PVC as described in the [build instructions](../../README.md).
@@ -313,6 +319,35 @@ with parameter differences below 1e-7 to accommodate printed precision.
 Missing or inconsistent entries cause a nonzero exit. No basis data is
 installed or replaced. Passing this check alone makes no assertion about
 auxiliary fits, SCF states, integration grids or the energy and forces.
+
+### Isolate the Coulomb and exchange fits
+
+For a small panel, evaluate the effect of the auxiliary basis and
+exchange approximation on the CPU. Run the calculation with PySCF
+and geometry-only inputs. Keep the stored targets on the scoring host.
+
+```bash
+cd benchmarks/omol25
+python labels.py prepare targets.jsonl inputs.jsonl
+python fit_diagnostic.py run inputs.jsonl fit.jsonl
+python fit_diagnostic.py report targets.jsonl fit.jsonl
+```
+
+The first SCF uses ωB97M-V, def2-TZVPD, the corresponding ECPs,
+def2-universal-jkfit, and grid levels 3 and 1. The initial guess is MINAO.
+Pass `--start atom` to `run` for a separate attempt with an atomic guess.
+Run each attempt to a fresh output path. Check the state independently
+before comparing results. Never choose a state by its fit to the labels.
+
+The diagnostic holds the converged orbitals fixed and recomputes J
+with a different fitting set, then J and K directly with four-center
+integrals. It includes both full-range and long-range exchange.
+These can be expensive even for small molecules. The report uses the
+ASE 2014 conversion from Hartree to eV and returns a failing status
+when any original JK-fit energy misses the limit or any SCF fails.
+It cannot check forces or certify an alternative Hamiltonian. The
+diagnostic output has a separate method name and no gradient, so it
+cannot serve as an FP64 control or a label file.
 
 ### Relative energies and derivative consistency
 

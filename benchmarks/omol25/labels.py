@@ -128,6 +128,25 @@ def method(fp64, grid_response):
     return 'fp64' if fp64 else 'default'
 
 
+def rotate_initial_beta(mf):
+    """Rotate the first beta HOMO-LUMO pair once for a broken-symmetry start."""
+    diagonalize = mf.eig
+
+    def initial_eig(*args, **kwargs):
+        e, c = diagonalize(*args, **kwargs)
+        n = mf.mol.nelec[1]
+        if not 0 < n < c.shape[2]:
+            raise ValueError('Singlet rotation requires occupied and virtual orbitals')
+        occupied, virtual = c[1, :, n-1:n+1].copy().T
+        a = math.radians(20)
+        c[1, :, n-1] = math.cos(a) * occupied + math.sin(a) * virtual
+        c[1, :, n] = math.cos(a) * virtual - math.sin(a) * occupied
+        mf.eig = diagonalize
+        return e, c
+
+    mf.eig = initial_eig
+
+
 def evaluate(g, fp64, grid_response=False, *, fp64_start=None):
     if fp64_start is not None and (not fp64 or fp64_start not in ('minao', 'atom')):
         raise ValueError('An alternative start requires an independent FP64 calculation')
@@ -162,21 +181,7 @@ def evaluate(g, fp64, grid_response=False, *, fp64_start=None):
     if broken:
         mf.max_cycle = 110
         mf.diis_space = 12
-        diagonalize = mf.eig
-
-        def initial_eig(*args, **kwargs):
-            e, c = diagonalize(*args, **kwargs)
-            n = mol.nelec[1]
-            if not 0 < n < c.shape[2]:
-                raise ValueError('Singlet rotation requires occupied and virtual orbitals')
-            occupied, virtual = c[1, :, n-1:n+1].copy().T
-            a = math.radians(20)
-            c[1, :, n-1] = math.cos(a) * occupied + math.sin(a) * virtual
-            c[1, :, n] = math.cos(a) * virtual - math.sin(a) * occupied
-            mf.eig = diagonalize
-            return e, c
-
-        mf.eig = initial_eig
+        rotate_initial_beta(mf)
     if fp64_start is not None:
         # Use the same two cold starts on every structure in an audit.
         # Preserve the beta rotation for unrestricted singlets.
