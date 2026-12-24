@@ -389,6 +389,37 @@ The command exits with a failure status if either field is false. Use
 control. The engine certification and comparisons to independent FP64
 controls remain separate requirements.
 
+### Checking unrestricted electronic states
+
+Use an input containing only the geometries of open shells and explicitly
+tagged unrestricted singlets. Run the two CPU starts independently.
+
+```sh
+python stability.py unrestricted.jsonl atom.jsonl --start atom --forces
+python stability.py unrestricted.jsonl minao.jsonl --start minao --forces
+```
+
+Each record reports every attempt, convergence, spin expectation value
+and energies in hartree. The optional gradients include the auxiliary
+basis response and hold the grid fixed. The initial level shift is
+0.18 hartree and the restart uses 0.08 hartree. The shift is removed
+after cycle index 16. Both starts use a DIIS space of 24.
+
+The UKS internal stability test proposes a rotation. Its Hessian can
+omit nonlocal correlation, so the script directly evaluates the full
+functional along the proposed path. It also probes an occupied to
+virtual rotation at the frontier for each spin. A restart requires an
+energy drop exceeding 1e-8 hartree in both directions at both step sizes.
+By default at most one restart is attempted. Use `--restarts 0` to
+inspect only the first stationary point.
+
+An `internal_stable` result applies to the Hessian tested. A negative
+probe can disprove local stability, but passing these checks cannot
+establish a ground state. The program exits with failure if any SCF
+attempt fails to converge. Review the recorded directions separately.
+Keep these diagnostics separate from prediction files and parity scores.
+See the [doublet example](COMPATIBILITY.md#an-unstable-doublet).
+
 ### Testing analytical grid response
 
 The default gradient holds the numerical quadrature fixed, as in the

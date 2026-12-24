@@ -140,6 +140,33 @@ not implement ORCA's COSX algorithm. These frozen-density calculations
 provide neither self-consistent forces nor a certified replacement.
 The production auxiliary basis remains def2-universal-jkfit.
 
+## An unstable doublet
+
+The calcium doublet C₄H₂CaO₂⁺ on line 15 of the 148-structure geometry
+file illustrates why a converged SCF can give a large label error.
+Its geometry fingerprint is
+`8f7424c025c4ac97a95d397633f985eeb67fa4316f2833b3c4e30ae092323d66`.
+The [CPU stability check](README.md#checking-unrestricted-electronic-states)
+used only this geometry, charge and multiplicity. Both runs used the
+required JK fit. The last two columns compare with the stored label.
+
+| UKS attempt | Cycles | Energy (Ha) | ⟨S²⟩ | Absolute energy error (meV/atom) | Peak force error (meV/Å) |
+|---|---:|---:|---:|---:|---:|
+| Atomic start | 40 | −981.131346720627 | 0.75016 | 66.0912 | 4806.28 |
+| Restart after a negative stability test | 28 | −981.152977691607 | 0.76585 | 0.6903 | 9.220 |
+
+At one quarter of the rotation proposed by the internal Hessian,
+the full energy fell by 0.000268 and 0.000332 hartree in opposite
+directions. Half steps also lowered it. Rotating the alpha frontier
+pair alone by ±0.12 and ±0.06 radians gave the same sign in all four
+tests. The restarted solution passed the internal check. An independent
+MINAO start reached the same energy within 2e-12 hartree and agreed
+on the fixed-grid forces within 0.0011 meV/Å.
+
+Resolving the instability still leaves this record outside both
+published-label limits. These additional starts do not replace any
+predictions in the panel scores.
+
 ## Reproduction and limits
 
 See the [geometry and scoring instructions](README.md#agreement-with-published-omol25-labels)
