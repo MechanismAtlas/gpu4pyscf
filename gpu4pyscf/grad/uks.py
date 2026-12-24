@@ -235,7 +235,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         log.timer_debug1('uks gradient of vxc', *t0)
     return exc1
 
-def _occupied_gradient(ni, mol, grids, xc_code, dms):
+def _occupied_gradient(ni, mol, grids, xc_code, dms, *, moving=False):
     """Project both spin gradients through their occupied orbitals on one tile."""
     if (num_devices != 1 or not getattr(ni, '_spin_wb97mv', False)
             or getattr(dms, 'ndim', None) != 3 or dms.shape[0] != 2
@@ -248,6 +248,12 @@ def _occupied_gradient(ni, mol, grids, xc_code, dms):
             or not hasattr(libdpnp_helper, 'mgga_occupied_weights')
             or ni._xc_type(xc_code) != 'MGGA'):
         return
+    motion = None
+    if moving:
+        from gpu4pyscf.grad._grid_response import GridResponse, supported
+        if not supported(mol, grids):
+            return
+        motion = GridResponse(mol, grids)
     if getattr(ni, 'gdftopt', None) is None:
         ni.build(mol, grids.coords)
     opt = ni.gdftopt
@@ -270,8 +276,11 @@ def _occupied_gradient(ni, mol, grids, xc_code, dms):
     out = cupy.empty(nao*3)
     rho_buf = cupy.empty(10*MIN_BLK_SIZE)
     ao_grad = cupy.zeros((nao, 3))
+    first = 0
     for ao, idx, w, _ in ni.block_loop(sorted_mol, grids, nao, 2, None):
         n, ng = len(idx), len(w)
+        start = first
+        first += ng
         if n == 0:
             continue
         ao = cupy.ascontiguousarray(ao)
@@ -290,14 +299,17 @@ def _occupied_gradient(ni, mol, grids, xc_code, dms):
                                  int(phi.data.ptr) + 8*i*k*ng, ng)
             numint._contract_rho_mgga(phi, phi, rho=rho[s])
             blocks.append((mask, phi))
-        vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype='MGGA', spin=1)[1]
+        exc, vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype='MGGA', spin=1)[:2]
+        if motion is not None:
+            motion.weight[start:first] = exc.reshape(ng) * (rho[0, 0] + rho[1, 0])
         wv = cupy.multiply(w, vxc, out=vxc)
         wv[:, 0] *= .5
         wv[:, 4] *= .5
         for s, (mask, phi) in enumerate(blocks):
             ao_grad[idx] += rks_grad._projected_xc_gradient(
-                ao, mask, phi, wv[s], weights, buf, out, mkl)
-    return None, -rks_grad._reduce_to_atom(sorted_mol, ao_grad)
+                ao, mask, phi, wv[s], weights, buf, out, mkl, motion, start)
+    shift = motion.gradient() if motion is not None else None
+    return shift, -rks_grad._reduce_to_atom(sorted_mol, ao_grad)
 
 
 
@@ -438,6 +450,9 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 def get_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                           max_memory=2000, verbose=None):
     '''Full response including the response of the grids'''
+    result = _occupied_gradient(ni, mol, grids, xc_code, dms, moving=True)
+    if result is not None:
+        return result
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     omega = ni.omega

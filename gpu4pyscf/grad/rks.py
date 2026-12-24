@@ -148,7 +148,7 @@ def _get_denlc(ks_grad, mol, dm):
             ni, mol, nlcgrids, xc, dm, verbose=ks_grad.verbose)
     return enlc1_per_atom, enlc
 
-def _projected_xc_gradient(ao, coeff, orbitals, wv, work, projected, out, mkl):
+def _projected_xc_gradient(ao, coeff, orbitals, wv, work, projected, out, mkl, motion=None, first=None):
     """Contract the occupied index before summing the grid derivatives.
 
     W0 = 2*w0*phi + w_grad.dphi and Wy = wy*phi + w_tau*dphi_y.
@@ -175,6 +175,10 @@ def _projected_xc_gradient(ao, coeff, orbitals, wv, work, projected, out, mkl):
                          int(coeff.data.ptr), nocc, 0.,
                          int(projected.data.ptr) + k*nao*ng*8, ng)
     result = ndarray((nao, 3), dtype=numpy.float64, buffer=out)
+    if motion is not None:
+        if motion.reduce(ao, projected, extra, result, first):
+            raise RuntimeError('SYCL grid gradient failed')
+        return result
     err = libdpnp_helper.sycl_projected_xc_gradient(
         ctypes.c_void_p(ao.data.ptr), ctypes.c_void_p(projected.data.ptr),
         extra, ctypes.c_void_p(result.data.ptr), ctypes.c_int(nao), ctypes.c_int(ng),
@@ -208,7 +212,7 @@ def _mgga_occupied_gradient(ao, orbitals, wv, work, out, mkl):
 
 
 def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
-                  verbose=None, with_lapl=False, device_id=0):
+                  verbose=None, with_lapl=False, device_id=0, motion=None):
     ''' Calculate the gradient of vxc on given device
     '''
     with cupy.cuda.Device(device_id):
@@ -267,14 +271,21 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 use_occupied = hasattr(libdpnp_helper, 'mgga_occupied_weights')
                 project = (use_occupied and num_devices == 1
                            and hasattr(libdpnp_helper, 'sycl_projected_xc_gradient'))
+            if motion is not None and not project:
+                raise RuntimeError('Moving grids require the projected MGGA gradient')
+            start = grid_start
             components = 4 if project else 3
             aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * components, 4 * nocc, 5))
             _tau_map = ((4, 5, 6), (5, 7, 8), (6, 8, 9))
             for ao_mask, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
                                                          grid_range=(grid_start, grid_end)):
                 nao_sub = len(idx)
+                p0 = start
+                end = start = p0 + weight.size
                 if nao_sub == 0:
                     continue
+                if motion is not None and not ao_mask.flags.c_contiguous:
+                    raise ValueError('Expected contiguous AO blocks for grid response')
                 ng = weight.size
                 cpos_mask = cupy.take(cpos_d, idx, axis=0, out=cpos_buf[:nao_sub])
                 c_mo = ndarray((4, nocc, ng), dtype=numpy.float64, buffer=c_mo_buf)
@@ -293,7 +304,9 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 else:
                     rho = ndarray((5, ng), dtype=numpy.float64, buffer=rho_buf)
                     numint._contract_rho_mgga(c_mo, c_mo, rho=rho)
-                vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype=xctype, spin=0, work=aow_buf)[1]
+                exc, vxc = ni.eval_xc_eff(xc_code, rho, 1, xctype=xctype, spin=0, work=aow_buf)[:2]
+                if motion is not None:
+                    motion.weight[p0:end] = exc.reshape(ng) * rho[0]
                 wv = cupy.multiply(weight, vxc, out=vxc)
                 wv[0] *= .5
                 if xctype == 'MGGA':
@@ -302,7 +315,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                     if project:
                         exc1_ao[idx] += _projected_xc_gradient(
                             ao_mask, cpos_mask, c_mo, wv, w_mo_buf, aow_buf,
-                            g_mo_buf, mkl)
+                            g_mo_buf, mkl, motion, p0)
                         continue
                     g_mo = ndarray((3, nao_sub, nocc), dtype=numpy.float64, buffer=g_mo_buf)
                     _mgga_occupied_gradient(ao_mask, c_mo, wv, w_mo_buf, g_mo, mkl)
@@ -375,7 +388,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
     return exc1_ao
 
 def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
-            max_memory=2000, verbose=None):
+            max_memory=2000, verbose=None, motion=None):
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     opt = getattr(ni, 'gdftopt', None)
@@ -544,7 +557,7 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         exc1_dist = [
             _get_exc_task(
                 ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
-                verbose=log.verbose, device_id=0)
+                verbose=log.verbose, device_id=0, motion=motion)
         ]
     else:
         futures = []
@@ -560,10 +573,10 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     # - sign because nabla_X = -nabla_x
     exc1 = -_reduce_to_atom(opt._sorted_mol, exc1)
     log.timer_debug1('grad vxc', *t0)
-    return None, exc1
+    return (motion.gradient() if motion is not None else None), exc1
 
 def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
-                max_memory=2000, verbose=None):
+                max_memory=2000, verbose=None, motion=None):
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     xctype = "GGA"
@@ -683,7 +696,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         vvrho = None
 
     exc_vv, vxc = numint._vv10nlc(rho, grids.coords, grids.weights, nlc_pars,
-                                  symmetric=combine or getattr(ni, '_device_wb97mv', False))
+                                  symmetric=combine or getattr(ni, '_device_wb97mv', False), motion=motion)
     ni._last_nlc_energy = float(cupy.sum(rho[0] * grids.weights * exc_vv))
     vv_vxc = xc_deriv.transform_vxc(rho, vxc, 'GGA', spin=0)
 
@@ -768,10 +781,12 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                         mkl.onemkl_dgemm(0, 1, ng, nocc_nlc, nao_sub, 1.0,
                                          ao_base + i * ao_step, ng, cpos_ptr, nocc_nlc,
                                          0.0, c_base + i * c_step, ng)
+                    if motion is not None and (not project or not ao_mask.flags.c_contiguous):
+                        raise ValueError('Expected a contiguous projected NLC block')
                     if project and ao_mask.flags.c_contiguous:
                         st['exc1'][mask] += _projected_xc_gradient(
                             ao_mask, cpos_mask, c_mo, wv, st['w0_buf'],
-                            st['aow_buf'], st['g_mo_buf'], mkl)
+                            st['aow_buf'], st['g_mo_buf'], mkl, motion, p0)
                         continue
                     w0 = numint._scale_ao(c_mo, wv[:4], out=st['w0_buf'])
                     w0_ptr = int(w0.data.ptr)
@@ -857,7 +872,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     # - sign because nabla_X = -nabla_x
     exc1 = -_reduce_to_atom(opt._sorted_mol, exc1)
     log.timer_debug1('grad nlc vxc', *t0)
-    return None, exc1
+    return (motion.gradient() if motion is not None else None), exc1
 
 def _reduce_to_atom(mol, exc1):
     assert exc1.ndim == 2 and exc1.shape[1] == 3
@@ -954,6 +969,13 @@ def _tau_grad_dot_(ao, wv, accumulate=False, buf=None, out=None):
 def get_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                           max_memory=2000, verbose=None):
     '''Full response including the response of the grids'''
+    if (num_devices == 1 and getattr(ni, '_device_wb97mv', False)
+            and isinstance(xc_code, str) and xc_code.lower() == 'wb97m-v'
+            and getattr(dms, 'ndim', None) == 2 and hasattr(dms, 'mo_occ')):
+        from gpu4pyscf.grad._grid_response import GridResponse, supported
+        if supported(mol, grids):
+            return get_exc(ni, mol, grids, xc_code, dms, verbose=verbose,
+                           motion=GridResponse(mol, grids))
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     omega = ni.omega
@@ -1095,6 +1117,14 @@ def get_nlc_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=
                               max_memory=2000, verbose=None):
     '''Full NLC functional response including the response of the grids'''
 
+    if (num_devices == 1 and hasattr(dms, 'mo_occ')
+            and isinstance(xc_code, str) and xc_code.lower() == 'wb97m-v'
+            and ((getattr(ni, '_device_wb97mv', False) and dms.ndim == 2)
+                 or (getattr(ni, '_spin_wb97mv', False) and dms.ndim == 3))):
+        from gpu4pyscf.grad._grid_response import GridResponse, supported
+        if supported(mol, grids):
+            return get_nlc_exc(ni, mol, grids, xc_code, dms, verbose=verbose,
+                               motion=GridResponse(mol, grids))
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
 

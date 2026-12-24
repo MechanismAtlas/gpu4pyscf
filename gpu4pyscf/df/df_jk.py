@@ -1321,6 +1321,8 @@ def get_j(dfobj, dm, hermi=1):
     auxmol = intopt.auxmol
     dm = mol.apply_C_mat_CT(dm)
     j_screen_tol = max(1e-13, min(1e-8, getattr(dfobj, 'int3c2e_cutoff', 1e-12)))
+    if getattr(dfobj, '_response_j', False):
+        j_screen_tol = 1.e-13
     if use_j_engine and os.environ.get('GPU4PYSCF_INC_J', '1') == '1':
         rhoj = intopt.contract_dm(dm, hermi, screen_tol=j_screen_tol, log_q_aux_max=log_q_aux)
     else:

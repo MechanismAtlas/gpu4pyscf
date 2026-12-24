@@ -391,7 +391,7 @@ def _vv10_pairs(u, w, e, coords, rho_weight, omega, kappa, budget):
 
 
 def _vv10nlc(rho_drho, coords, weights, nlc_pars,
-             vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE, *, symmetric=False):
+             vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE, *, symmetric=False, motion=None):
     assert isinstance(vv10_emulation_mode, VV10EmulationMode)
 
     kappa_prefactor = nlc_pars[0] * 1.5 * np.pi * (9 * np.pi)**(-1.0/6.0)
@@ -508,6 +508,9 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars,
                     W_i[i0:i1] = cupy.asarray(w_h)
                     E_i[i0:i1] = cupy.asarray(e_h)
             err = 0
+        elif motion is not None:
+            err = motion.vv10(U_i, W_i, E_i, coords, rho_weight_i, omega_i, kappa_i,
+                              rho_i, rho_nonzero_mask, beta)
         elif (symmetric and ngrids >= 65536 and
               _vv10_pairs(U_i, W_i, E_i, coords, rho_weight_i, omega_i, kappa_i,
                           min(2 << 30, get_avail_mem(exclude_memory_pool=True) // 16))):

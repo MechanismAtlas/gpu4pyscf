@@ -444,6 +444,112 @@ class DeviceKernels(unittest.TestCase):
                 np.testing.assert_array_equal(bounds.get(), q[order].get())
                 np.testing.assert_array_equal(pairs.get(), ids[order].get())
 
+    def test_becke_motion(self):
+        """Differentiate a fixed atomic quadrature with moving grid centers."""
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid, radi
+        from gpu4pyscf.grad._grid_response import GridResponse, supported
+
+        rng = np.random.default_rng(207)
+        for n in (1, 3, 17, 33):
+            atom = rng.uniform(-4., 4., (n, 3))
+            symbols = (['H', 'Li', 'O'] * n)[:n]
+            mol = gto.M(atom=list(zip(symbols, atom)), unit='Bohr', basis='sto-3g',
+                        spin=int(symbols.count('H') + symbols.count('Li')) % 2, verbose=0)
+            idx = np.arange(157, dtype=np.int32) % n
+            dr = rng.normal(size=(len(idx), 3))
+            w0, rhs = rng.normal(size=(2, len(idx)))
+            rad = np.sqrt(radi.BRAGG_RADII[mol.atom_charges()])
+            fac = rad[None, :] / rad[:, None]
+            fac = np.clip(.25 * (fac - fac.T), -.5, .5)
+
+            def weights(x):
+                dev = np.linalg.norm(x[:, None] - x, axis=2)
+                np.fill_diagonal(dev, np.inf)
+                r = np.linalg.norm(x[idx, None] + dr[:, None] - x, axis=2)
+                mu = (r[:, :, None] - r[:, None, :]) / dev
+                u = mu + fac * (1. - mu**2)
+                for _ in range(3):
+                    u = .5 * (3. - u**2) * u
+                w = np.prod(.5 * (1. - u), axis=2)
+                return w0 * w[np.arange(len(idx)), idx] / w.sum(axis=1)
+
+            grid = SimpleNamespace(atm_idx=cp.asarray(idx), weights=cp.asarray(weights(atom)),
+                                   coords=cp.asarray(atom[idx] + dr),
+                                   radii_adjust=radi.treutler_atomic_radii_adjust,
+                                   atomic_radii=radi.BRAGG_RADII,
+                                   becke_scheme=gen_grid.original_becke)
+            self.assertTrue(supported(mol, grid))
+            motion = GridResponse(mol, grid)
+            motion.weight[:] = cp.asarray(rhs)
+            g = motion.gradient()
+            np.testing.assert_allclose(g.sum(axis=0), 0., atol=1.e-11)
+            for _ in range(3):
+                u = rng.normal(size=atom.shape)
+                u /= np.linalg.norm(u)
+                h = 2.e-5
+                diff = (weights(atom + h*u) - weights(atom - h*u)) @ rhs / (2*h)
+                self.assertAlmostEqual(np.sum(g * u), diff, delta=1.e-7)
+            grid.becke_scheme = gen_grid.stratmann
+            self.assertFalse(supported(mol, grid))
+
+    def test_grid_reduction(self):
+        """Integrate AO gradients and shift the grid, including ragged tiles."""
+        import ctypes
+        from gpu4pyscf.grad._grid_response import GridResponse
+        rng = np.random.default_rng(951)
+        for n, ng, nw in ((31, 125, 2), (128, 64, 4), (67, 197, 4), (9, 513, 2)):
+            response = GridResponse(None, SimpleNamespace(weights=cp.empty(ng + 7)))
+            ao = rng.normal(size=(10, n, ng))
+            w = rng.normal(size=(nw, n, ng))
+            wv = rng.normal(size=(4, ng))
+            extra, raw = None, cp.asarray(wv)
+            if nw == 4:
+                b, x, y, z = w
+            else:
+                extra = ctypes.c_void_p(raw.data.ptr)
+                b, x, y, z = w[0] + w[1]*wv[0], w[1]*wv[1], w[1]*wv[2], w[1]*wv[3]
+            table = ((1, 4, 5, 6), (2, 5, 7, 8), (3, 6, 8, 9))
+            ref = np.array([ao[i]*b + ao[j]*x + ao[k]*y + ao[l]*z for i, j, k, l in table])
+            out = cp.empty((n, 3))
+            da, dw = cp.asarray(ao), cp.asarray(w)
+            self.assertEqual(response.reduce(da, dw, extra, out, 4), 0)
+            np.testing.assert_allclose(out.get(), ref.sum(axis=2).T, atol=2.e-11)
+            shift = np.zeros((ng + 7, 3))
+            shift[4:4+ng] = 2. * ref.sum(axis=1).T
+            np.testing.assert_allclose(response.shift.get(), shift, atol=2.e-11)
+
+    def test_vv10_grid_motion(self):
+        """Check VV10 point and weight derivatives on an irregular last stripe."""
+        from gpu4pyscf.grad._grid_response import GridResponse
+        rng = np.random.default_rng(673)
+        n = 1163
+        xyz = rng.normal(size=(n, 3))
+        kappa, omega = rng.uniform(.1, 4., size=(2, n))
+        rho, weight = rng.uniform(.01, .4, size=(2, n))
+        rw = rho * weight
+        beta = .5
+        points = np.arange(n)[::37]
+        dx = xyz[points, None] - xyz
+        rr = (dx * dx).sum(axis=2)
+        g = kappa[points, None] + omega[points, None] * rr
+        h = kappa + omega * rr
+        f = -1.5 * rw / (g * h * (g + h))
+        v = -f * (omega[points, None] / g + omega / h +
+                  (omega[points, None] + omega) / (g + h))
+        grad = 2. * rw[points, None] * np.sum(v[:, :, None] * dx, axis=1)
+        mask = cp.arange(n * 2) % 2 == 0
+        response = GridResponse(None, SimpleNamespace(weights=cp.empty(n * 2)))
+        u, w, e = [cp.empty(n) for _ in range(3)]
+        args = [cp.asarray(a) for a in (xyz, rw, omega, kappa, rho)]
+        response.vv10(u, w, e, *args, mask, beta)
+        shift = response.shift.get()
+        np.testing.assert_allclose(shift[2*points], grad, rtol=1.e-11, atol=1.e-12)
+        np.testing.assert_allclose(shift[1::2], 0., atol=0.)
+        np.testing.assert_allclose(shift.sum(axis=0), 0., atol=1.e-10)
+        np.testing.assert_allclose(response.weight.get()[2*points],
+                                   rho[points] * (beta + f.sum(axis=1)), atol=1.e-11, rtol=1.e-11)
+
     def test_symmetric_vv10(self):
         """Check both sides of diagonal, stripe and ragged column boundaries."""
         import ctypes

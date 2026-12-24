@@ -168,6 +168,13 @@ def evaluate_omol25(
         default remains restricted for spin zero. For a fresh SYCL
         singlet below 2048 AOs, start on the fine grid with a short
         0.1 Ha level shift unless a shift is specified explicitly.
+    grid_response : bool, optional
+        Include motion of the integration points and partition weights in
+        the energy gradient. The default False matches the fixed-grid
+        reference. On SYCL, the molecular response calculation below 2048
+        AOs also tightens the final SCF and integral thresholds and uses
+        FP64 storage for the fitted integrals with automatic settings.
+        Explicit tolerance and storage choices take precedence.
     switch_cycle : int, optional
         Latest potential evaluation at which to switch to the fine grid.
         Defaults to five on compact restricted and small unrestricted
@@ -212,7 +219,7 @@ def evaluate_omol25(
         from pyscf.gto import charge
         heavy = any(charge(symbol) >= 19 for symbol, _ in mol._atom)
     if max_cycle is None:
-        max_cycle = 100 if spin_refine or heavy else 40
+        max_cycle = 100 if spin_refine or heavy or (molecular and grid_response) else 40
     allow_restart = (spin_refine and mol.nao <= 640 and dm0 is None
                      and level_shift is None and _workspace is None)
     # Close contacts and diffuse heavy-element bases can amplify small
@@ -238,7 +245,7 @@ def evaluate_omol25(
     if sycl:
         mf.with_df._fixed_geometry = True
         mf.with_df._tabulate_j = (compact or spin_refine) and mol.nao <= 640
-        mf.with_df._full_precision_gradient = precise or small
+        mf.with_df._full_precision_gradient = precise or small or (grid_response and compact)
         mf.with_df._fp64_exchange_fit = compact
         mf.with_df._refine_coulomb = (rks or spin_refine) and fused_polish
         mf.with_df._last_grad_ej = None
@@ -253,8 +260,9 @@ def evaluate_omol25(
     mf.init_guess = 'minao'
     mf.range_separated_mode = 'mix_inside_kernel'
     automatic_cutoff = int3c2e_cutoff is None
+    relax_grid = grid_response and (compact or precise or spin_refine)
     if automatic_cutoff:
-        int3c2e_cutoff = 1.e-10 if spin_refine else 1.e-8
+        int3c2e_cutoff = 1.e-12 if relax_grid else (1.e-10 if spin_refine else 1.e-8)
     mf.with_df.int3c2e_cutoff = int3c2e_cutoff
     if cderi_dtype == 'auto':
         # On medium diffuse systems, storing the factors in FP32 also
@@ -263,7 +271,9 @@ def evaluate_omol25(
         eff_cderi_dtype = np.float32 if single else np.int16
     else:
         eff_cderi_dtype = cderi_dtype
-    if small:
+    # Rounding the stored factors independently at displaced geometries
+    # contaminates the derivative even when the last SCF steps use FP64.
+    if small or (relax_grid and cderi_dtype == 'auto'):
         eff_cderi_dtype = np.float64
     if eff_cderi_dtype is not None:
         mf.with_df.cderi_dtype = eff_cderi_dtype
@@ -294,6 +304,11 @@ def evaluate_omol25(
             # With diffuse valence functions a small energy change can
             # precede convergence of the nuclear gradient by a cycle.
             eff_conv_tol_grad = 3.5e-4 if compact else 4e-4
+    if relax_grid:
+        if conv_tol is None:
+            eff_conv_tol = 1.e-10
+        if conv_tol_grad is None:
+            eff_conv_tol_grad = 1.e-6
     large = (rks and mol.nao >= 2048 and eff_level_shift == 0. and
              eff_conv_tol_grad >= 2e-3 and cderi_compute_dtype == np.float32)
     if compact or precise:
@@ -489,6 +504,10 @@ def evaluate_omol25(
         st['dm_prev'] = None if st['exact_prec'] else dm_.copy()
         if st['fine']:
             st['fine_steps'] += 1
+            if relax_grid and not is_uks and do_nlc:
+                if st['live_nlc_steps'] or st['last_gradient'] < .003:
+                    st['cached_nlc'] = None
+                    st['live_nlc_steps'] += 1
             if spin_refine:
                 # Use the default level shift only to stabilize the initial
                 # occupied subspace. Keep any explicit caller choice intact.
@@ -568,6 +587,11 @@ def evaluate_omol25(
             vxc = st['occupied_vxc']
             vxc.enabled = st['fine_steps'] > 1 and st['exact_prec']
             mf._numint._occupied_vxc = vxc
+        # Use a full Coulomb build in the final response steps. Screening
+        # small density differences can leave a geometry-dependent error.
+        if relax_grid and st['live_nlc_steps']:
+            mf.with_df._inc_j_cache = None
+            mf.with_df._response_j = True
         veff = orig_get_veff(mol_, dm_, dm_last, vhf_last, hermi, **kwargs)
         if retain and not warm:
             st['veff'] = veff
@@ -689,7 +713,7 @@ def evaluate_omol25(
             # Compare energies from two consecutive full fine-grid builds.
             if st['fine_steps'] - st['predicted_step'] < 2:
                 return False
-            if spin_refine and do_nlc and st['live_nlc_steps'] < 2:
+            if (spin_refine or relax_grid) and do_nlc and st['live_nlc_steps'] < 2:
                 return False
             # A substantial rotation deserves a lower preceding residual
             # and a tighter final tolerance after refreshing VV10.
@@ -794,6 +818,7 @@ def evaluate_omol25(
             obj._prefer_sbf16_k = False
             obj._capture_occupied_fit = False
             vars(obj).pop('_coarse_exchange', None)
+            vars(obj).pop('_response_j', None)
             vars(obj).pop('_exchange_prediction', None)
             vars(obj).pop('_occupied_k', None)
         st.pop('occupied_k', None)

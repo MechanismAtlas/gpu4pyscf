@@ -25,6 +25,7 @@
 #include "contract_rho.cuh"
 #ifdef USE_SYCL
 #include "vv10_pairs.cuh"
+#include "grid_response.cuh"
 #endif
 
 #define NG_PER_BLOCK         128
