@@ -303,14 +303,21 @@ def compare(target, prediction, units, control=None, diagnostics=None):
         if diagnostics is not None:
             diagnostics[key].update(g, result[key], None if delta is None else delta[1])
 
-    def external(v):
-        if v is not None:
-            return v[0] * h - energy, -v[1] * (h/b) - forces
+    def external(key, v):
+        if v is None:
+            add(key)
+            return
+        f = -v[1] * (h/b)
+        add(key, (v[0] * h - energy, f - forces))
+        # Rigid translation of an isolated molecule leaves its energy
+        # unchanged. Compare the two raw force sums on the same records.
+        result[key].update(net_force_meV_A=float(np.linalg.norm(f.sum(axis=0))) * 1000.,
+                           label_net_force_meV_A=float(np.linalg.norm(forces.sum(axis=0))) * 1000.)
 
-    add('labels', external(predicted))
+    external('labels', predicted)
     if control is not None:
         result['fp64_converged'] = ref is not None
-        add('fp64_labels', external(ref))
+        external('fp64_labels', ref)
         if ref is not None:
             result['fp64_labels']['disjoint_limits'] = disjoint_limits(result['fp64_labels'], units)
         # Use the certification constants for the internal numerical gate.
@@ -331,6 +338,11 @@ def summary(rows, field):
         result.update(median_abs_energy_meV_atom=statistics.median(e),
                       max_abs_energy_meV_atom=max(e),
                       median_max_force_meV_A=statistics.median(f), max_force_meV_A=max(f))
+        if field in ('labels', 'fp64_labels'):
+            for key in ('net_force_meV_A', 'label_net_force_meV_A'):
+                norms = [x[key] for x in vals]
+                result['median_' + key] = statistics.median(norms)
+                result['max_' + key] = max(norms)
         if field == 'fp64_labels':
             conflicts = [x['disjoint_limits'] for x in vals]
             result['disjoint_limits'] = dict(

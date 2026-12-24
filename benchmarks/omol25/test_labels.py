@@ -78,6 +78,27 @@ class LabelAudit(unittest.TestCase):
         self.assertAlmostEqual(stats['labels']['max_force_meV_A'], 200.)
         self.assertFalse(stats['labels']['passed'])
 
+    def test_force_balance(self):
+        # Reversed forces can sum to zero but must still fail the component
+        # gate. Use a nonzero label sum to catch a subtraction.
+        bad = dict(self.pred, gradient_Ha_Bohr=self.pred['gradient_Ha_Bohr'][::-1])
+        target = dict(self.row, forces_eV_A=[[.103, .004, 0.], [-.1, 0., 0.]])
+        unit = .001 * self.b / self.h
+        control = dict(self.pred, gradient_Ha_Bohr=[[0., 3*unit, 0.], [0., 0., -4*unit]])
+        a = labels.compare(target, bad, 'ase2014', control)
+        b = labels.compare(self.row, self.pred, 'ase2014', dict(control, converged=False))
+        self.assertFalse(a['labels']['passed'])
+        self.assertAlmostEqual(a['labels']['net_force_meV_A'], 0.)
+        self.assertAlmostEqual(a['labels']['label_net_force_meV_A'], 5.)
+        self.assertAlmostEqual(a['fp64_labels']['net_force_meV_A'], 5.)
+        self.assertAlmostEqual(a['labels']['max_force_meV_A'], 203.)
+        main = labels.summary([a, b], 'labels')
+        ref = labels.summary([a, b], 'fp64_labels')
+        self.assertAlmostEqual(main['median_label_net_force_meV_A'], 2.5)
+        self.assertAlmostEqual(ref['median_label_net_force_meV_A'], 5.)
+        self.assertAlmostEqual(ref['max_net_force_meV_A'], 5.)
+        self.assertNotIn('max_net_force_meV_A', labels.summary([a, b], 'numerical'))
+
     def test_strict_thresholds(self):
         self.assertFalse(labels.errors(-.00015, 0., 1)['passed'])
         self.assertFalse(labels.errors(0., .005, 1)['passed'])

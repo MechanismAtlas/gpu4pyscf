@@ -821,3 +821,23 @@ and small profile logs use `j{letter}_Brook26` with letters b, d, e,
 f, g, h, i and k and suffixes `single`, `P21`, `P42`, `P63`, `CF`,
 `Sust`, `Acc` and `Gas`. The response check logs end in `fm_GMM`
 and `fn_Mcheck`.
+
+### Net force on isolated molecules
+
+A uniform translation of an isolated molecule leaves the molecular energy
+unchanged. For the same twenty structures used in the derivative diagnostic
+we summed the raw Cartesian force vectors, then took the length of the
+result for each structure. All values below are in meV/Å.
+
+| Source | Median | Maximum |
+|---|---:|---:|
+| Published OMol25 | 0.000103 | 0.000218 |
+| Fixed-grid FP64 | 4.7984 | 20.2322 |
+| Moving-grid FP64 | 2.46e-8 | 6.52e-7 |
+| Fifth build with grid response | 1.51e-8 | 1.64e-7 |
+
+The fixed and moving FP64 calculations agreed in energy within 1.1e-11 Ha
+on every molecule. Including the motion of the atom-centered grids restored force
+balance to within 1e-6 meV/Å for this panel. The energy and individual force
+checks against published values still fail. No net force was subtracted.
+The fifth build measurements are from `022mja9z00fj1d807lfp_Br20`.

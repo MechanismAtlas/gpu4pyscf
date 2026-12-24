@@ -248,6 +248,14 @@ Groups of size one give no information about relative energies. These
 statistics leave the individual absolute energy and maximum force checks
 unchanged.
 
+For isolated molecules, `net_force_meV_A` is the Euclidean norm of the
+vector sum of all predicted forces. The corresponding sum for the published
+forces is `label_net_force_meV_A`. The median and maximum in each comparison
+cover the same converged structures on both sides. This tests invariance of
+the energy to a uniform translation. The scorer leaves the original forces
+intact. A small force sum can coexist with large errors on individual atoms.
+For an embedded system, the QM forces alone need not sum to zero.
+
 External comparisons use the [ASE ORCA reader](https://gitlab.com/ase/ase/-/blob/master/ase/io/orca.py)
 and [ASE 2014 unit convention](https://gitlab.com/ase/ase/-/blob/master/ase/units.py)
 for converting Hartree and Bohr. `--units cert` reproduces the constants in
