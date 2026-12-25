@@ -23,6 +23,35 @@ inline uint32_t key(float x) {
 constexpr int bits = 11;
 constexpr int buckets = 1 << bits;
 constexpr int mask = buckets - 1;
+
+
+inline void sort_passes(size_t hist[3][buckets], std::vector<Entry> &a, std::vector<Entry> &b) {
+    for (int t = 0; t < 3; ++t) {
+        size_t acc = 0;
+        size_t *next = hist[t];
+        for (int i = 0; i < buckets; ++i) {
+            size_t z = next[i];
+            next[i] = acc;
+            acc += z;
+        }
+        for (auto v : a)
+            b[next[(v.value >> (bits * t)) & mask]++] = v;
+        a.swap(b);
+    }
+}
+
+// A 256 x 256 x 256 grid is used only to choose neighboring work items.
+// Neither the original centers nor the screening bounds are rounded.
+inline uint32_t spread(uint32_t x) {
+    x = (x | (x << 16)) & 0x030000ffu;
+    x = (x | (x << 8)) & 0x0300f00fu;
+    x = (x | (x << 4)) & 0x030c30c3u;
+    return (x | (x << 2)) & 0x09249249u;
+}
+
+struct Center {
+    double a, x[3];
+};
 } // namespace md_pairs
 
 // Match argsort(bounds, kind='stable')[::-1] within an angular class.
@@ -43,18 +72,7 @@ extern "C" int md_order_pairs(const uint32_t *pairs, const float *bounds, uint32
             ++hist[1][(u >> bits) & mask];
             ++hist[2][u >> (2 * bits)];
         }
-        for (int t = 0; t < 3; ++t) {
-            size_t acc = 0;
-            size_t *next = hist[t];
-            for (int i = 0; i < buckets; ++i) {
-                size_t z = next[i];
-                next[i] = acc;
-                acc += z;
-            }
-            for (auto v : a)
-                b[next[(v.value >> (bits * t)) & mask]++] = v;
-            a.swap(b);
-        }
+        sort_passes(hist, a, b);
         for (size_t i = 0; i < size; ++i) {
             uint32_t j = a[size - 1 - i].index;
             ids[i] = pairs[j];
@@ -268,4 +286,110 @@ extern "C" int exchange_first(int *addr, int pairs, int n) {
     } catch (...) {
         return 0;
     }
+}
+
+// Stable sort within one angular class. Keep each packed shell pair
+// and its Schwarz bound together. The caller passes separate outputs.
+extern "C" int md_spatial_pairs(const double *alpha, const double *xyz, int nbas,
+                                const uint32_t *ids, const float *bounds, uint32_t *out, float *q,
+                                int n) {
+    using namespace md_pairs;
+    if (!ids || !bounds || !alpha || !xyz || !out || !q || n < 1 || nbas < 1 || nbas > 65535 ||
+        ids == out || q == bounds)
+        return 1;
+    try {
+        std::vector<Center> data(nbas);
+        double lo[3] = {xyz[0], xyz[1], xyz[2]};
+        double hi[3] = {xyz[0], xyz[1], xyz[2]};
+        for (int i = 0; i < nbas; ++i) {
+            if (!(alpha[i] > 0.) || !std::isfinite(alpha[i])) return 2;
+            for (int d = 0; d < 3; ++d) {
+                double x = xyz[i * 3 + d];
+                if (!std::isfinite(x)) return 2;
+                lo[d] = std::min(lo[d], x);
+                hi[d] = std::max(hi[d], x);
+            }
+        }
+        for (int i = 0; i < nbas; ++i) {
+            data[i].a = alpha[i];
+            for (int d = 0; d < 3; ++d) {
+                double x = (xyz[i * 3 + d] - lo[d]) / (hi[d] - lo[d] + 1.e-9);
+                if (!(x >= 0. && x <= 1.)) return 2;
+                data[i].x[d] = x * (256. * alpha[i]);
+                if (!std::isfinite(data[i].x[d])) return 2;
+            }
+        }
+        std::vector<Entry> a(n), b(n);
+        size_t hist[3][buckets] = {};
+        for (int i = 0; i < n; ++i) {
+            unsigned id = ids[i];
+            unsigned u = id / nbas, v = id % nbas;
+            if (u >= unsigned(nbas)) return 2;
+            const Center &first = data[u], &second = data[v];
+            const double p = first.a + second.a;
+            const double inv = 1. / p;
+            if (!std::isfinite(inv) || !std::isfinite(p)) return 2;
+            // Bucket nearby product widths together. Only the sort key is rounded.
+            unsigned octave = unsigned(std::clamp(127 - std::ilogb(p), 0, 255));
+            uint32_t key = octave << 24;
+            for (int d = 0; d < 3; ++d) {
+                double x = (first.x[d] + second.x[d]) * inv;
+                key |= spread(uint32_t(std::min(255., x))) << d;
+            }
+            a[i] = {key, uint32_t(i)};
+            ++hist[0][key & mask];
+            ++hist[1][(key >> bits) & mask];
+            ++hist[2][key >> (2 * bits)];
+        }
+        sort_passes(hist, a, b);
+        for (int i = 0; i < n; ++i) {
+            const auto id = a[i].index;
+            out[i] = ids[id];
+            q[i] = bounds[id];
+        }
+        return 0;
+    } catch (...) {
+        return 3;
+    }
+}
+
+// Expand the screened shell list into AO addresses in panel order. The
+// j AO is the outer coordinate within each shell pair. Diagonal blocks
+// include all off-diagonal AO pairs in a single shell as well.
+extern "C" int df_pair_addresses(const uint32_t *pairs, int count,
+                                  const int32_t *loc, int nbas,
+                                  const int32_t *order, int nao,
+                                  int64_t *addr, int size,
+                                  int64_t *diag, int capacity)
+{
+    if (!pairs || !loc || !order || !addr || !diag || count <= 0 ||
+        nbas <= 0 || nbas > 65535 || nao <= 0 || loc[0] != 0 ||
+        loc[nbas] != nao || size <= 0 || capacity < 0)
+        return -1;
+    int pos = 0;
+    int ndiag = 0;
+    for (int q = 0; q < count; ++q) {
+        const uint32_t i = pairs[q] / uint32_t(nbas);
+        const uint32_t j = pairs[q] % uint32_t(nbas);
+        if (i >= uint32_t(nbas))
+            return -1;
+        const int i0 = loc[i], i1 = loc[i+1], j0 = loc[j], j1 = loc[j+1];
+        if (i0 < 0 || j0 < 0 || i1 > nao || j1 > nao || i1 <= i0 || j1 <= j0)
+            return -1;
+        const int64_t len = int64_t(i1 - i0) * (j1 - j0);
+        if (len > size - pos)
+            return -1;
+        if (i == j) {
+            if (len > capacity - ndiag)
+                return -1;
+            for (int k = 0; k < len; ++k)
+                diag[ndiag++] = pos + k;
+        }
+        for (int b = j0; b < j1; ++b) {
+            const int col = order[b];
+            for (int a = i0; a < i1; ++a)
+                addr[pos++] = int64_t(order[a]) * nao + col;
+        }
+    }
+    return pos == size ? ndiag : -1;
 }

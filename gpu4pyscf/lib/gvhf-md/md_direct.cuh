@@ -327,4 +327,217 @@ __global__ static void ip1_kernel(RysIntEnvVars envs, AuxArgs args, int *sp,
     });
 }
 
+
+// The large-t branch of boys_small::evaluate gives
+//   g_n = const * (p.a * ak)^(-3/2) / r * (2n-1)!! * (-1/r^2)^n
+// including all prefactors. At fixed center and order the entire Hermite
+// contraction depends on the primitive exponent only through ak^(-3/2).
+// The last exponent of each tight prefix can represent that entire prefix.
+struct RadialShell {
+    double xyz[3], exponent, reciprocal;
+    int end, offset;
+};
+
+__device__ inline void prefix_block(const RysIntEnvVars &envs, const AuxArgs &args, int k0, int k1,
+                                    RadialShell *shells, double *prefix) {
+    int start = k0;
+    while (start < k1) {
+        const int *b0 = envs.bas + start * BAS_SLOTS;
+        const double *r = envs.env + b0[PTR_BAS_COORD];
+        int l = b0[ANG_OF], end = start;
+        double prior = 0.;
+        // Split at every exponent inversion. Inputs need no special ordering.
+        while (end < k1) {
+            const int *b = envs.bas + end * BAS_SLOTS;
+            double ak = envs.env[b[PTR_EXP]];
+            if (end != start &&
+                (b[PTR_BAS_COORD] != b0[PTR_BAS_COORD] || b[ANG_OF] != l || ak > prior))
+                break;
+            prior = ak;
+            ++end;
+        }
+        for (int k = start; k < end; ++k) {
+            const int *b = envs.bas + k * BAS_SLOTS;
+            const double ak = envs.env[b[PTR_EXP]];
+            const int i = k - envs.nbas;
+            const int off = args.aux_loc[i];
+            shells[i] = RadialShell{{r[0], r[1], r[2]}, ak, 1. / ak, end - envs.nbas, off};
+            const double f = k == start ? 0. : ak / shells[i - 1].exponent;
+            const double scale = f * sqrt(f);
+            const int prev = k == start ? 0 : shells[i - 1].offset;
+            for (int u = 0; u < nterms(l); ++u) {
+                const auto h = powers(l, u);
+                if ((l - h.x - h.y - h.z) % 2 != 0) continue;
+                double val = args.aux[off + u];
+                if (k != start) val += scale * prefix[prev + u];
+                prefix[off + u] = val;
+            }
+        }
+        start = end;
+    }
+}
+
+template <int L, int LK>
+__device__ inline void grouped_pair(const Pair &center, double *sum, const double *aux,
+                                    const RadialShell *shells, const double *prefix, int k0,
+                                    int k1) {
+    constexpr double limit = .125 * boys_small::bin_count<L + LK> * (1. + 1.e-12);
+    // Leave a rounding margin at the asymptotic transition.
+    const double inv = 1. / center.a;
+    for (int k = k0; k < k1;) {
+        const auto &first = shells[k];
+        const int end = first.end;
+        const double x = center.x - first.xyz[0];
+        const double y = center.y - first.xyz[1];
+        const double z = center.z - first.xyz[2];
+        const double cutoff = (x * x + y * y + z * z) / limit - inv;
+        int last = k;
+        // 1/theta = 1/p.a + 1/ak. Only skip if the entire prefix uses
+        // the same asymptotic branch as the original Boys evaluation.
+        while (last + 1 < end && shells[last + 1].reciprocal <= cutoff)
+            ++last;
+        for (int j = last; j < end; ++j) {
+            const auto &s = shells[j];
+            const double *v = (j == last ? prefix : aux) + s.offset;
+            contract<false, L, LK>(center, first.xyz, s.exponent, PI_FAC, v, sum);
+        }
+        k = end;
+    }
+}
+
+static_assert(sizeof(RadialShell) == 6 * sizeof(double));
+
+__global__ static void prepare_radial(RysIntEnvVars envs, AuxArgs args, const int *ks,
+                                      RadialShell *shells, double *prefix, int n) {
+    setup_context();
+    int k = blockIdx_x * blockDim_x + threadIdx_x;
+    if (k < n && envs.bas[ks[k] * BAS_SLOTS + ANG_OF] <= 2) {
+        prefix_block(envs, args, ks[k], ks[k + 1], shells, prefix);
+    }
+}
+
+template <int Limit>
+__global__ static void aux_radial_kernel(RysIntEnvVars envs, AuxArgs args, const int *sp,
+                                         const int *ks, const uint32_t *pairs,
+                                         const RadialShell *shells, const double *prefix) {
+    setup_context();
+    int p = gridDim_x - blockIdx_x - 1;
+    int k = gridDim_y - blockIdx_y - 1;
+    int lij = pair_order(envs, pairs[sp[p]]);
+    int lk = envs.bas[ks[k] * BAS_SLOTS + ANG_OF];
+    constexpr int first = Limit == 2 ? 0 : Limit - 1;
+    dispatch<first, Limit>(lij, lk, [&](auto i, auto j) {
+        constexpr int l = i.value;
+        constexpr int a = j.value;
+        if constexpr (a <= 2) {
+            constexpr int count = nterms(l);
+            for (int t = sp[p] + threadIdx_x; t < sp[p + 1]; t += blockDim_x) {
+                const Pair center(envs, pairs[t]);
+                double sum[count] = {};
+                grouped_pair<l, a>(center, sum, args.aux, shells, prefix, ks[k] - envs.nbas,
+                                   ks[k + 1] - envs.nbas);
+                double *dest = args.out + args.loc[t];
+#pragma unroll
+                for (int v = 0; v < count; ++v)
+                    atomicAdd(dest + v, sum[v]);
+            }
+            return;
+        }
+        auxiliary<false, l, a>(envs, args, sp[p], sp[p + 1], ks[k], ks[k + 1], pairs);
+    });
+}
+
+// Evaluate two consecutive same-center shells. The diffuse one is always
+// needed. Its asymptotic contribution also gives the tight one after
+// rescaling. Separate the primitive normalization from _dot_Et so even
+// a zero contraction coefficient is safe.
+template <int L, int LK>
+__device__ inline void density_pair(const Pair &p, const double *r, double tight, double diffuse,
+                                    double ratio, const double *dm, double *sum_tight,
+                                    double *sum_diffuse) {
+    constexpr int count = nterms(LK);
+    constexpr double limit = .125 * boys_small::bin_count<L + LK> * (1. + 1.e-12);
+    const double x = p.x - r[0], y = p.y - r[1], z = p.z - r[2];
+    const bool far = (x * x + y * y + z * z) * (p.a * diffuse) >= limit * (p.a + diffuse);
+    double tmp[count] = {};
+    contract<true, L, LK>(p, r, diffuse, PI_FAC, dm, tmp);
+#pragma unroll
+    for (int i = 0; i < count; ++i)
+        sum_diffuse[i] += tmp[i];
+    if (far) {
+#pragma unroll
+        for (int i = 0; i < count; ++i)
+            sum_tight[i] += tmp[i] * ratio;
+    } else {
+        contract<true, L, LK>(p, r, tight, PI_FAC, dm, sum_tight);
+    }
+}
+
+__device__ inline bool siblings(const RysIntEnvVars &envs, int k, int nk) {
+    if (k + 1 >= envs.nbas + nk) return false;
+    const int *t = envs.bas + k * BAS_SLOTS;
+    const int *d = t + BAS_SLOTS;
+    return t[PTR_BAS_COORD] == d[PTR_BAS_COORD] && t[ANG_OF] == d[ANG_OF] && t[NPRIM_OF] == 1 &&
+           d[NPRIM_OF] == 1 && envs.env[t[PTR_EXP]] >= envs.env[d[PTR_EXP]];
+}
+
+template <int L, int LK>
+__device__ inline void density_double(const RysIntEnvVars &envs, const JKMatrix &jk, int p0, int p1,
+                                      int k, const uint32_t *pairs, const int *loc,
+                                      const Pair *centers) {
+    setup_context();
+    const int *t = envs.bas + k * BAS_SLOTS;
+    const int *d = t + BAS_SLOTS;
+    const double *r = envs.env + t[PTR_BAS_COORD];
+    const double tight = envs.env[t[PTR_EXP]];
+    const double diffuse = envs.env[d[PTR_EXP]];
+    const double w = diffuse / tight;
+    const double ratio = w * sqrt(w);
+    constexpr int ncart = (LK + 1) * (LK + 2) / 2;
+    double vt[nterms(LK)] = {}, vd[nterms(LK)] = {};
+    for (int p = p0 + threadIdx_x; p < p1; p += blockDim_x) {
+        Pair center = centers ? centers[p] : Pair(envs, pairs[p]);
+        density_pair<L, LK>(center, r, tight, diffuse, ratio, jk.dm + loc[p], vt, vd);
+    }
+    double ot[ncart], od[ncart];
+    _dot_Et<LK>(ot, vt, tight);
+    _dot_Et<LK>(od, vd, diffuse);
+    const double ct = envs.env[t[PTR_COEFF]] * (LK % 2 ? -1. : 1.);
+    const double cd = envs.env[d[PTR_COEFF]] * (LK % 2 ? -1. : 1.);
+    const int at = envs.ao_loc[k] - envs.ao_loc[envs.nbas];
+    const int ad = envs.ao_loc[k + 1] - envs.ao_loc[envs.nbas];
+#pragma unroll
+    for (int i = 0; i < ncart; ++i) {
+        double rt = sycl::reduce_over_group(item.get_group(), ot[i], sycl::plus<double>());
+        double rd = sycl::reduce_over_group(item.get_group(), od[i], sycl::plus<double>());
+        if (threadIdx_x == 0) {
+            atomicAdd(jk.vj + at + i, rt * ct);
+            atomicAdd(jk.vj + ad + i, rd * cd);
+        }
+    }
+}
+
+template <int Limit>
+__global__ static void dm_radial_kernel(RysIntEnvVars envs, JKMatrix jk, int *sp, uint32_t *pairs,
+                                        int *loc, const Pair *centers) {
+    setup_context();
+    int p = gridDim_y - blockIdx_y - 1;
+    int u = gridDim_x - blockIdx_x - 1;
+    int k = u + envs.nbas;
+    const int lij = pair_order(envs, pairs[sp[p]]);
+    const int lk = envs.bas[k * BAS_SLOTS + ANG_OF];
+    constexpr int first = Limit == 2 ? 0 : Limit - 1;
+    dispatch<first, Limit>(lij, lk, [&](auto i, auto j) {
+        constexpr int l = i.value;
+        constexpr int a = j.value;
+        if constexpr (a <= 2) {
+            if (siblings(envs, k - (u & 1), gridDim_x)) {
+                if ((u & 1) == 0)
+                    density_double<l, a>(envs, jk, sp[p], sp[p + 1], k, pairs, loc, centers);
+                return;
+            }
+        }
+        density<l, a>(envs, jk, sp[p], sp[p + 1], k, pairs, loc, centers);
+    });
+}
 } // namespace md_direct

@@ -40,6 +40,61 @@ def contract_int3c2e_auxvec(mol, auxmol, auxvec, int3c2e_opt=None):
     vj = int3c2e_opt.contract_auxvec(auxvec)
     return int3c2e_opt.mol.apply_CT_mat_C(vj)
 
+
+def _radial_plan(mol, auxmol, pairs):
+    """Use spatially ordered radial contractions for long Coulomb pair lists."""
+    if (mol.omega or mol.mol.nao < 2048 or len(pairs) < 2**17 or len(pairs) >= 2**31
+            or mol.nbas >= 65536 or not pairs.flags.c_contiguous or pairs.dtype != np.uint32):
+        return False
+    from gpu4pyscf.lib import multi_gpu
+    from gpu4pyscf.lib.onemkl_lapack import libonemkl
+    from pyscf.gto.mole import NPRIM_OF
+    return (multi_gpu.num_devices == 1 and np.all(auxmol._bas[:, NPRIM_OF] == 1)
+            and hasattr(libonemkl, 'md_spatial_pairs')
+            and hasattr(libvhf_md, 'sycl_contract_dm_radial')
+            and hasattr(libvhf_md, 'sycl_contract_auxvec_radial'))
+
+
+def _spatial_pairs(mol, pairs, bounds, classes):
+    """Permute within angular classes, preserving each pair and its exact bound."""
+    from gpu4pyscf.lib.onemkl_lapack import libonemkl
+    alpha = np.ascontiguousarray(mol._env[mol._bas[:, PTR_EXP]], dtype=np.float64)
+    xyz = np.ascontiguousarray(mol.atom_coords()[mol._bas[:, ATOM_OF]], dtype=np.float64)
+    assert pairs.dtype == np.uint32 and pairs.flags.c_contiguous
+    assert bounds.dtype == np.float32 and bounds.flags.c_contiguous
+    assert bounds.shape == pairs.shape and pairs.ndim == 1
+    out, q = np.empty_like(pairs), np.empty_like(bounds)
+
+    def ptr(x):
+        return ctypes.c_void_p(x.ctypes.data)
+
+    for i, j in classes:
+        if j - i < 64:
+            out[i:j], q[i:j] = pairs[i:j], bounds[i:j]
+            continue
+        err = libonemkl.md_spatial_pairs(ptr(alpha), ptr(xyz), mol.nbas, ptr(pairs[i:j]),
+                                         ptr(bounds[i:j]), ptr(out[i:j]), ptr(q[i:j]), j-i)
+        if err:
+            raise RuntimeError('Coulomb pair ordering failed')
+    return out, q
+
+
+def _radial_offsets(auxmol, start):
+    """Group complete runs of co-centered primitives within each angular class."""
+    offsets = []
+    atom = auxmol._bas[:, ATOM_OF]
+    i = end = 0
+    for count in auxmol.l_ctr_counts:
+        end += int(count)
+        while i < end:
+            offsets.append(start + i)
+            i = min(i + 12, end)
+            while i < end and atom[i-1] == atom[i]:
+                i += 1
+    offsets.append(start + end)
+    return np.asarray(offsets, dtype=np.int32)
+
+
 class Int3c2eOpt:
     def __init__(self, mol, auxmol):
         self.mol = mol
@@ -114,6 +169,11 @@ class Int3c2eOpt:
         self.shl_pair_idx = shl_pair_idx = np.hstack(shl_pair_idx)
         self._q_cond_all = np.hstack(q_cond_list).astype(np.float32)
         self._pair_class_spans = pair_class_spans
+        self._radial = host and _radial_plan(mol, auxmol, shl_pair_idx)
+        if self._radial:
+            shl_pair_idx, self._q_cond_all = _spatial_pairs(
+                mol, shl_pair_idx, self._q_cond_all, pair_class_spans)
+            self.shl_pair_idx = shl_pair_idx
         ls = np.asarray(mol._bas[:,ANG_OF], dtype=np.int32)
         li, lj = np.divmod(shl_pair_idx, mol.nbas)
         ll = ls[li] + ls[lj]
@@ -133,13 +193,16 @@ class Int3c2eOpt:
         l_aux = auxmol._bas[:,ANG_OF]
         nf3_aux = (l_aux+1)*(l_aux+2)*(l_aux+3)//6
         self.aux_xyz_loc = np.asarray(np.append(0, np.cumsum(nf3_aux)), dtype=np.int32)
-        ksh_offsets = []
-        k0 = k1 = mol.nbas
-        for n in auxmol.l_ctr_counts:
-            k0, k1 = k1, k1 + n
-            ksh_offsets.append(np.arange(k0, k1, aux_chunk, dtype=np.int32))
-        ksh_offsets.append(np.int32(k1))
-        self.ksh_offsets = np.hstack(ksh_offsets).astype(np.int32)
+        if self._radial:
+            self.ksh_offsets = _radial_offsets(auxmol, mol.nbas)
+        else:
+            ksh_offsets = []
+            k0 = k1 = mol.nbas
+            for n in auxmol.l_ctr_counts:
+                k0, k1 = k1, k1 + n
+                ksh_offsets.append(np.arange(k0, k1, aux_chunk, dtype=np.int32))
+            ksh_offsets.append(np.int32(k1))
+            self.ksh_offsets = np.hstack(ksh_offsets).astype(np.int32)
         self._gpu_cache = {}
         return self
 
@@ -351,7 +414,8 @@ class Int3c2eOpt:
             # Keep the working buffer below 32 MiB even on very large bases.
             npair = len(shl_pair_idx)
             if omega == 0 and 256 <= npair <= 2**20:
-                prepared = getattr(libvhf_md, 'sycl_contract_dm_centers', None)
+                name = 'sycl_contract_dm_radial' if self._radial else 'sycl_contract_dm_centers'
+                prepared = getattr(libvhf_md, name, None)
                 if prepared is not None:
                     centers = cp.empty((npair, 4), dtype=np.float64)
                     fn_dm = prepared
@@ -519,6 +583,15 @@ class Int3c2eOpt:
             vj_xyz = cp.zeros((n_dm, vj_xyz_size))
             vj = cp.zeros((n_dm, nao, nao))
             stream = cp.cuda.get_current_stream()
+            fn_aux = libvhf_md.contract_int3c2e_auxvec
+            prefix = ()
+            if self._radial and omega == 0:
+                # One six-word descriptor per shell and a prefix sum for each
+                # Hermite component. The native layout is checked at compile time.
+                shells = cp.empty((auxmol.nbas, 6), dtype=np.float64)
+                sums = cp.empty_like(aux_xyz)
+                fn_aux = libvhf_md.sycl_contract_auxvec_radial
+                prefix = (ctypes.c_void_p(shells.data.ptr), ctypes.c_void_p(sums.data.ptr))
             for i_dm in range(n_dm):
                 libvhf_md.aux_to_Rt(
                     ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
@@ -528,7 +601,7 @@ class Int3c2eOpt:
                     ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(auxmol.nbas),
                     ctypes.c_void_p(stream.ptr))
-                err = libvhf_md.contract_int3c2e_auxvec(
+                err = fn_aux(*prefix,
                     ctypes.cast(vj_xyz[i_dm].data.ptr, ctypes.c_void_p),
                     ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(1), ctypes.c_int(naux),

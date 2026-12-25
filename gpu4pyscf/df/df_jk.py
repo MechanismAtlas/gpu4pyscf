@@ -831,6 +831,27 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         _fp16_sc_fl = {}
         _fp16_sc_r = {}
         _fp16_sync_each = (os.environ.get('GPU4PYSCF_K_SFP16_SYNC_EACH', '0') == '1')
+        # Only complete, single-density, restricted K builds can share a
+        # reference. Coarse and row-selected predictors have their own order.
+        save_gram = center = aligned = rotation = None
+        gram_overlap = getattr(dfobj, '_gram_overlap', None)
+        if (gram_overlap is not None and sparse is not None and not sparse.direct
+                and _use_split_fp16 and not _fp16_sync_each and nao >= 3072
+                and nspin == n_dm == 1 and dm_factor_mode == 0 and not with_j
+                and getattr(dfobj, '_exchange_prediction', None) is None
+                and not getattr(dfobj, '_coarse_exchange', False)):
+            from gpu4pyscf.df._sparse_exchange import CenteredGram
+            # factor_l is the reduced-precision GEMM input by this point.
+            # Align in FP64 using the occupied factors of the input density.
+            orbitals = dm_factor_l.reshape(nao, nocc)
+            previous = getattr(dfobj, '_centered_gram', None)
+            if previous is None and occupied_fit is None:
+                save_gram = CenteredGram.start(
+                    dfobj, sparse, orbitals, get_avail_mem(exclude_memory_pool=True))
+            elif previous is not None and previous.exchange is sparse:
+                aligned, rotation = previous.align(dfobj, orbitals, gram_overlap)
+                if rotation is not None:
+                    center = previous
         if _use_u16_pair:
             if _use_split_bf16:
                 from gpu4pyscf.lib.dpnp_helper import split_to_bf16_pair as _split_u16
@@ -862,8 +883,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                         _split_u16(fl_c, fl_hi, fl_lo)
                         _fp16_sc_fl[(s, i0)] = 1.0
                     else:
-                        _sf = _fp16_pow2_scale(float(cp.max(cp.abs(fl_c))))
-                        _split_u16(fl_c, fl_hi, fl_lo, pre_scale=_sf)
+                        orbital = fl_c if aligned is None else aligned
+                        _sf = _fp16_pow2_scale(float(cp.max(cp.abs(orbital))))
+                        _split_u16(orbital, fl_hi, fl_lo, pre_scale=_sf)
                         _fp16_sc_fl[(s, i0)] = _sf
                     fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
         elif _use_split_tf32:
@@ -911,10 +933,17 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 # The leading block can dominate many of the subsequent
                 # FP32 row products. Accumulate the smaller contributions
                 # separately and add the eight partial Gram matrices in FP64.
-                if (not sparse.direct and not coarse and
+                if (center is None and not sparse.direct and not coarse and
                         32 * nao**2 < get_avail_mem(exclude_memory_pool=True) // 8):
                     partial_gram = cp.zeros((8, nao, nao), dtype=numpy.float32)
-            blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, selected, offsets=offsets)
+            panel_rows = selected
+            if coarse and nao >= 3072:
+                # This guess does not contribute to the prediction tails.
+                # Subsequent full builds and the gradient use every row.
+                panel_rows = sparse.coarse_rows(dfobj)
+                if panel_rows is not None:
+                    offsets = None
+            blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, panel_rows, offsets=offsets)
         for ib, (cderi, cderi_tril) in enumerate(blocks):
             if selected is not None and ib * blksize == prediction.cut:
                 prediction.capture(vk, vk_cross, _used_syrk)
@@ -949,7 +978,12 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             if sparse is not None:
                                 if sparse.can_split and not _use_split_bf16 and not _fp16_sync_each:
                                     scale = _fp16_sc_r.get((s, i0))
-                                if scale is None:
+                                if save_gram is not None:
+                                    r_hi = save_gram.reference[ib]
+                                if center is not None:
+                                    center.project(ib, r_hi, r_lo, a1,
+                                                   out=rhok if occupied_fit is not None else None)
+                                elif scale is None:
                                     sparse.contract(rhok, a1, coarse=coarse)
                                 else:
                                     sparse.contract_split(
@@ -970,6 +1004,15 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     contract('iLk,il->Lkl', rhok, fl_c,
                                              out=occupied_fit[occ_start:occ_start+nL])
                                     occ_start += nL
+                            if center is not None:
+                                # The kernel scales the difference by an extra 64.
+                                weight = 1. / (64. * center.scale**2)
+                                err = gemm_u16(1, 0, nao, nao, k_dim, weight,
+                                               int(r_lo.data.ptr), k_dim, int(r_hi.data.ptr), k_dim,
+                                               1., int(vk_cross[s, i0].data.ptr), nao)
+                                if err:
+                                    raise RuntimeError('SYCL exchange Gram update failed')
+                                continue
                             if _use_split_bf16:
                                 _split_u16(rhok, r_hi, r_lo)
                                 a2 = 1.0
@@ -1182,6 +1225,21 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 else:
                     vk = cp.sum(partial_gram, axis=0, dtype=numpy.float64).reshape(vk.shape)
                     partial_gram = None
+                if save_gram is not None and _used_syrk:
+                    save_gram.scale = _fp16_sc_r[(0, 0)]
+                    save_gram.gram = vk.copy()
+                    dfobj._centered_gram = save_gram
+                if center is not None:
+                    # A nonfinite scaled residual invalidates this update.
+                    # Retry the whole contraction in the original orbital basis.
+                    if not bool(cp.all(cp.isfinite(vk_cross))):
+                        dfobj._gram_overlap = None
+                        vars(dfobj).pop('_centered_gram', None)
+                        return proc()
+                    vk = center.gram.copy()
+                    _used_syrk = True
+                    if occupied_fit is not None:
+                        center.restore(occupied_fit, rotation)
                 vkc64 = vk_cross.astype(numpy.float64)
                 vk += vkc64 + vkc64.transpose(0, 1, 3, 2)
                 vk_cross = vkc64 = None

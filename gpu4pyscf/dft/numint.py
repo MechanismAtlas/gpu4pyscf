@@ -670,6 +670,83 @@ def _mgga_occupied_weights(orbitals, wv, out):
         raise RuntimeError('mgga_occupied_weights failed')
 
 
+def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
+                 coeff_work, orbital_work, xc_work, action, matrix):
+    """Submit the fixed-grid FP64 density and restricted potential as one loop.
+
+    The working arrays belong to this integration. The AO values and projections
+    of each block can be overwritten as soon as its contribution has been
+    scattered on the same in-order queue. All indices use the sorted AO basis.
+    """
+    mol = opt._sorted_mol
+    kernel = getattr(libgdft, 'GDFT_rks_panels', None)
+    if (kernel is None or num_devices != 1 or mol.cart or not density.size
+            or coeff.size >= 2**31 - 256 or coeff.dtype != np.float64
+            or not coeff.flags.c_contiguous or potential.dtype != np.float64
+            or not potential.flags.c_contiguous or not grids.weights.flags.c_contiguous
+            or grids.coords.dtype != np.float64 or grids.weights.dtype != np.float64
+            or grids.coords.shape != (density.size, 3) or grids.weights.shape != density.shape
+            or any(s <= 0 or s >= 2**31 or s % 8 for s in grids.coords.strides)
+            or mol._bas[:, 1].max(initial=0) > 3 or not mol._bas.flags.c_contiguous
+            or mol._bas.shape[1] != 8 or mol._bas.dtype != np.int32):
+        return False
+    rows = grids.get_non0ao_idx(opt)
+    runs = len(opt.l_ctr_offsets) - 1
+    n, nocc = coeff.shape
+    size = density.size
+    if not (0 < runs <= 32 and len(rows) == (size + block_size - 1) // block_size
+            and opt.l_ctr_offsets.dtype == np.int32 and opt.l_ctr_offsets.flags.c_contiguous
+            and potential.shape == (n, nocc if action is not None else n)
+            and n == mol.nao and energy.size == size):
+        return False
+    # Panel and work pointer layouts match those in gdft/rks_panels.cuh.
+    if len(matrix) != 5:
+        return False
+    if action is None:
+        limit = n * block_size
+        if any(x is None or not x.flags.c_contiguous or x.size < required or x.dtype != dt
+               for x, required, dt in zip(matrix, (4 * limit, 4 * limit, 4 * limit, limit, n * n),
+                                      (np.uint16,) * 4 + (np.float32,))):
+            return False
+    elif (not action.flags.c_contiguous or action.size < 4 * nocc * block_size
+          or action.dtype != np.float64):
+        return False
+    if any(a.dtype != np.float64 or not a.flags.c_contiguous or a.size < needed
+           for a, needed in ((coeff_work, n * nocc), (orbital_work, 4 * nocc * block_size),
+                             (xc_work, 5 * block_size), (density, size), (energy, size))):
+        return False
+    desc = np.empty(len(rows), dtype=np.dtype([('points', np.int32), ('width', np.int32),
+                    ('idx', np.uintp), ('shell', np.uintp), ('loc', np.uintp),
+                    ('offsets', np.uintp)], align=True))
+    largest = 0
+    for i, (pad, idx, sh, offsets, loc) in enumerate(rows):
+        points = min(block_size, size - i * block_size)
+        if (pad or not 0 < len(idx) <= n or len(sh) == 0 or len(loc) != len(sh) + 1
+                or len(offsets) != runs+1 or offsets[-1] != len(sh) or offsets[0] != 0
+                or any(x.dtype != np.int32 or not x.flags.c_contiguous
+                       for x in (idx, sh, loc, offsets))):
+            return False
+        desc[i] = (points, len(idx), idx.data.ptr, sh.data.ptr, loc.data.ptr,
+                   offsets.ctypes.data)
+        largest = max(largest, points * len(idx))
+    if largest * 4 >= 2**31 or 4 * nocc * block_size >= 2**31:
+        return False
+    ao = cupy.empty(4 * largest, dtype=np.float64)
+    rho = cupy.empty((5, block_size), dtype=np.float64)
+    buffers = (grids.coords, grids.weights, coeff, potential, density, energy, ao,
+               coeff_work, orbital_work, xc_work, rho, action, *matrix)
+    pointers = np.asarray([v.data.ptr if v is not None else 0 for v in buffers], dtype=np.uintp)
+    stride, axis = (int(s) // 8 for s in grids.coords.strides)
+    ptr = ctypes.c_void_p
+    err = kernel(ptr(cupy.cuda.get_current_stream().ptr), ctypes.byref(opt.envs_cache),
+                 ptr(mol._bas.ctypes.data), ptr(opt.l_ctr_offsets.ctypes.data),
+                 runs, n, nocc, len(rows), ptr(desc.ctypes.data), ptr(pointers.ctypes.data),
+                 stride, axis)
+    if err:
+        raise RuntimeError('SYCL restricted grid integration failed')
+    return True
+
+
 def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                  verbose=None, with_lapl=False, device_id=0, hermi=1):
     ''' nr_rks task on given device
@@ -744,7 +821,8 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         subspace = getattr(ni, '_occupied_vxc', None)
         action = (subspace is not None and subspace.enabled and subspace.reference is not None
                   and num_devices == 1 and wb97mv is not None and mo_coeff is not None
-                  and hermi == 1 and nocc > 0 and bool(cupy.all((mo_occ == 0) | (mo_occ == 2))))
+                  and hermi == 1 and nocc > 0
+                  and (shell_occ == mo_occ.size or bool(cupy.all((mo_occ == 0) | (mo_occ == 2)))))
         if action:
             _use_vxc_u16 = False
             _exact_rho = True
@@ -815,9 +893,22 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             grad_ao = cupy.zeros((nao, 3), dtype=np.float64)
 
         # Single-pass fused block loop: evaluate AO once per block instead of twice.
-        for ao_mask, idx, weight, _ in ni.block_loop(
+        submitted = False
+        if (not gradient and rows_kernel is not None and _exact_rho and
+                (action or (_use_vxc_sbf16 and _fused_weights is not None))):
+            # With gradients the Hessian and original four-plane layout
+            # are required by the projected derivative below.
+            matrix = ((None,) * 5 if action else
+                      (a_hi_buf, a_lo_buf, b_hi_buf, b_lo_buf, vtmp_f32_buf))
+            submitted = _mgga_panels(
+                opt, grids, block_size, mo_coeff, vx if action else vmat, density,
+                energy, mo_buf, buf, xc_work, weight_buf if action else None, matrix)
+            if submitted:
+                pos = ngrids_local
+        panels = () if submitted else ni.block_loop(
                 _sorted_mol, grids, nao, ao_deriv, max_memory=None,
-                grid_range=(grid_start, grid_end)):
+                grid_range=(grid_start, grid_end))
+        for ao_mask, idx, weight, _ in panels:
             nao_sub = len(idx)
             if nao_sub == 0:
                 continue
@@ -1032,7 +1123,11 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         if action:
             x = opt.unsort_orbitals(mo_coeff, axis=[0])
             vx = opt.unsort_orbitals(vx, axis=[0])
-            vmat = opt.sort_orbitals(subspace.half_matrix(x, vx), axis=[0, 1])
+            # The reference and completed action already use the original
+            # orbital order. Avoid a permutation to sorted AOs and back.
+            vmat = subspace.half_matrix(x, vx)
+        elif num_devices == 1:
+            vmat = opt.unsort_orbitals(vmat, axis=[0, 1])
         dm_mask_buf = mo_buf = mo_coeff = xc_work = None
         t0 = log.timer_debug1(f'eval integration on {device_id}', *t0)
     return vmat, nelec, excsum
@@ -1064,7 +1159,11 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         dms = opt.sort_orbitals(dms, axis=[0,1])
 
     release_gpu_stack()
-    cupy.cuda.get_current_stream().synchronize()
+    # All inputs and native contractions of the single-tile evaluator
+    # use one in-order queue. No cross-device transfer requires a wait.
+    if (num_devices != 1 or not getattr(ni, '_device_wb97mv', False)
+            or not getattr(cupy, '__gpu4pyscf_cupy_facade__', False)):
+        cupy.cuda.get_current_stream().synchronize()
     if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and num_devices > 1:
         mo_pos_h = None
         dms_h = None
@@ -1201,7 +1300,8 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         excsum_dist.append(float(e.get()) if hasattr(e, 'get') else float(e))
     vmat = reduce_to_device(vmat_dist, inplace=True)
     vmat_dist = None
-    vmat = opt.unsort_orbitals(vmat, axis=[0,1])
+    if num_devices != 1:
+        vmat = opt.unsort_orbitals(vmat, axis=[0, 1])
     nelec = sum(nelec_dist)
     excsum = sum(excsum_dist)
 
@@ -2480,6 +2580,62 @@ def _contract_rho1_fxc(rho1, fxc):
     out = (rho1 * fxc).sum(axis=2)
     return out.reshape(output_shape)
 
+def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False):
+    """FP64 occupied-orbital NLC density on a single tile."""
+    if (num_devices != 1 or not getattr(ni, '_device_wb97mv', False)
+            or coeff is None or coeff.ndim != 2 or coeff.dtype != np.float64
+            or occ is None or occ.ndim != 1 or occ.dtype != np.float64
+            or not getattr(cupy, '__gpu4pyscf_cupy_facade__', False)
+            or not grids.coords.size):
+        return None
+    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+    rows = getattr(libdpnp_helper, 'sycl_occupied_rows', None)
+    if rows is None:
+        return None
+    mask = occ > 0
+    c = cupy.ascontiguousarray(coeff[:, mask] * cupy.sqrt(occ[mask]))
+    n, o = c.shape
+    if not o or n*o >= 2**31 - 256:
+        return None
+    blocks = grids.get_non0ao_idx(ni.gdftopt)
+    if any(i.dtype != np.int32 or not i.flags.c_contiguous for _, i, *_ in blocks):
+        return None
+    length = len(grids.coords)
+    step = min(getattr(grids, '_rks_block_size', MIN_BLK_SIZE), length)
+    store = 0
+    if keep:
+        # Reserve a margin before the Hessian pass. Never retain orbital
+        # samples outside the two passes of this one gradient.
+        amount = 32 * o * length
+        free = get_avail_mem(exclude_memory_pool=True)
+        if amount < min(5.e9, free - 20.e9):
+            store = length
+    orbitals = cupy.empty(4*o*(store or step))
+    block = cupy.empty_like(c)
+    mkl = cupy.cuda.cublas._onemkl()
+    parts = []
+    start = 0
+    for ao, idx, weight, _ in ni.block_loop(mol, grids, n, 1, max_memory=max_memory):
+        g, width = weight.size, len(idx)
+        if not width:
+            parts.append(cupy.zeros((4, g)))
+            start += g
+            continue
+        ao = cupy.ascontiguousarray(ao)
+        _occupied_rows(rows, block[:width], c, idx)
+        p = start*4*o if store else 0
+        phi = orbitals[p:p+4*o*g].reshape(4, o, g)
+        for k in range(4):
+            mkl.onemkl_dgemm(0, 1, g, o, width, 1.,
+                               int(ao.data.ptr) + k*width*g*8, g,
+                               int(block.data.ptr), o, 0.,
+                               int(phi.data.ptr) + k*o*g*8, g)
+        parts.append(_contract_rho_gga(phi, phi))
+        start += g
+    assert start == length
+    return cupy.hstack(parts), c, orbitals if store else None
+
+
 def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                max_memory=2000, verbose=None, vv10_emulation_mode=None):
     '''Calculate NLC functional and potential matrix on given grids
@@ -2596,6 +2752,9 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                 rho_parts_h.append(cupy.hstack(st['rho_list']).get())
         rho = cupy.asarray(np.hstack(rho_parts_h))
         p1_states = rho_parts_h = None
+    elif (projected := _nlc_projection(ni, _sorted_mol, grids, mo_coeff, mo_occ, max_memory)) is not None:
+        rho = projected[0]
+        del projected
     else:
         vvrho = []
         for ao, idx, weight, coords \
@@ -3570,6 +3729,7 @@ class _GDFTOpt:
         pmol._decontracted = True
         self._sorted_mol = pmol
         self._ao_idx = np.asarray(ao_idx, dtype=np.int32)
+        self._ao_permutations = None
 
         self.l_ctr_offsets = np.append(0, np.cumsum(l_ctr_counts)).astype(np.int32)
         self.l_bas_offsets = np.append(0, np.cumsum(l_counts)).astype(np.int32)
@@ -3617,10 +3777,41 @@ class _GDFTOpt:
             self._envs_cache[device_id] = [envs_cache] + data_holder
         return self._envs_cache[device_id][0]
 
+    def _permute_ao(self, mat, axis, inverse):
+        """Use native row or square gathers on the single in-order SYCL queue."""
+        if (num_devices != 1 or not getattr(cupy, '__gpu4pyscf_cupy_facade__', False)
+                or mat.ndim not in (2, 3) or mat.dtype != np.float64
+                or not mat.size or mat.size >= 2**31 - 256 or not mat.flags.c_contiguous
+                or not hasattr(mat, 'sycl_queue')):
+            return
+        axes = tuple(axis)
+        rows = mat.ndim == 2 and axes == (0,)
+        square = axes == (mat.ndim - 2, mat.ndim - 1)
+        if not (rows or square) or any(mat.shape[i] != len(self._ao_idx) for i in axes):
+            return
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+        if getattr(self, '_ao_permutations', None) is None:
+            idx = self._ao_idx
+            undo = np.empty_like(idx)
+            undo[idx] = np.arange(len(idx), dtype=idx.dtype)
+            self._ao_permutations = cupy.asarray(idx), cupy.asarray(undo)
+        order = self._ao_permutations[int(inverse)]
+        if order.sycl_queue != mat.sycl_queue:
+            return
+        if rows:
+            out = cupy.empty_like(mat)
+            _occupied_rows(libdpnp_helper.sycl_occupied_rows, out, mat, order)
+            return out
+        from gpu4pyscf.lib.dpnp_helper import take_last2d
+        return take_last2d(mat, order)
+
     def sort_orbitals(self, mat, axis=[]):
         ''' Transform given axis of a matrix into sorted AO
         '''
         assert all([dim >= 0 for dim in axis])
+        result = self._permute_ao(mat, axis, False)
+        if result is not None:
+            return result
         idx = self._ao_idx
         shape_ones = (1,) * mat.ndim
         fancy_index = []
@@ -3638,6 +3829,10 @@ class _GDFTOpt:
         ''' Transform given axis of a matrix into original AO
         '''
         assert all([dim >= 0 for dim in axis])
+        if out is None:
+            result = self._permute_ao(sorted_mat, axis, True)
+            if result is not None:
+                return result
         idx = self._ao_idx
         shape_ones = (1,) * sorted_mat.ndim
         fancy_index = []

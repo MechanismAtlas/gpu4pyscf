@@ -99,10 +99,11 @@ template <class T> inline auto ptr(const T *p) {
 // product. The low parts have been multiplied by 1024 on input.
 // Only the initial coarse exchange predictor can omit the residual
 // matrices. Specialize at compile time to keep the full path unchanged.
-template<bool leading_only, bool split = false, bool keep = false>
+template<bool leading_only, bool split = false, bool keep = false, bool centered = false>
 static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, const F *bl,
                      const int *meta, float *out, int n, int nocc, int nl, float alpha,
-                     uint16_t *high = nullptr, uint16_t *low = nullptr, float scale = 1.f) {
+                     uint16_t *high = nullptr, uint16_t *low = nullptr, float scale = 1.f,
+                     const F *reference = nullptr) {
     constexpr int R = 2, C = 4, M = 8 * R, N = 16 * C;
     constexpr int nw = 8;
     int mt = (nocc + M - 1) / M, nt = nl / N;
@@ -193,10 +194,19 @@ static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, cons
                                 int o = oo + row;
                                 if (o < nocc) {
                                     size_t idx = (size_t(i) * nocc + o) * nl + ln + b * 16 + col;
-                                    uint16_t hi, lo;
-                                    _split_f32_to_fp16_pair_scaled(d, scale, hi, lo);
-                                    high[idx] = hi;
-                                    if constexpr (!leading_only) low[idx] = lo;
+                                    if constexpr (centered) {
+                                        // K(R)-K(H) = M D^T + D M^T, with D = R-H and
+                                        // M = H + D/2. H is already scaled and in FP16.
+                                        float h = static_cast<float>(reference[idx]);
+                                        float delta = d * scale - h;
+                                        high[idx] = sycl::bit_cast<uint16_t>(F(h + .5f * delta));
+                                        low[idx] = sycl::bit_cast<uint16_t>(F(64.f * delta));
+                                    } else {
+                                        uint16_t hi, lo;
+                                        _split_f32_to_fp16_pair_scaled(d, scale, hi, lo);
+                                        high[idx] = hi;
+                                        if constexpr (!leading_only) low[idx] = lo;
+                                    }
                                     if constexpr (keep) out[idx] = d;
                                 }
                             });
@@ -259,6 +269,26 @@ extern "C" int spk_gemm(const sp_k::F *ah, const sp_k::F *al, const sp_k::F *bh,
         sp_k::multiply<false>(stream, ah, al, bh, bl, meta, out, n, nocc, nl, alpha);
     } catch (const sycl::exception &e) {
         fprintf(stderr, "SYCL error in exchange: %s\n", e.what());
+        return 2;
+    }
+    return 0;
+}
+
+extern "C" int spk_centered_gemm(const sp_k::F *ah, const sp_k::F *al, const sp_k::F *bh,
+                                 const sp_k::F *bl, const int *meta, const sp_k::F *ref,
+                                 float *out, uint16_t *mean, uint16_t *delta, int n, int nocc,
+                                 int nl, float alpha, float scale, cudaStream_t stream) {
+    if (!ref || !mean || !delta || nl != 64 || !(scale > 0.f)) return 1;
+    try {
+        if (out) {
+            sp_k::multiply<false, true, true, true>(stream, ah, al, bh, bl, meta, out,
+                                                    n, nocc, nl, alpha, mean, delta, scale, ref);
+        } else {
+            sp_k::multiply<false, true, false, true>(stream, ah, al, bh, bl, meta, nullptr,
+                                                     n, nocc, nl, alpha, mean, delta, scale, ref);
+        }
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in centered exchange: %s\n", e.what());
         return 2;
     }
     return 0;

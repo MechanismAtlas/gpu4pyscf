@@ -786,6 +786,32 @@ class CoarseExchange:
         self.s = mf.get_ovlp()
         self.anchor = None
         self.root = self.weight = None
+        self.initial_range = None
+
+    def first_fock(self, matrix, *, df):
+        """Overlap the initial eigensolve with the first required exchange fit.
+
+        The MINAO predictor skips the exact K, but provides its range parameters.
+        The three-center integrals depend on geometry alone. Only the contraction
+        with occupied orbitals must wait for the first Fock eigenvectors.
+        """
+        params, self.initial_range = self.initial_range, None
+        if (params is None or self.state['cyc'] != 1
+                or cp.cuda.runtime.memGetInfo()[0] < 42.e9):
+            return _checked_eigh(matrix)
+        from gpu4pyscf.lib.rys import _check_rsh_factors
+        # Use exactly the signed omega and key chosen by _DFHF.get_k.
+        omega, lr, sr = _check_rsh_factors(df.mol, *params)
+        pending = OverlapSolve(matrix)
+        pending.start()
+        try:
+            if pending.handle is not None:
+                with df.range_coulomb(omega, lr, sr) as fit:
+                    if fit._cderi is None:
+                        fit.build(omega=omega, lr_factor=lr, sr_factor=sr)
+            return pending._eigenpairs(matrix)
+        finally:
+            pending.finish()
 
     def prepare(self, mol, x):
         # S^(1/2) on the retained space, using the canonical orthogonalizer.
@@ -810,6 +836,8 @@ class CoarseExchange:
             return k
         step = self.state['cyc']
         if step == 1:
+            if all(k in kwargs for k in ('omega', 'lr_factor', 'sr_factor')):
+                self.initial_range = kwargs['omega'], kwargs['lr_factor'], kwargs['sr_factor']
             # An overlap-weighted occupied-space shift in the initial
             # MINAO guess reduces crossings with diffuse virtual orbitals.
             return .35 * (self.s @ dm @ self.s)

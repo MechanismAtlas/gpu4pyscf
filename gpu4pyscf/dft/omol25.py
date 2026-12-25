@@ -268,6 +268,9 @@ def evaluate_omol25(
         mf.with_df._tabulate_j = (compact or spin_refine) and mol.nao <= 640
         mf.with_df._full_precision_gradient = precise or small or (grid_response and compact)
         mf.with_df._fp64_exchange_fit = compact
+        mf.with_df._cache_exchange_panels = (
+            (compact or precise) and cderi_dtype == 'auto' and 1024 <= mol.nao <= 1600
+            and not grid_response and _workspace is None)
         mf.with_df._refine_coulomb = (rks or spin_refine) and fused_polish
         mf.with_df._last_grad_ej = None
     if _workspace is not None:
@@ -679,7 +682,9 @@ def evaluate_omol25(
                 (precise and (dm0 is not None or st['cyc'] >= 10))):
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj.cderi_compute_dtype = np.float64
-                obj._sparse_exchange = None
+                pack = getattr(obj, '_sparse_exchange', None)
+                if not getattr(pack, '_panels', None):
+                    obj._sparse_exchange = None
                 obj._loop_work_fp16_by_dev = None
                 obj._sfp16_rhok_by_dev = None
         if spin_projection and st['fine'] and hermi == 1 and hasattr(dm_, 'mo_coeff'):
@@ -700,6 +705,12 @@ def evaluate_omol25(
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj._coarse_exchange = coarse
             step = st['fine_steps']
+            if (_workspace is None and not grid_response and 3072 <= mol.nao <= 4096
+                    and step >= 4):
+                for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                    obj._gram_overlap = predictor.s if step <= 8 else None
+                    if step > 8:
+                        vars(obj).pop('_centered_gram', None)
             # Step 5 of the default coarse schedule is a complete exchange
             # contraction. Only carry its integral rows across the grid
             # change. The grid potential and DIIS history are reset above.
@@ -804,6 +815,11 @@ def evaluate_omol25(
             predictor = CoarseExchange(mf, st)
             mf.get_k = predictor
             mf.get_ovlp = lambda *a, **kw: predictor.s
+            if (not warm and 3072 <= mol.nao <= 4096 and cderi_dtype == 'auto'
+                    and mf.range_separated_mode == 'mix_inside_kernel'):
+                from functools import partial
+                solver = partial(predictor.first_fock, df=mf.with_df)
+                mf.eig.full = partial(_checked_fock, solver=solver)
             if retain:
                 from gpu4pyscf.lib.cupy_helper import get_avail_mem
                 st['native'] = get_avail_mem(exclude_memory_pool=True) > 64 * mol.nao**2 + 4.e9
@@ -899,6 +915,10 @@ def evaluate_omol25(
                 return False
             # The nuclear forces can lag the orbital gradient by a cycle.
             if large and not warm and st['last_gradient'] >= capture_threshold:
+                return False
+            if (large and compute_forces and _workspace is None
+                    and conv_tol_grad is None and cderi_dtype == 'auto'
+                    and (st['last_gradient']**2 + env['norm_gorb']**2 >= 0.00255**2)):
                 return False
             if precise and ((do_nlc and not st['refreshed']) or
                             mf.with_df.cderi_compute_dtype != np.float64):
@@ -1038,8 +1058,13 @@ def evaluate_omol25(
             vars(mf._numint).pop('nr_nlc_vxc', None)
         for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
             obj._prefer_sbf16_k = False
+            if getattr(obj, '_cache_exchange_panels', False):
+                obj._sparse_exchange = None
+                obj._cache_exchange_panels = False
             obj._capture_occupied_fit = False
             vars(obj).pop('_coarse_exchange', None)
+            vars(obj).pop('_gram_overlap', None)
+            vars(obj).pop('_centered_gram', None)
             vars(obj).pop('_response_j', None)
             vars(obj).pop('_exchange_prediction', None)
             vars(obj).pop('_occupied_k', None)

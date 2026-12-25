@@ -101,14 +101,15 @@ static inline double reciprocal(double d) {
 // have zero quadrature weight and finite positive g.
 template <bool bounded, typename SumType>
 static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) {
-    double rr[4], g[4], h[4], d[4], inv[4];
+    double rr[4], g[4], h[4], d[4], inv[4], pair[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         double x = a[k].x - b.x, y = a[k].y - b.y, z = a[k].z - b.z;
         rr[k] = sycl::fma(x, x, sycl::fma(y, y, z * z));
         g[k] = sycl::fma(a[k].omega, rr[k], a[k].kappa);
         h[k] = sycl::fma(b.omega, rr[k], b.kappa);
-        d[k] = g[k] * h[k] * (g[k] + h[k]);
+        pair[k] = g[k] * h[k];
+        d[k] = pair[k] * (g[k] + h[k]);
     }
     double d01 = d[0] * d[1], d23 = d[2] * d[3], prod = d01 * d23;
     if (bounded || (prod > 1e-250 && prod < 1e250)) {
@@ -126,7 +127,16 @@ static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) 
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         double s = g[k] + h[k], ei = b.weight * inv[k], ej = a[k].weight * inv[k];
-        double ui = ei * (s + g[k]) * h[k] * inv[k], uj = ej * (s + h[k]) * g[k] * inv[k];
+        double ui, uj;
+        if constexpr (bounded && std::is_same_v<SumType, Sum>) {
+            // Reuse g*h from the denominator for both derivatives:
+            // (s+g)*h = s*h + g*h, and (s+h)*g = s*g + g*h.
+            ui = ei * (sycl::fma(s, h[k], pair[k]) * inv[k]);
+            uj = ej * (sycl::fma(s, g[k], pair[k]) * inv[k]);
+        } else {
+            ui = ei * (s + g[k]) * h[k] * inv[k];
+            uj = ej * (s + h[k]) * g[k] * inv[k];
+        }
         if constexpr (std::is_same_v<SumType, MovingSum>) {
             // Differentiate the pair separation. Each point receives
             // the opposite of the other's coordinate derivative.

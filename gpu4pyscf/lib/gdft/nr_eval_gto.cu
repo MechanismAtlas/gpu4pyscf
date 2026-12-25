@@ -54,9 +54,10 @@ struct SphericalRuns {
     int end[capacity], angular[capacity], nprim[capacity];
 };
 
-template<bool hessian>
+template<bool hessian, bool packed = false>
 static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
-                         const int *global, const int *local, int runs, const int *bas)
+                         const int *global, const int *local, int runs, const int *bas,
+                         int grid_step, int axis_step)
 {
     if (runs < 1 || runs > SphericalRuns::capacity || local[0] ||
         block.ngrids <= 0 || block.nbas <= 0)
@@ -85,9 +86,10 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
         int l = shells.angular[run];
         int b = block.bas_indices[shell];
         auto origin = env.atom_coordx + env.bas_atom[b];
-        double x = block.gridx[g] - origin[0];
-        double y = block.gridx[ng + g] - origin[env.natm];
-        double z = block.gridx[2 * ng + g] - origin[2 * env.natm];
+        auto xyz = block.gridx + g * grid_step;
+        double x = xyz[0] - origin[0];
+        double y = xyz[axis_step] - origin[env.natm];
+        double z = xyz[size_t(2) * axis_step] - origin[2 * env.natm];
         auto a = env.env + env.bas_exp[b];
         auto c = env.env + env.bas_coeff[b];
         double xx = x*x, yy = y*y, zz = z*z, rr = xx + yy + zz;
@@ -104,12 +106,16 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
 
         // For the real solid harmonic P, differentiate R(r^2) P by
         // the product rule. Preserve libcint's normalization and order.
-        auto dst = block.data + size_t(block.ao_loc[shell]) * ng + g;
-        size_t stride = size_t(block.nao) * ng;
+        // The occupied-action path concatenates the four value/gradient
+        // planes for one orbital before moving to the next orbital.
+        static_assert(!packed || !hessian);
+        size_t row = packed ? 4 * ng : ng;
+        auto dst = block.data + size_t(block.ao_loc[shell]) * row + g;
+        size_t stride = packed ? ng : size_t(block.nao) * ng;
         auto put = [=](int k, double factor, double p, double dx, double dy, double dz,
                        double dxx = 0., double dxy = 0., double dxz = 0.,
                        double dyy = 0., double dyz = 0., double dzz = 0.) {
-            auto ptr = dst + size_t(k) * ng;
+            auto ptr = dst + size_t(k) * row;
             double amp = radial * factor, grad = slope * factor * p;
             ptr[0] = amp * p;
             ptr[stride] = amp * dx + grad * x;
@@ -166,6 +172,8 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
     });
     return true;
 }
+
+#include "rks_panels.cuh"
 
 // Use one work-group per (grid block, shell). A thread per shell leaves
 // small grids with only a handful of groups, each scanning many thousands
@@ -1990,7 +1998,8 @@ int GDFTeval_gto(double *ao, int deriv, int cart,
     if (!cart && (deriv == 1 || deriv == 2)) {
         try {
             auto eval = deriv == 1 ? spherical_ao<false> : spherical_ao<true>;
-            if (eval(stream, offsets, *gto_envs, ctr_offsets, local_ctr_offsets, nctr, bas))
+            if (eval(stream, offsets, *gto_envs, ctr_offsets, local_ctr_offsets, nctr, bas,
+                     1, ngrids))
                 return 0;
         } catch (const sycl::exception &e) {
             fprintf(stderr, "SYCL error in GDFTeval_gto: %s\n", e.what());

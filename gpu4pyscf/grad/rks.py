@@ -611,6 +611,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
+    ready = saved = None
     xctype = "GGA"
     opt = getattr(ni, 'gdftopt', None)
     if opt is None:
@@ -710,6 +711,10 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                 rho_parts_h.append(cupy.hstack(st['rho_list']).get())
         rho = cupy.asarray(numpy.hstack(rho_parts_h))
         p1_states = rho_parts_h = None
+    elif (nset == 1 and (projected := numint._nlc_projection(
+            ni, _sorted_mol, grids, mo_coeff, mo_occ, max_memory, keep=True)) is not None):
+        rho, ready, saved = projected
+        del projected
     else:
         vvrho = []
         for ao_mask, mask, weight, coords \
@@ -750,8 +755,11 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else numpy.asarray(grids.weights)
             grids._weights_host_ref = grids.weights
         vv_vxc_h = vv_vxc.get() if num_devices > 1 else None
-        _occ_m0 = mo_occ > 0
-        cpos_0 = cupy.ascontiguousarray(mo_coeff[:, _occ_m0] * cupy.sqrt(mo_occ[_occ_m0]))
+        if ready is None:
+            _occ_m0 = mo_occ > 0
+            cpos_0 = cupy.ascontiguousarray(mo_coeff[:, _occ_m0] * cupy.sqrt(mo_occ[_occ_m0]))
+        else:
+            cpos_0 = ready
         nocc_nlc = int(cpos_0.shape[1])
         cpos_h = cpos_0.get() if num_devices > 1 else None
         use_multi = (num_devices > 1 and ngrids_nlc >= block_size * 2)
@@ -766,7 +774,8 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                 vv_d = cupy.asarray(vv_vxc_h[:, gs:ge]) if use_multi else vv_vxc
                 cpos_d = cupy.asarray(cpos_h) if use_multi else cpos_0
                 cpos_buf = cupy.empty((nao, nocc_nlc), dtype=numpy.float64)
-                c_mo_buf = cupy.empty((4, nocc_nlc, block_size), dtype=numpy.float64)
+                c_mo_buf = (None if saved is not None else
+                            cupy.empty((4, nocc_nlc, block_size), dtype=numpy.float64))
                 w0_buf = cupy.empty((nocc_nlc, block_size), dtype=numpy.float64)
                 g_mo_buf = cupy.empty((3, nao, nocc_nlc), dtype=numpy.float64)
                 aow_buf = cupy.empty(block_size * max(nao * 3, 4))
@@ -801,18 +810,26 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                         # of subsequent external potentials at this geometry.
                         aow = numint._scale_ao(ao_mask[:4], wv[:4], out=st['aow_buf'])
                         numint.add_sparse(native_vnlc, ao_mask[0].dot(aow.T), mask)
-                    cpos_mask = cupy.take(st['cpos'], mask, axis=0, out=st['cpos_buf'][:nao_sub])
-                    c_mo = ndarray((4, nocc_nlc, ng), dtype=numpy.float64, buffer=st['c_mo_buf'])
+                    if ready is not None:
+                        cpos_mask = st['cpos_buf'][:nao_sub]
+                        numint._occupied_rows(libdpnp_helper.sycl_occupied_rows,
+                                             cpos_mask, st['cpos'], mask)
+                    else:
+                        cpos_mask = cupy.take(st['cpos'], mask, axis=0, out=st['cpos_buf'][:nao_sub])
                     mkl = cupy.cuda.cublas._onemkl()
-                    cpos_ptr = int(cpos_mask.data.ptr)
-                    ao_base = int(ao_mask.data.ptr)
-                    ao_step = nao_sub * ng * 8
-                    c_base = int(c_mo.data.ptr)
-                    c_step = nocc_nlc * ng * 8
-                    for i in range(4):
-                        mkl.onemkl_dgemm(0, 1, ng, nocc_nlc, nao_sub, 1.0,
-                                         ao_base + i * ao_step, ng, cpos_ptr, nocc_nlc,
-                                         0.0, c_base + i * c_step, ng)
+                    if saved is not None:
+                        c_mo = saved[p0*4*nocc_nlc:p1*4*nocc_nlc].reshape(4, nocc_nlc, ng)
+                    else:
+                        c_mo = ndarray((4, nocc_nlc, ng), dtype=numpy.float64, buffer=st['c_mo_buf'])
+                        cpos_ptr = int(cpos_mask.data.ptr)
+                        ao_base = int(ao_mask.data.ptr)
+                        ao_step = nao_sub * ng * 8
+                        c_base = int(c_mo.data.ptr)
+                        c_step = nocc_nlc * ng * 8
+                        for i in range(4):
+                            mkl.onemkl_dgemm(0, 1, ng, nocc_nlc, nao_sub, 1.0,
+                                             ao_base + i * ao_step, ng, cpos_ptr, nocc_nlc,
+                                             0.0, c_base + i * c_step, ng)
                     if motion is not None and (not project or not ao_mask.flags.c_contiguous):
                         raise ValueError('Expected a contiguous projected NLC block')
                     if project and ao_mask.flags.c_contiguous:

@@ -47,6 +47,88 @@ def _row_weights(scales):
     return weight
 
 
+def _rank_rows(scales):
+    """Rank complete auxiliary functions by the squared quantization scales."""
+    weight = _row_weights(scales)
+    return np.argsort(-weight.get(), kind='stable')
+
+
+class CenteredGram:
+    """Keep one rounded projection H and its leading Gram matrix during SCF.
+
+    R = B C U, with a single orthogonal U shared by all auxiliary rows.
+    Rotating the occupied index preserves R R.T. After alignment the small
+    difference R-H can use its own FP16 scale. The cross product with the
+    midpoint (R+H)/2 updates the full Gram matrix without a second GEMM.
+    """
+
+    gram = scale = None
+
+    @classmethod
+    def start(cls, df, exchange, coeff, available):
+        source = df._cderi[0]
+        block = exchange.block
+        count = (len(source) + block - 1) // block
+        size = 2 * count * coeff.size * block
+        # Leave space for the final occupied fit and its gradient workspace.
+        reserve = max(12.e9, 16 * len(source) * coeff.shape[1]**2 + 6.e9)
+        if (block != 64 or size > 15.e9 or available < size + reserve
+                or coeff.dtype != np.float64 or source.dtype != np.int16
+                or not hasattr(libdpnp_helper, 'spk_centered_gemm')):
+            return None
+        obj = cls()
+        obj.exchange = exchange
+        obj.source = source
+        try:
+            obj.coeff = coeff.copy()
+            obj.reference = cp.empty((count, *coeff.shape, block), dtype=np.uint16)
+        except cp.cuda.memory.OutOfMemoryError:
+            # A competing worker can claim the space after the initial
+            # estimate. No projection has been submitted for this cache.
+            return None
+        return obj
+
+    def align(self, df, coeff, overlap):
+        """Minimize the distance in the overlap metric, including sign changes."""
+        if (self.source is not df._cderi[0] or self.exchange.source is not df._cderi_idx[0]
+                or coeff.shape != self.coeff.shape or coeff.dtype != np.float64):
+            return None, None
+        cross = coeff.T @ (overlap @ self.coeff)
+        try:
+            left, singular, right = np.linalg.svd(cross.get())
+        except np.linalg.LinAlgError:
+            return None, None
+        if not np.all(np.isfinite(singular)):
+            return None, None
+        rotation = cp.asarray(np.ascontiguousarray(left @ right))
+        aligned = cp.ascontiguousarray(coeff @ rotation)
+        # Avoid amplifying a large change of the occupied subspace.
+        magnitude = float(cp.max(cp.abs(aligned - self.coeff)))
+        if not np.isfinite(magnitude) or magnitude >= .25:
+            return None, None
+        return aligned.astype(np.float32), rotation
+
+    def project(self, ib, mean, delta, alpha, out=None):
+        x = self.exchange
+        err = libdpnp_helper.spk_centered_gemm(
+            _ptr(x.ah), _ptr(x.al), _ptr(x.bh), _ptr(x.bl), _ptr(x.meta),
+            _ptr(self.reference[ib]), _ptr(out) if out is not None else None,
+            _ptr(mean), _ptr(delta), x.nao, x.nocc, x.block,
+            ctypes.c_float(alpha), ctypes.c_float(self.scale), _stream())
+        if err:
+            raise RuntimeError('SYCL centered exchange contraction failed')
+
+    @staticmethod
+    def restore(fit, rotation):
+        # The left coefficient in (C U).T B C was rotated for the Gram
+        # update. The right coefficient stayed in the original basis.
+        rotation = rotation.astype(np.float32)
+        for i in range(0, len(fit), 128):
+            block = fit[i:i+128]
+            block[:] = cp.matmul(rotation, block)
+
+
+
 class ExchangePrediction:
     """Update the dominant auxiliary rows between complete exchange builds.
 
@@ -74,9 +156,7 @@ class ExchangePrediction:
                 or available < 64 * nao**2 + 1.e9
                 or not hasattr(libdpnp_helper, 'spk_decode_selected')):
             return None
-        scales = df._cderi_scales[0]
-        weight = _row_weights(scales)
-        indices = np.argsort(-weight.get(), kind='stable')
+        indices = _rank_rows(df._cderi_scales[0])
         self.source = q
         self.cuts = tuple(block * max(1, round(f * len(q) / block)) for f in (.15, .25))
         self.cut = self.cuts[0]
@@ -248,6 +328,33 @@ class Exchange:
             return list(offsets)
         return [*offsets[:1], *offsets[:0:-1]]
 
+    def _panel_cache(self, q, scale):
+        # The FP32 fit is immutable during one fixed-geometry SCF. Only
+        # decoded integrals are reusable. Gather fresh orbitals at every step.
+        if getattr(self, '_fit', None) is not q or self._scale != scale:
+            from gpu4pyscf.lib.cupy_helper import get_avail_mem
+            self._panels = {}
+            self._fit, self._scale = q, scale
+            free = get_avail_mem(exclude_memory_pool=True)
+            cap = 1.95e9 if free < 34.e9 else 9.6e9
+            self._panel_bytes = self.bh.nbytes + self.bl.nbytes
+            self._capacity = min(int(cap // self._panel_bytes),
+                                 (len(q) + self.block - 1) // self.block)
+        return self._panels
+
+    def _can_store(self, count):
+        if count >= self._capacity:
+            return False
+        # Other workers may start growing their caches on this tile too.
+        # Recheck HBM every two blocks and leave room for the final solve.
+        if count % 2 == 0:
+            from gpu4pyscf.lib.cupy_helper import get_avail_mem
+            need = min(2, self._capacity - count) * self._panel_bytes
+            if get_avail_mem(exclude_memory_pool=True) < 27.5e9 + need:
+                self._capacity = count
+                return False
+        return True
+
     def blocks(self, df, coeff, scale, rows=None, *, offsets=None):
         hi, lo = coeff
         err = libdpnp_helper.spk_arows(
@@ -262,9 +369,33 @@ class Exchange:
         source = q if rows is None else rows
         if offsets is None:
             offsets = range(0, len(source), self.block)
+        panels = None
+        if (self.direct and rows is None and getattr(df, '_cache_exchange_panels', False)
+                and isinstance(q, cp.ndarray) and self.nocc * 2 == df.mol.nelectron):
+            # Skip the temporary, often higher-rank, atomic guess.
+            panels = self._panel_cache(q, scale)
+        scratch = self.bh, self.bl
         for p in offsets:
             sub = source[p:p+self.block]
-            args = (_ptr(self.loc), _ptr(self.bh), _ptr(self.bl), q.shape[1],
+            cacheable = panels is not None and p % self.block == 0
+            if cacheable and p in panels:
+                self.bh, self.bl = panels[p]
+                try:
+                    yield panels[p], sub
+                finally:
+                    self.bh, self.bl = scratch
+                continue
+            keep = cacheable and self._can_store(len(panels))
+            bh, bl = scratch
+            if keep:
+                # The unpacker writes the active AO pairs only. Fall back
+                # to the existing buffers if either reservation fails.
+                try:
+                    bh, bl = cp.zeros_like(self.bh), cp.zeros_like(self.bl)
+                except cp.cuda.memory.OutOfMemoryError:
+                    self._capacity = len(panels)
+                    keep = False
+            args = (_ptr(self.loc), _ptr(bh), _ptr(bl), q.shape[1],
                     self.block, len(sub))
             factor = ctypes.c_float(scale)
             if self.direct:
@@ -279,7 +410,24 @@ class Exchange:
                     _ptr(q), _ptr(scales), *args, self.pitch, self.shift, factor, _ptr(sub), _stream())
             if err:
                 raise RuntimeError('SYCL exchange unpack failed')
-            yield (self.bh, self.bl), sub
+            if keep:
+                panels[p] = bh, bl
+                self.bh, self.bl = bh, bl
+            try:
+                yield (bh, bl), sub
+            finally:
+                self.bh, self.bl = scratch
+
+    def coarse_rows(self, df):
+        """Leading rows for the first explicit coarse-grid exchange guess only."""
+        if self.direct or not hasattr(libdpnp_helper, 'spk_decode_selected'):
+            return None
+        naux = len(df._cderi[0])
+        if naux <= 8 * self.block:
+            return None
+        count = self.block * round(0.5 * naux / self.block)
+        order = _rank_rows(df._cderi_scales[0])
+        return cp.asarray(order[:count], dtype=np.int32)
 
     @staticmethod
     def supports_coarse():
@@ -443,8 +591,11 @@ class ProjectionReference:
         self.count = 0
         n = len(self.source)
         block = exchange.block
-        self.data = cp.empty(((n + block - 1) // block, block * coeff.size),
-                             dtype=np.float64)
+        # Separate the auxiliary panels so a fragmented tile does not
+        # need a contiguous multi-gigabyte allocation. The last panel
+        # stores only its active columns, with the same stride as capture.
+        self.data = [cp.empty(min(block, n - i) * coeff.size, dtype=np.float64)
+                     for i in range(0, n, block)]
 
     @classmethod
     def plan(cls, df, coeff, available):
@@ -452,19 +603,31 @@ class ProjectionReference:
         source = df._cderi[0]
         block = Exchange.block
         size = 8 * ((len(source) + block - 1) // block) * block * coeff.size
+        # Keep additional headroom on shared tiles before reserving a
+        # multi-gigabyte table. Other workers also build their gradients.
+        reserve = 3 * size + (6.e9 if size <= 2.e9 else 25.e9)
         if (not isinstance(source, cp.ndarray) or source.dtype != np.float32
                 or not source.flags.c_contiguous or coeff.dtype != np.float64
-                or size > 6.4e9 or 3 * size + 6.e9 >= available
+                or size > 6.4e9 or reserve >= available
                 or not hasattr(libdpnp_helper, 'spk_add_projection')):
             return None
-        exchange = Exchange.plan(df, nao, nocc, available - size)
-        if exchange is None or not exchange.direct:
+        try:
+            exchange = Exchange.plan(df, nao, nocc, available - size)
+            if exchange is None or not exchange.direct:
+                return None
+            # Other processes on this tile may have reserved their panels
+            # while the exchange indices were built. This cache is optional.
+            free = cp.cuda.runtime.memGetInfo()[0]
+            if reserve >= free:
+                return None
+            return cls(df, coeff, exchange)
+        except cp.cuda.memory.OutOfMemoryError:
+            # No panel has been consumed yet. Use the full FP64 contraction.
             return None
-        return cls(df, coeff, exchange)
 
     def capture(self, index, panel):
         # The last panel uses its true width as the leading dimension.
-        self.data[index, :panel.size] = panel.reshape(-1)
+        self.data[index][:] = panel.reshape(-1)
         self.count += panel.shape[1]
 
     def update(self, df, coeff):

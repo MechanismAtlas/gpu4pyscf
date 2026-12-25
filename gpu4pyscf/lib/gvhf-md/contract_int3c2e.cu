@@ -1121,7 +1121,7 @@ int contract_int3c2e_auxvec_p1_fused(double *vj, double *ej_aux,
 }
 
 // contract('ijP,ji->P', int3c2e, dm)
-static int contract_dm_impl(int npair, void *scratch, double *vj, double *dm, int n_dm, int naux,
+static int contract_dm_impl(bool radial, int npair, void *scratch, double *vj, double *dm, int n_dm, int naux,
                         RysIntEnvVars *envs, int shm_size,
                         int nbatches_shl_pair, int nksh,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
@@ -1143,12 +1143,21 @@ static int contract_dm_impl(int npair, void *scratch, double *vj, double *dm, in
         // Smaller groups improve occupancy for long pair lists. The
         // cooperative high-order fallback still uses its full layout.
         auto direct = make_block(npair >= 16384 ? 64 : 128, 1);
-        LAUNCH_KERNEL(md_direct::dm_kernel<2>, blocks, direct, 0, stream,
-                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
-        LAUNCH_KERNEL(md_direct::dm_kernel<4>, blocks, direct, 0, stream,
-                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
-        LAUNCH_KERNEL(md_direct::dm_kernel<6>, blocks, direct, 0, stream,
-                      *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+        if (radial) {
+            LAUNCH_KERNEL(md_direct::dm_radial_kernel<2>, blocks, direct, 0, stream,
+                          *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+            LAUNCH_KERNEL(md_direct::dm_radial_kernel<4>, blocks, direct, 0, stream,
+                          *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+            LAUNCH_KERNEL(md_direct::dm_radial_kernel<6>, blocks, direct, 0, stream,
+                          *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+        } else {
+            LAUNCH_KERNEL(md_direct::dm_kernel<2>, blocks, direct, 0, stream,
+                          *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+            LAUNCH_KERNEL(md_direct::dm_kernel<4>, blocks, direct, 0, stream,
+                          *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+            LAUNCH_KERNEL(md_direct::dm_kernel<6>, blocks, direct, 0, stream,
+                          *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
+        }
         LAUNCH_KERNEL(md_direct::dm_kernel<7>, blocks, direct, 0, stream,
                       *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, centers);
         LAUNCH_KERNEL(md_direct::dm_kernel<8>, blocks, direct, 0, stream,
@@ -1171,7 +1180,7 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int naux,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
                         int *pair_ij_loc, int *nsp_lookup, double omega, cudaStream_t stream)
 {
-    return contract_dm_impl(0, nullptr, vj, dm, n_dm, naux, envs, shm_size,
+    return contract_dm_impl(false, 0, nullptr, vj, dm, n_dm, naux, envs, shm_size,
                             nbatches_shl_pair, nksh, shl_pair_offsets, bas_ij_idx,
                             pair_ij_loc, nsp_lookup, omega, stream);
 }
@@ -1183,19 +1192,31 @@ int sycl_contract_dm_centers(int npair, double *scratch, double *vj, double *dm,
                              uint32_t *bas_ij_idx, int *pair_ij_loc, int *nsp_lookup,
                              double omega, cudaStream_t stream)
 {
-    return contract_dm_impl(npair, scratch, vj, dm, n_dm, naux, envs, shm_size,
+    return contract_dm_impl(false, npair, scratch, vj, dm, n_dm, naux, envs, shm_size,
+                            nbatches_shl_pair, nksh, shl_pair_offsets, bas_ij_idx,
+                            pair_ij_loc, nsp_lookup, omega, stream);
+}
+
+int sycl_contract_dm_radial(int npair, double *scratch, double *vj, double *dm,
+                             int n_dm, int naux, RysIntEnvVars *envs, int shm_size,
+                             int nbatches_shl_pair, int nksh, int *shl_pair_offsets,
+                             uint32_t *bas_ij_idx, int *pair_ij_loc, int *nsp_lookup,
+                             double omega, cudaStream_t stream)
+{
+    return contract_dm_impl(true, npair, scratch, vj, dm, n_dm, naux, envs, shm_size,
                             nbatches_shl_pair, nksh, shl_pair_offsets, bas_ij_idx,
                             pair_ij_loc, nsp_lookup, omega, stream);
 }
 #endif
 
 // contract('ijP,P->ij', int3c2e, auxvec)
-int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
-                            RysIntEnvVars *envs, int shm_size,
-                            int nbatches_shl_pair, int nbatches_ksh,
-                            int *shl_pair_offsets, int *ksh_offsets,
-                            uint32_t *bas_ij_idx, int *pair_ij_loc, int *aux_loc,
-                            int *nsp_lookup, double omega, cudaStream_t stream)
+static int contract_auxvec_impl(void *shells, double *prefix,
+                                double *vj, double *auxvec, int n_dm, int naux,
+                                RysIntEnvVars *envs, int shm_size,
+                                int nbatches_shl_pair, int nbatches_ksh,
+                                int *shl_pair_offsets, int *ksh_offsets,
+                                uint32_t *bas_ij_idx, int *pair_ij_loc, int *aux_loc,
+                                int *nsp_lookup, double omega, cudaStream_t stream)
 {
     assert(n_dm == 1);
     JKMatrix jk = {vj, NULL, auxvec, n_dm, 0, omega};
@@ -1205,12 +1226,29 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
 #ifdef USE_SYCL
     if (omega == 0) {
         md_direct::AuxArgs args = {vj, nullptr, nullptr, auxvec, pair_ij_loc, nullptr, aux_loc};
-        LAUNCH_KERNEL(md_direct::aux_kernel<2>, blocks, threads, 0, stream,
-                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
-        LAUNCH_KERNEL(md_direct::aux_kernel<4>, blocks, threads, 0, stream,
-                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
-        LAUNCH_KERNEL(md_direct::aux_kernel<6>, blocks, threads, 0, stream,
-                      *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        if (shells) {
+            auto radial = make_block(64, 1);
+            auto groups = make_grid((nbatches_ksh + 63) / 64);
+            auto data = static_cast<md_direct::RadialShell *>(shells);
+            LAUNCH_KERNEL(md_direct::prepare_radial, groups, radial, 0, stream,
+                          *envs, args, ksh_offsets, data, prefix, nbatches_ksh);
+            LAUNCH_KERNEL(md_direct::aux_radial_kernel<2>, blocks, radial, 0, stream,
+                          *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx,
+                          data, prefix);
+            LAUNCH_KERNEL(md_direct::aux_radial_kernel<4>, blocks, radial, 0, stream,
+                          *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx,
+                          data, prefix);
+            LAUNCH_KERNEL(md_direct::aux_radial_kernel<6>, blocks, radial, 0, stream,
+                          *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx,
+                          data, prefix);
+        } else {
+            LAUNCH_KERNEL(md_direct::aux_kernel<2>, blocks, threads, 0, stream,
+                          *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+            LAUNCH_KERNEL(md_direct::aux_kernel<4>, blocks, threads, 0, stream,
+                          *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+            LAUNCH_KERNEL(md_direct::aux_kernel<6>, blocks, threads, 0, stream,
+                          *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
+        }
         LAUNCH_KERNEL(md_direct::aux_kernel<7>, blocks, threads, 0, stream,
                       *envs, args, shl_pair_offsets, ksh_offsets, bas_ij_idx);
         LAUNCH_KERNEL(md_direct::aux_kernel<8>, blocks, threads, 0, stream,
@@ -1227,4 +1265,32 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
     }
     return 0;
 }
+
+int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
+                            RysIntEnvVars *envs, int shm_size,
+                            int nbatches_shl_pair, int nbatches_ksh,
+                            int *shl_pair_offsets, int *ksh_offsets,
+                            uint32_t *bas_ij_idx, int *pair_ij_loc, int *aux_loc,
+                            int *nsp_lookup, double omega, cudaStream_t stream)
+{
+    return contract_auxvec_impl(nullptr, nullptr, vj, auxvec, n_dm, naux, envs, shm_size,
+                                nbatches_shl_pair, nbatches_ksh, shl_pair_offsets, ksh_offsets,
+                                bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup, omega, stream);
+}
+
+#ifdef USE_SYCL
+int sycl_contract_auxvec_radial(void *shells, double *prefix,
+                                double *vj, double *auxvec, int n_dm, int naux,
+                                RysIntEnvVars *envs, int shm_size,
+                                int nbatches_shl_pair, int nbatches_ksh,
+                                int *shl_pair_offsets, int *ksh_offsets,
+                                uint32_t *bas_ij_idx, int *pair_ij_loc, int *aux_loc,
+                                int *nsp_lookup, double omega, cudaStream_t stream)
+{
+    if (!shells || !prefix || omega != 0.) return 1;
+    return contract_auxvec_impl(shells, prefix, vj, auxvec, n_dm, naux, envs, shm_size,
+                                nbatches_shl_pair, nbatches_ksh, shl_pair_offsets, ksh_offsets,
+                                bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup, omega, stream);
+}
+#endif
 }

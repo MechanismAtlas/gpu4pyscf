@@ -116,6 +116,44 @@ def contract_int3c2e_auxvec(mol, auxmol, auxvec, sort_output=True,
         vj = int3c2e_opt.mol.apply_CT_mat_C(vj)
     return vj
 
+def _host_ao_pairs(mol, pairs, cart, original, loc):
+    """Build the AO and diagonal-block indices with a single host loop."""
+    from gpu4pyscf.lib.onemkl_lapack import libonemkl
+    expand = getattr(libonemkl, 'df_pair_addresses', None)
+    if (expand is None or not 0 < mol.nbas <= 65535 or not pairs
+            or len(loc) != mol.nbas + 1 or not 0 < loc[-1] < 2**31):
+        return None
+    blocks = list(pairs.values())
+    if any(not isinstance(b, cp.ndarray) or b.ndim != 1
+           or b.dtype not in (np.uint32, np.int32) for b in blocks):
+        return None
+    l = mol.uniq_l_ctr[:, 0].astype(np.int64)
+    nf = (l + 1) * (l + 2) // 2 if cart else l * 2 + 1
+    size = sum(int(nf[i] * nf[j]) * len(block) for (i, j), block in pairs.items())
+    # Bound temporary host storage, including expanded 64-bit addresses.
+    if not 0 < size <= 1 << 24 or sum(map(len, blocks)) > size:
+        return None
+    loc = np.ascontiguousarray(loc, dtype=np.int32)
+    nao = int(loc[-1])
+    order = np.arange(nao, dtype=np.int32)
+    if original:
+        order[mol.get_ao_idx(cart)] = order.copy()
+    rows = np.ascontiguousarray(cp.hstack(blocks).get(), dtype=np.uint32)
+    addr = np.empty(size, dtype=np.int64)
+    # The screened list normally contains each diagonal shell at most once.
+    # A repeated subset can use the general expansion if it exceeds this bound.
+    capacity = min(size, int(np.sum(np.diff(loc.astype(np.int64))**2)))
+    diag = np.empty(capacity, dtype=np.int64)
+    ptr = ctypes.c_void_p
+    n = expand(ptr(rows.ctypes.data), len(rows), ptr(loc.ctypes.data), int(mol.nbas),
+               ptr(order.ctypes.data), nao, ptr(addr.ctypes.data), size,
+               ptr(diag.ctypes.data), capacity)
+    if n < 0:
+        return None
+    return cp.asarray(addr), cp.asarray(diag[:n])
+
+
+
 class Int3c2eOpt:
     def __init__(self, mol, auxmol):
         self.mol = mol
@@ -499,10 +537,13 @@ class Int3c2eOpt:
         nbas = mol.nbas
         ao_loc = mol.ao_loc_nr(cart=cart)
         nao = int(ao_loc[-1])
-        # For compact molecules, copy the shell list once and assemble
-        # these small integer tables on the host. This avoids hundreds
-        # of tiny SYCL launches and scalar synchronizations per build.
+        # Combine the shell list once. Expanding all pairs in one host
+        # pass avoids scalar synchronizations and many small SYCL kernels.
         pairs = self.bas_ij_cache
+        if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+            out = _host_ao_pairs(mol, pairs, cart, original_ao_order, ao_loc)
+            if out is not None:
+                return out
         xp = cp
         if getattr(cp, '__gpu4pyscf_cupy_facade__', False) and nao < 2048:
             xp = np

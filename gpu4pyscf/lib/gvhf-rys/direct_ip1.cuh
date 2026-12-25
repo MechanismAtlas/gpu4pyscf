@@ -42,6 +42,94 @@ __device__ __forceinline__ void accumulate(Grad &out, const Axis &x, const Axis 
     }
 }
 
+// Collect the terms that multiply a given one-dimensional derivative.
+// A Cartesian triple has the same derivative for every partition of the
+// remaining powers between the two transverse coordinates.
+template<int D>
+constexpr int along(Powers p) {
+    return D == 0 ? p.x : (D == 1 ? p.y : p.z);
+}
+
+template<int LI, int LJ, int LK, int D>
+struct Sections {
+    static constexpr int ni = ncart(LI), nij = ni * ncart(LJ);
+    static constexpr int n = nij * ncart(LK);
+    static constexpr int groups = (LI + 1) * (LJ + 1) * (LK + 1);
+
+    struct Table {
+        int start[groups+1];
+        int ids[n];
+    };
+    static constexpr Table group() {
+        Table order{};
+        int ends[groups] = {};
+        for (int q = 0; q < n; ++q)
+            ++order.start[key(q) + 1];
+        for (int k = 0; k < groups; ++k) {
+            order.start[k+1] += order.start[k];
+            ends[k] = order.start[k];
+        }
+        for (int q = 0; q < n; ++q)
+            order.ids[ends[key(q)]++] = q;
+        return order;
+    }
+    static constexpr int key(int q) {
+        return along<D>(cart(LI, q % ni)) + (LI + 1) *
+            (along<D>(cart(LJ, q % nij / ni)) + (LJ + 1) * along<D>(cart(LK, q / nij)));
+    }
+    static constexpr Table table = group();
+
+    template<int Q>
+    __device__ static __forceinline__ double product(const Axis &b, const Axis &c,
+                                                      const double *dm) {
+        constexpr int id = table.ids[Q];
+        constexpr auto i = cart(LI, id % ni);
+        constexpr auto j = cart(LJ, id % nij / ni);
+        constexpr auto k = cart(LK, id / nij);
+        constexpr int u = (D+1)%3, v = (D+2)%3;
+        double g = b.g<along<u>(i), along<u>(j), along<u>(k)>();
+        double h = c.g<along<v>(i), along<v>(j), along<v>(k)>();
+        return dm[id] * (g*h);
+    }
+
+    template<int Begin, int End>
+    __device__ static __forceinline__ double contract(const Axis &b, const Axis &c,
+                                                       const double *dm) {
+        if constexpr (End == Begin+1) {
+            return product<Begin>(b,c,dm);
+        } else {
+            constexpr int mid = (Begin+End)/2;
+            return contract<Begin,mid>(b,c,dm) + contract<mid,End>(b,c,dm);
+        }
+    }
+
+    template<int Start=0, int End=groups>
+    __device__ static __forceinline__ void reduce(double &di, double &dj, const Axis &a,
+                                                  const Axis &b, const Axis &c,
+                                                  double ai, double aj, const double *dm) {
+        if constexpr (End == Start+1) {
+            constexpr int i = Start % (LI+1);
+            constexpr int j = Start / (LI+1) % (LJ+1);
+            constexpr int k = Start / (LI+1) / (LJ+1);
+            double v = contract<table.start[Start],table.start[End]>(b,c,dm);
+            a.grad<i,j,k>(di,dj,ai,aj,v);
+        } else {
+            constexpr int mid = (Start+End)/2;
+            reduce<Start,mid>(di,dj,a,b,c,ai,aj,dm);
+            reduce<mid,End>(di,dj,a,b,c,ai,aj,dm);
+        }
+    }
+};
+
+template<int LI, int LJ, int LK>
+__device__ __forceinline__ void factor(Grad &out, const Axis &x, const Axis &y, const Axis &z,
+                                        double ai, double aj, const double *dm) {
+    Sections<LI,LJ,LK,0>::reduce(out.ix, out.jx, x, y, z, ai, aj, dm);
+    Sections<LI,LJ,LK,1>::reduce(out.iy, out.jy, y, z, x, ai, aj, dm);
+    Sections<LI,LJ,LK,2>::reduce(out.iz, out.jz, z, x, y, ai, aj, dm);
+}
+
+
 struct Work {
     double *out, *aux;
     const double *density;
@@ -102,7 +190,10 @@ __device__ inline void Work::apply(const RysIntEnvVars &envs, const RysDesc &rys
                                         [&](const Axis &ax, const Axis &ay, const Axis &az,
                                             double ai2, double aj2, double weight) {
                                             Grad g = {};
-                                            accumulate<LI, LJ, LK>(g, ax, ay, az, ai2, aj2, dm);
+                                            if constexpr (nf >= 15)
+                                                factor<LI, LJ, LK>(g, ax, ay, az, ai2, aj2, dm);
+                                            else
+                                                accumulate<LI, LJ, LK>(g, ax, ay, az, ai2, aj2, dm);
                                             total.ix += weight * g.ix;
                                             total.iy += weight * g.iy;
                                             total.iz += weight * g.iz;
