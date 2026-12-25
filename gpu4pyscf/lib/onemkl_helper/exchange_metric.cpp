@@ -99,6 +99,119 @@ void gather(sycl::queue &q, const double *raw, const int *ix, const double *wt,
         });
 }
 
+// A block involves 32 AO pairs, 32 output auxiliaries and eight terms.
+// For each term retain the maximum in each operand. The sum of their
+// products bounds every dot product in the block, including ragged edges.
+// The first plane is the original maximum column sum bound.
+void term_bounds(sycl::queue &q, const double *packed, double *bound, int n, int pitch) {
+    int nb = (n+31)/32, nk = nb*parts;
+    q.parallel_for(sycl::nd_range<1>(size_t(nb)*nk*32, 32),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int id = it.get_group(0), j = id/nk, k = id%nk;
+            int col = j*32+it.get_local_id(0);
+#pragma unroll
+            for (int p = 0; p < span_k; ++p) {
+                int row = k*span_k+p;
+                double a = sycl::fabs(packed[(col/16*pitch+row)*16+col%16]);
+                if (!sycl::isfinite(a)) a = std::numeric_limits<double>::infinity();
+                double mx = sycl::reduce_over_group(it.get_group(), a, sycl::maximum<double>());
+                if (!it.get_local_id(0)) bound[(p+1)*nb*nk+id] = mx;
+            }
+        });
+}
+
+
+// Keep the four 8-row maxima separate for each inner coordinate until
+// after merging the four row groups into the 32-row output block.
+void term_peaks(sycl::queue &q, const double *peak, double *values, int rows, int pitch) {
+    int nr = (rows+31)/32, stride = pitch/span_k;
+    q.parallel_for(sycl::nd_range<1>(size_t(nr)*stride*16, 16),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int id = it.get_group_linear_id(), lane = it.get_local_linear_id();
+            int r = id/stride, k = id%stride;
+            int start = r*4*pitch + k*span_k + lane%8 + lane/8*pitch;
+            double v = sycl::fmax(peak[start], peak[start+2*pitch]);
+            v = sycl::fmax(v, sycl::permute_group_by_xor(it.get_sub_group(), v, 8));
+            if (lane < span_k) values[lane*nr*stride+id] = v;
+        });
+}
+
+// For all entries of output block (r,j), the omitted absolute sum for
+// k is at most sum_p max_i|B[i,p]| max_l|U[p,l]|. Take the tighter of
+// that bound and max|B| max_l sum_p|U[p,l]|. All sums are nonnegative.
+// Search a common cutoff, always testing the total of *all* terms that
+// would be discarded. This reallocates but never increases the original
+// triangular allowance. Reserve more than the FP64 roundoff of all the
+// products and reductions, including up to ceil(max_aux/8) inner blocks.
+void select_terms(sycl::queue &q, const double *bound, const double *values, unsigned *masks,
+                  int rows, int n, int pitch) {
+    constexpr int wg = 64, groups = wg/16;
+    constexpr int steps = (max_aux/span_k + 2*wg-1)/(2*wg);
+    constexpr int count = 4;
+    int nr = (rows+31)/32, nb = (n+31)/32, nk = nb*parts, stride = pitch/span_k;
+    int words = (nk+31)/32;
+    q.parallel_for(sycl::nd_range<1>(size_t(nr)*nb*wg, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int b = it.get_group_linear_id(), j = b%nb, r = b/nb;
+            int id = it.get_local_linear_id(), lane = id%16;
+            int used = sycl::min((n+span_k-1)/span_k, (j+1)*parts);
+            double pairs[2*steps], acc[count] = {};
+            constexpr double bins[count] = {6, 24, 96, 384};
+            constexpr double base = threshold * (1.-1.e-10);
+#pragma unroll
+            for (int w = 0; w < steps; ++w) {
+                int first = (w*groups+id/16)*32+lane;
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    int k = first+16*x;
+                    double z = 0.;
+                    if (k < used) {
+                        double peak = 0.;
+#pragma unroll
+                        for (int i = 0; i < span_k; ++i) {
+                            double v = values[i*nr*stride+r*stride+k];
+                            double u = bound[(i+1)*nb*nk+j*nk+k];
+                            peak = sycl::fmax(peak, v);
+                            z = sycl::fma(v, u, z);
+                        }
+                        double col = bound[j*nk+k];
+                        z = sycl::isfinite(peak) && sycl::isfinite(col)
+                            ? sycl::fmin(z, peak*col) : std::numeric_limits<double>::infinity();
+                    }
+                    pairs[2*w+x] = z;
+#pragma unroll
+                    for (int l = 0; l < count; ++l)
+                        if (z <= base*bins[l]) acc[l] += z;
+                }
+            }
+            double budget = base*used, limit = base, hi = 1024*base;
+#pragma unroll
+            for (int l = 0; l < count; ++l) {
+                double sum = sycl::reduce_over_group(it.get_group(), acc[l], sycl::plus<double>());
+                if (sum <= budget) limit = base*bins[l];
+                else hi = sycl::fmin(hi, base*bins[l]);
+            }
+#pragma unroll
+            for (int iter = 0; iter < 3; ++iter) {
+                double mid = (limit+hi)*.5, sum = 0.;
+#pragma unroll
+                for (int l = 0; l < 2*steps; ++l)
+                    if (pairs[l] <= mid) sum += pairs[l];
+                sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<double>());
+                if (sum <= budget) limit = mid;
+                else hi = mid;
+            }
+#pragma unroll
+            for (int w = 0; w < steps; ++w) {
+                int word = w*groups+id/16;
+                unsigned bits = (pairs[2*w] <= limit ? 0 : 1u << lane)
+                              | (pairs[2*w+1] <= limit ? 0 : 1u << (lane+16));
+                unsigned mask = sycl::reduce_over_group(it.get_sub_group(), bits, sycl::bit_or<unsigned>());
+                if (!lane && word < words) masks[b*words+word] = mask;
+            }
+        });
+}
+
 // For each output block (r,j), a set bit k selects all of B[r,k] U[k,j].
 // max|B| times the maximum absolute column sum of U bounds each entry.
 // All work-items of a subgroup consume the same output word.
@@ -282,11 +395,30 @@ extern "C" int exchange_pack_inverse(const double *u, double *packed, double *bo
     }
 }
 
+// Nine consecutive nb by nk planes, starting with maximum column sums.
+// Use this entry with exchange_project_terms only.
+extern "C" int exchange_pack_terms(const double *u, double *packed, double *bound,
+                                    int n, int pitch) {
+    int rc = exchange_pack_inverse(u, packed, bound, n, pitch);
+    if (rc) return rc;
+    try {
+        auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        term_bounds(*q, packed, bound, n, pitch);
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Bounding exchange terms failed: %s\n", e.what());
+        return 3;
+    }
+}
+
+enum class Screening { individual, aggregate, terms };
+
 static int project(const double *raw, const int *ix, const double *wt,
                    const int *perm, const double *inverse, const double *bound,
                    double *packed, double *peak, double *magnitudes,
                    unsigned *masks, double *out, int width, int cart,
-                   int rows, int n, int pitch, bool aggregate) {
+                   int rows, int n, int pitch, Screening mode) {
     if (!raw || !ix || !wt || !perm || !inverse || !bound || !packed || !peak ||
         !magnitudes || !masks || !out || !aligned(packed) || !aligned(inverse) ||
         !aligned(out) || !layout(n, pitch) || width <= 0 || width > 128 || cart <= 0 ||
@@ -295,7 +427,13 @@ static int project(const double *raw, const int *ix, const double *wt,
         auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
         if (!q || !q->is_in_order()) return 2;
         gather(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
-        select_blocks(*q, peak, magnitudes, bound, masks, rows, n, pitch, aggregate);
+        if (mode == Screening::terms) {
+            term_peaks(*q, peak, magnitudes, rows, pitch);
+            select_terms(*q, bound, magnitudes, masks, rows, n, pitch);
+        } else {
+            select_blocks(*q, peak, magnitudes, bound, masks, rows, n, pitch,
+                          mode == Screening::aggregate);
+        }
         multiply(*q, masks, inverse, packed, out, rows, n, pitch);
         return 0;
     } catch (const std::exception &e) {
@@ -310,7 +448,7 @@ extern "C" int exchange_project(const double *raw, const int *ix, const double *
                                 unsigned *masks, double *out, int width, int cart,
                                 int rows, int n, int pitch) {
     return project(raw, ix, wt, perm, inverse, bound, packed, peak, magnitudes,
-                   masks, out, width, cart, rows, n, pitch, false);
+                   masks, out, width, cart, rows, n, pitch, Screening::individual);
 }
 
 extern "C" int exchange_project_bounded(const double *raw, const int *ix, const double *wt,
@@ -319,5 +457,15 @@ extern "C" int exchange_project_bounded(const double *raw, const int *ix, const 
                                         unsigned *masks, double *out, int width, int cart,
                                         int rows, int n, int pitch) {
     return project(raw, ix, wt, perm, inverse, bound, packed, peak, magnitudes,
-                   masks, out, width, cart, rows, n, pitch, true);
+                   masks, out, width, cart, rows, n, pitch, Screening::aggregate);
+}
+
+// magnitudes needs eight planes of ceil(rows/32) by pitch/8 doubles.
+extern "C" int exchange_project_terms(const double *raw, const int *ix, const double *wt,
+                                      const int *perm, const double *inverse, const double *bound,
+                                      double *packed, double *peak, double *magnitudes,
+                                      unsigned *masks, double *out, int width, int cart,
+                                      int rows, int n, int pitch) {
+    return project(raw, ix, wt, perm, inverse, bound, packed, peak, magnitudes,
+                   masks, out, width, cart, rows, n, pitch, Screening::terms);
 }

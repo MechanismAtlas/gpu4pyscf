@@ -395,7 +395,8 @@ def _vv10_pairs(u, w, e, coords, rho_weight, omega, kappa, budget):
 
 
 def _vv10nlc(rho_drho, coords, weights, nlc_pars,
-             vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE, *, symmetric=False, motion=None):
+             vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE, *, symmetric=False, motion=None,
+             pair_budget=None):
     assert isinstance(vv10_emulation_mode, VV10EmulationMode)
 
     kappa_prefactor = nlc_pars[0] * 1.5 * np.pi * (9 * np.pi)**(-1.0/6.0)
@@ -517,7 +518,8 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars,
                               rho_i, rho_nonzero_mask, beta)
         elif (symmetric and ngrids >= 65536 and
               _vv10_pairs(U_i, W_i, E_i, coords, rho_weight_i, omega_i, kappa_i,
-                          min(2 << 30, get_avail_mem(exclude_memory_pool=True) // 16))):
+                          min(2 << 30, get_avail_mem(exclude_memory_pool=True) // 16,
+                              (2 << 30) if pair_budget is None else pair_budget))):
             err = 0
         else:
             err = libgdft.VXC_vv10nlc_fock_eval_UWE(
@@ -2626,7 +2628,50 @@ def _contract_rho1_fxc(rho1, fxc):
     out = (rho1 * fxc).sum(axis=2)
     return out.reshape(output_shape)
 
-def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False):
+class _NLCCompact:
+    """Two real planes per occupied orbital for one fixed-grid GGA gradient."""
+    __slots__ = ('values', 'pair_budget')
+
+    @staticmethod
+    def budget(n, o, m, length, step, free):
+        # All current multi-worker RKS packs have <= 108 occupied orbitals.
+        # The ordinary four-plane path gets first choice outside this helper.
+        if not (108 < o <= n and 0 < m <= n and 0 < step <= length < 2**31
+                and 4 * max(m, o) * step < 2**31):
+            return 0
+        cost = 16 * o * length
+        # Count the screened AO block, occupied panels, coefficients and
+        # density. Their peak and the pair reduction occur in separate passes.
+        high = min(3_900_000_000, int(free) // 5)
+        panels = 8 * ((4*m + 6*o)*step + 2*n*o + 12*length) + (32 << 20)
+        if cost >= min(5_000_000_000, int(free) - 20_000_000_000, high - panels):
+            return 0
+        scratch = high - cost - (256*length + (128 << 20))
+        # Allow for at least 16 stripes, even before zero-density filtering.
+        minimum = 16 * 24 * (length + 64*((length + 1023)//1024))
+        return scratch if scratch >= minimum else 0
+
+    def __init__(self, o, length, budget):
+        self.values = cupy.empty(2 * o * length)
+        self.pair_budget = budget
+
+    def store(self, start, phi, rho):
+        # V_sigma is still unknown. Factor it out of the spatial weights
+        # so the four projected orbital planes can be released.
+        # Both retained planes use the exact density pass for this gradient.
+        _, o, g = phi.shape
+        pair = self.values[2*o*start:2*o*(start+g)].reshape(2, o, g)
+        pair[0] = phi[0]
+        # Preserve the destination's subarray offset, including the last block.
+        ptr = ctypes.c_void_p
+        if libgdft.GDFTscale_ao(
+                ptr(pair[1].data.ptr), ptr(phi[1:].data.ptr), ptr(rho[1:].data.ptr),
+                ctypes.c_int(g), ctypes.c_int(o), ctypes.c_int(3), ctypes.c_int(1),
+                ptr(cupy.cuda.get_current_stream().ptr)):
+            raise RuntimeError('SYCL NLC projection of orbital derivatives failed')
+
+
+def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False, *, compact=False):
     """FP64 occupied-orbital NLC density on a single tile."""
     if (num_devices != 1 or not getattr(ni, '_device_wb97mv', False)
             or coeff is None or coeff.ndim != 2 or coeff.dtype != np.float64
@@ -2649,6 +2694,7 @@ def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False):
     length = len(grids.coords)
     step = min(getattr(grids, '_rks_block_size', MIN_BLK_SIZE), length)
     store = 0
+    cache = None
     if keep:
         # Reserve a margin before the Hessian pass. Never retain orbital
         # samples outside the two passes of this one gradient.
@@ -2656,6 +2702,16 @@ def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False):
         free = get_avail_mem(exclude_memory_pool=True)
         if amount < min(5.e9, free - 20.e9):
             store = length
+        elif (compact and hasattr(libgdft, 'GDFTnlc_panel') and not mol.cart
+              and not getattr(ni, '_return_nlc_matrix', False)
+              and mol._bas[:, 1].max(initial=0) <= 3 and step > 0
+              and len(blocks) == (length + step - 1) // step
+              and all(not b[0] for b in blocks)):
+            width = max(len(b[1]) for b in blocks)
+            budget = _NLCCompact.budget(n, o, width, length,
+                                        int(getattr(grids, '_rks_block_size', MIN_BLK_SIZE)), free)
+            if budget:
+                cache = _NLCCompact(o, length, budget)
     orbitals = cupy.empty(4*o*(store or step))
     block = cupy.empty_like(c)
     mkl = cupy.cuda.cublas._onemkl()
@@ -2677,9 +2733,143 @@ def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False):
                                int(block.data.ptr), o, 0.,
                                int(phi.data.ptr) + k*o*g*8, g)
         parts.append(_contract_rho_gga(phi, phi))
+        if cache is not None:
+            cache.store(start, phi, parts[-1])
         start += g
     assert start == length
-    return cupy.hstack(parts), c, orbitals if store else None
+    return cupy.hstack(parts), c, orbitals if store else cache
+
+
+def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma=None):
+    """Assemble a fixed-grid restricted NLC potential or projected gradient.
+
+    Inputs are the original GGA weights and the occupied factors used to
+    evaluate this density. Reuse only samples retained by _nlc_projection
+    during this same gradient. Return None for the ordinary integration.
+    """
+    if (num_devices != 1 or not getattr(ni, '_device_wb97mv', False)
+            or not getattr(cupy, '__gpu4pyscf_cupy_facade__', False)):
+        return None
+    kernel = getattr(libgdft, 'GDFTnlc_panel', None)
+    opt = ni.gdftopt
+    mol = opt._sorted_mol
+    off = opt.l_ctr_offsets
+    bas = mol._bas
+    nao = mol.nao
+    grad = ready is not None
+    if compact is not None and (not grad or saved is not None
+                                or not isinstance(compact, _NLCCompact)):
+        return None
+    length = len(grids.coords)
+    step = min(int(getattr(grids, '_rks_block_size', MIN_BLK_SIZE)), length)
+    if (kernel is None or mol.cart or not 0 < step <= length < 2**31
+            or not 1 < len(off) <= 33 or not off.flags.c_contiguous
+            or off.dtype != np.int32 or bas.shape[1] != 8 or bas.dtype != np.int32
+            or not bas.flags.c_contiguous or bas[:, 1].max(initial=0) > 3
+            or grids.coords.shape != (length, 3) or grids.weights.shape != (length,)
+            or grids.coords.dtype != np.float64 or grids.weights.dtype != np.float64
+            or any(s <= 0 or s >= 2**31 or s % 8 for s in grids.coords.strides)
+            or vv.shape != (4, length) or vv.dtype != np.float64):
+        return None
+    rows = grids.get_non0ao_idx(opt)
+    if len(rows) != (length + step - 1) // step:
+        return None
+    largest = 0
+    for pad, idx, sh, local, loc in rows:
+        if (pad or len(idx) > nao or len(loc) != len(sh) + 1
+                or len(local) != len(off) or local[-1] != len(sh) or local[0]
+                or any(x.dtype != np.int32 or not x.flags.c_contiguous
+                       for x in (idx, sh, local, loc))):
+            return None
+        largest = max(largest, len(idx))
+    if not 0 < 4 * largest * step < 2**31:
+        return None
+
+    if grad:
+        if (ready.ndim != 2 or ready.shape[0] != nao or ready.dtype != np.float64
+                or not ready.flags.c_contiguous or not 0 < 4 * ready.shape[1] * step < 2**31
+                or getattr(ni, '_return_nlc_matrix', False)):
+            return None
+        nocc = ready.shape[1]
+        if compact is not None and (vsigma is None or vsigma.shape != (length,)
+                                    or vsigma.dtype != np.float64
+                                    or compact.values.shape != (2 * nocc * length,)
+                                    or compact.values.dtype != np.float64
+                                    or not compact.values.flags.c_contiguous):
+            return None
+        if saved is not None and (saved.dtype != np.float64 or not saved.flags.c_contiguous
+                                  or saved.shape != (4 * nocc * length,)):
+            return None
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+        mkl = cupy.cuda.cublas._onemkl()
+        out = cupy.zeros((nao, 3))
+        coeff = cupy.empty((largest, nocc))
+        reduced = cupy.empty((largest, 3))
+        work = cupy.empty((nocc, step))
+        # A pair of occupied projections followed by one triple per subgroup.
+        size = 2 * largest * step + 3 * largest * ((step + 15) // 16)
+        if saved is None and compact is None:
+            tmp = cupy.empty(4 * nocc * step)
+            # Recycle the AO storage once its four DGEMMs have been
+            # enqueued. All submissions use the same in-order SYCL queue.
+            size = max(size, 4 * largest * step)
+    else:
+        out = cupy.zeros((nao, nao))
+        size = 2 * largest * step
+    buf = cupy.empty(size)
+    ptr = ctypes.c_void_p
+    stream = ptr(cupy.cuda.get_current_stream().ptr)
+    for ib, (_, idx, sh, local, loc) in enumerate(rows):
+        width = len(idx)
+        if not width:
+            continue
+        start = ib * step
+        end = min(length, start + step)
+        g = end - start
+        coords = grids.coords[start:end]
+        wv = cupy.ascontiguousarray(vv[:, start:end] * grids.weights[start:end])
+        wv[0] *= .5
+        args = (ptr(coords.data.ptr), g, int(coords.strides[0] // 8), int(coords.strides[1] // 8),
+                ptr(sh.data.ptr), ptr(loc.data.ptr), width, ptr(off.ctypes.data), len(off) - 1,
+                ptr(local.ctypes.data), ptr(bas.ctypes.data), ctypes.byref(opt.envs_cache),
+                ptr(wv.data.ptr))
+        plane = width * g
+        if not grad:
+            ao = buf[:2 * plane].reshape(2, width, g)
+            if kernel(0, ptr(ao.data.ptr), *args, None, None, stream):
+                raise RuntimeError('SYCL NLC potential panel failed')
+            add_sparse(out, ao[0].dot(ao[1].T), idx)
+            continue
+        c = coeff[:width]
+        _occupied_rows(libdpnp_helper.sycl_occupied_rows, c, ready, idx)
+        if compact is not None:
+            phi = compact.values[2*nocc*start:2*nocc*end].reshape(2, nocc, g)
+        elif saved is not None:
+            phi = saved[4*nocc*start:4*nocc*end].reshape(4, nocc, g)
+        else:
+            ao = eval_ao(mol, coords, 1, screening_info=(width, sh, loc, local),
+                         gdftopt=opt, transpose=False, out=buf[:4*plane].reshape(4, width, g))
+            phi = tmp[:4*nocc*g].reshape(4, nocc, g)
+            for k in range(4):
+                mkl.onemkl_dgemm(0, 1, g, nocc, width, 1., int(ao.data.ptr) + 8*k*plane, g,
+                                 int(c.data.ptr), nocc, 0., int(phi.data.ptr) + 8*k*nocc*g, g)
+        if compact is not None:
+            # w.grad(phi) = 2 * weight * V_sigma * grad(rho).grad(phi).
+            # wv retains all four weights for the Hessian pass.
+            combined = cupy.empty((2, g))
+            combined[0] = wv[0]
+            combined[1] = vsigma[start:end] * grids.weights[start:end] * 2.
+            w0 = _scale_ao(phi, combined, out=work)
+        else:
+            w0 = _scale_ao(phi, wv, out=work)
+        for k, src in enumerate((w0, phi)):
+            mkl.onemkl_dgemm(0, 0, g, width, nocc, 1., int(src.data.ptr), g,
+                             int(c.data.ptr), nocc, 0., int(buf.data.ptr) + 8*k*plane, g)
+        if kernel(1, ptr(reduced.data.ptr), *args, ptr(buf.data.ptr),
+                  ptr(int(buf.data.ptr) + 16 * plane), stream):
+            raise RuntimeError('SYCL NLC gradient panel failed')
+        out[idx] += reduced[:width]
+    return out
 
 
 def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
@@ -2866,7 +3056,7 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             active = nxt
         vmat = reduce_to_device([st['vmat'] for st in p2_states], inplace=True)
         p2_states = None
-    else:
+    elif (vmat := _nlc_assembly(ni, grids, vv_vxc)) is None:
         vmat = cupy.zeros((nao,nao))
         p1 = 0
         for ao, mask, weight, coords \

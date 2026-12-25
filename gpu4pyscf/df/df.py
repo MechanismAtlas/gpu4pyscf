@@ -952,7 +952,8 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
         local = None
         aux_coef, tag, inv_lt = _decompose_j2c(
             auxmol, aux_sorting, omega, lr_factor, sr_factor,
-            return_inv_lt=_is_sycl_build)
+            return_inv_lt=_is_sycl_build,
+            verify_metric=_is_sycl_build and sparse_aux)
     if num_devices > 1:
         # cupy cannot copy non-contiguous array aux_coef[:,aux0:aux1] between
         # devices. This slicing is a contiguous array in the F-order storage.
@@ -1586,12 +1587,18 @@ def _trgemm_p8(inv_lt, j3c_sph, out_buf, panels=8, nout=None):
 
 def _decompose_j2c(auxmol, aux_sorting=None,
                    omega=None, lr_factor=None, sr_factor=None,
-                   return_inv_lt=False):
+                   return_inv_lt=False, verify_metric=False):
     j2c = int3c2e_bdiv.int2c2e(auxmol, omega=omega, lr_factor=lr_factor,
                                sr_factor=sr_factor)
     inv_lt = None
+    if verify_metric:
+        from gpu4pyscf.df import _metric_factor
+        factor = _metric_factor.cholesky
+        failure = _metric_factor.NotPositiveDefinite
+    else:
+        factor, failure = cholesky, RuntimeError
     try:
-        cd_low = cholesky(j2c)
+        cd_low = factor(j2c)
         if return_inv_lt:
             naux = j2c.shape[0]
             inv_lt = cp.ascontiguousarray(
@@ -1602,8 +1609,8 @@ def _decompose_j2c(auxmol, aux_sorting=None,
             aux_coef = solve_triangular(
                 cd_low, aux_coef.T, lower=True, overwrite_b=True).T
         tag = 'cd'
-    except RuntimeError:
-        w, v = eigh_std(j2c)
+    except failure:
+        w, v = _metric_factor.eigh(j2c) if verify_metric else eigh_std(j2c)
         idx = cp.where(w > LINEAR_DEP_THR)[0]
         logger.debug1(auxmol, 'discard %d small eigenvectors for auxiliary dimension',
                       w.size - len(idx))

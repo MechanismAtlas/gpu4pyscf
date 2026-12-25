@@ -54,10 +54,14 @@ struct SphericalRuns {
     int end[capacity], angular[capacity], nprim[capacity];
 };
 
-template<bool hessian, bool packed = false>
-static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
-                         const int *global, const int *local, int runs, const int *bas,
-                         int grid_step, int axis_step)
+// The NLC potential needs only V and w.V', while its projected gradient
+// needs only three sums per AO. Share all radial and angular recurrences
+// with the ordinary evaluation and specialize the final contraction.
+template<bool hessian, bool packed, bool nlc>
+static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
+                            const int *global, const int *local, int runs, const int *bas,
+                            int grid_step, int axis_step, const double *weight,
+                            const double *projected, double *partial)
 {
     if (runs < 1 || runs > SphericalRuns::capacity || local[0] ||
         block.ngrids <= 0 || block.nbas <= 0)
@@ -72,7 +76,9 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
         shells.angular[i] = l;
         shells.nprim[i] = bas[off + NPRIM_OF];
     }
-    constexpr int width = NG_PER_BLOCK;
+    static_assert(!nlc || !packed);
+    constexpr bool reduce = nlc && hessian;
+    constexpr int width = reduce ? 128 : NG_PER_BLOCK;
     size_t tiles = (size_t(block.ngrids) + width - 1) / width;
     sycl::nd_range<1> range{sycl::range<1>(block.nbas * tiles * width), sycl::range<1>(width)};
     queue.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -80,7 +86,14 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
         int shell = group / tiles;
         size_t g = group % tiles * width + item.get_local_linear_id();
         size_t ng = block.ngrids;
-        if (g >= ng) return;
+        bool valid = g < ng;
+        // A subgroup must execute every collective with all lanes active.
+        // Tail lanes read a valid point but contribute zero to the sum.
+        if (!valid) {
+            if constexpr (!reduce)
+                return;
+            g = 0;
+        }
         int run = 0;
         while (run < runs - 1 && shell >= shells.end[run]) ++run;
         int l = shells.angular[run];
@@ -109,29 +122,64 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
         // The occupied-action path concatenates the four value/gradient
         // planes for one orbital before moving to the next orbital.
         size_t row = packed ? 4 * ng : ng;
-        auto dst = block.data + size_t(block.ao_loc[shell]) * row + g;
+        auto sg = item.get_sub_group();
         size_t stride = packed ? ng : size_t(block.nao) * ng;
         auto put = [=](int k, double factor, double p, double dx, double dy, double dz,
                        double dxx = 0., double dxy = 0., double dxz = 0.,
                        double dyy = 0., double dyz = 0., double dzz = 0.) {
-            auto ptr = dst + size_t(k) * row;
+            size_t i = block.ao_loc[shell] + k;
             double amp = radial * factor, grad = slope * factor * p;
-            ptr[0] = amp * p;
-            ptr[stride] = amp * dx + grad * x;
-            ptr[2 * stride] = amp * dy + grad * y;
-            ptr[3 * stride] = amp * dz + grad * z;
-            if constexpr (hessian) {
+            if constexpr (reduce) {
+                // b is the coefficient of the first derivatives and a is
+                // the direction for applying the Hessian. Differentiate
+                // (a.grad) (R P) directly, without storing ten AO planes.
+                size_t at = i * ng + g;
+                double q = projected[at + stride];
+                double b = projected[at] + q * weight[g];
+                double ax = q * weight[ng+g], ay = q * weight[2*ng+g], az = q * weight[3*ng+g];
                 double u = slope * factor, v = curvature * factor * p;
-                // Keep the first four packed columns together for DGEMM.
-                // Store Hessians in six additional component-major planes.
-                size_t plane = size_t(block.nao) * ng;
-                auto h = block.data + 4 * plane + size_t(block.ao_loc[shell] + k) * ng + g;
-                h[0] = amp * dxx + u * (2*x*dx+p) + v * xx;
-                h[1 * plane] = amp * dxy + u * (x*dy+y*dx) + v * x*y;
-                h[2 * plane] = amp * dxz + u * (x*dz+z*dx) + v * x*z;
-                h[3 * plane] = amp * dyy + u * (2*y*dy+p) + v * yy;
-                h[4 * plane] = amp * dyz + u * (y*dz+z*dy) + v * y*z;
-                h[5 * plane] = amp * dzz + u * (2*z*dz+p) + v * zz;
+                double dot = x*ax + y*ay + z*az, d = dx*ax + dy*ay + dz*az;
+                double dp = amp*b + u*dot, dr = grad*b + u*d + v*dot;
+                double fx = dx*dp + x*dr + grad*ax + amp*(dxx*ax + dxy*ay + dxz*az);
+                double fy = dy*dp + y*dr + grad*ay + amp*(dxy*ax + dyy*ay + dyz*az);
+                double fz = dz*dp + z*dr + grad*az + amp*(dxz*ax + dyz*ay + dzz*az);
+                fx = sycl::reduce_over_group(sg, valid ? fx : 0., sycl::plus<double>());
+                fy = sycl::reduce_over_group(sg, valid ? fy : 0., sycl::plus<double>());
+                fz = sycl::reduce_over_group(sg, valid ? fz : 0., sycl::plus<double>());
+                if (valid && sg.get_local_linear_id() == 0) {
+                    size_t n = (ng + 15) / 16;
+                    auto dst = partial + i * 3 * n + g / 16;
+                    dst[0] = fx;
+                    dst[n] = fy;
+                    dst[2*n] = fz;
+                }
+            } else if constexpr (nlc) {
+                auto ptr = block.data + i * row + g;
+                double val = amp * p, w = val * weight[g];
+                w += (amp * dx + grad * x) * weight[ng+g];
+                w += (amp * dy + grad * y) * weight[2*ng+g];
+                w += (amp * dz + grad * z) * weight[3*ng+g];
+                ptr[0] = val;
+                ptr[stride] = w;
+            } else {
+                auto ptr = block.data + i * row + g;
+                ptr[0] = amp * p;
+                ptr[stride] = amp * dx + grad * x;
+                ptr[2 * stride] = amp * dy + grad * y;
+                ptr[3 * stride] = amp * dz + grad * z;
+                if constexpr (hessian) {
+                    double u = slope * factor, v = curvature * factor * p;
+                    // Keep the first four packed columns together for DGEMM.
+                    // Store Hessians in six additional component-major planes.
+                    size_t plane = size_t(block.nao) * ng;
+                    auto h = block.data + 4 * plane + i * ng + g;
+                    h[0] = amp * dxx + u * (2*x*dx+p) + v * xx;
+                    h[1 * plane] = amp * dxy + u * (x*dy+y*dx) + v * x*y;
+                    h[2 * plane] = amp * dxz + u * (x*dz+z*dx) + v * x*z;
+                    h[3 * plane] = amp * dyy + u * (2*y*dy+p) + v * yy;
+                    h[4 * plane] = amp * dyz + u * (y*dz+z*dy) + v * y*z;
+                    h[5 * plane] = amp * dzz + u * (2*z*dz+p) + v * zz;
+                }
             }
         };
         if (l == 0) {
@@ -173,7 +221,68 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
                 6*x, -6*y, 0., -6*x, 0., 0.);
         }
     });
+    if constexpr (reduce) {
+        constexpr size_t threads = 128;
+        size_t stride = (size_t(block.ngrids) + 15) / 16;
+        queue.parallel_for(sycl::nd_range<1>(size_t(block.nao) * threads, threads),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                size_t row = it.get_group_linear_id(), lane = it.get_local_linear_id();
+                auto p = partial + 3 * stride * row;
+                double fx = 0., fy = 0., fz = 0.;
+                for (size_t i = lane; i < stride; i += threads) {
+                    fx += p[i];
+                    fy += p[i+stride];
+                    fz += p[i+2*stride];
+                }
+                auto group = it.get_group();
+                fx = sycl::reduce_over_group(group, fx, sycl::plus<double>());
+                fy = sycl::reduce_over_group(group, fy, sycl::plus<double>());
+                fz = sycl::reduce_over_group(group, fz, sycl::plus<double>());
+                if (lane == 0) {
+                    block.data[3*row] = fx;
+                    block.data[3*row+1] = fy;
+                    block.data[3*row+2] = fz;
+                }
+            });
+    }
     return true;
+}
+
+template<bool hessian, bool packed = false>
+static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
+                         const int *global, const int *local, int runs, const int *bas,
+                         int grid_step, int axis_step)
+{
+    return spherical_panel<hessian, packed, false>(queue, block, env, global, local,
+        runs, bas, grid_step, axis_step, nullptr, nullptr, nullptr);
+}
+
+extern "C" int GDFTnlc_panel(int gradient, double *out, double *coords, int points,
+                             int grid_step, int axis_step, int *shells, int *loc, int nao,
+                             const int *global, int runs, const int *local, const int *bas,
+                             GTOValEnvVars *env, const double *weight, const double *projected,
+                             double *partial, cudaStream_t stream)
+{
+    if (!out || !coords || !shells || !loc || !global || !local || !bas || !env || !weight ||
+        points <= 0 || grid_step <= 0 || axis_step <= 0 || nao <= 0 || runs < 1 ||
+        runs > SphericalRuns::capacity || (gradient && (!projected || !partial)))
+        return 1;
+    BasOffsets block{};
+    block.gridx = coords;
+    block.ngrids = points;
+    block.data = out;
+    block.ao_loc = loc;
+    block.bas_indices = shells;
+    block.nbas = local[runs];
+    block.nao = nao;
+    try {
+        auto eval = gradient ? spherical_panel<true, false, true> : spherical_panel<false, false, true>;
+        return eval(stream, block, *env, global, local, runs, bas, grid_step, axis_step,
+                    weight, projected, partial) ? 0 : 1;
+    } catch (const sycl::exception &err) {
+        fprintf(stderr, "SYCL NLC panel failed: %s\n", err.what());
+        return 2;
+    }
 }
 
 #include "rks_panels.cuh"

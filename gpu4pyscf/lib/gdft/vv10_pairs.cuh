@@ -71,12 +71,18 @@ static inline void check_bounds(sycl::queue &q, Grid grid, void *work) {
     q.memset(bad, 0, sizeof(Flag));
     q.parallel_for(sycl::range<1>(grid.n), [=](sycl::id<1> id) {
         auto p = grid.read(int(id[0]));
-        if (!(sycl::fabs(p.x) <= 0x1p12 && sycl::fabs(p.y) <= 0x1p12
-              && sycl::fabs(p.z) <= 0x1p12 && p.omega >= 0. && p.omega <= 0x1p32
-              && p.kappa >= 0x1p-60 && p.kappa <= 0x1p60)) {
+        bool bounded = sycl::fabs(p.x) <= 0x1p12 && sycl::fabs(p.y) <= 0x1p12
+                       && sycl::fabs(p.z) <= 0x1p12 && p.omega >= 0. && p.omega <= 0x1p32
+                       && p.kappa >= 0x1p-60 && p.kappa <= 0x1p60;
+        // The weighted kernel divides by the target weight once per point.
+        // Retain the two original kernels for zero or extreme weights and
+        // for quartets outside the exponent bounds, respectively.
+        bool weighted = sycl::fabs(p.weight) >= 0x1p-100 && sycl::fabs(p.weight) <= 0x1p40;
+        if (!bounded || !weighted) {
             sycl::atomic_ref<Flag, sycl::memory_order::relaxed,
                              sycl::memory_scope::device,
-                             sycl::access::address_space::global_space>(*bad).store(1);
+                             sycl::access::address_space::global_space>(*bad)
+                .fetch_max(bounded ? 1u : 2u);
         }
     });
 }
@@ -84,14 +90,25 @@ static inline void check_bounds(sycl::queue &q, Grid grid, void *work) {
 // The caller bounds d between 1e-250 and 1e250. Form the reciprocal
 // on [1, 2), rescale by an exact power of two and recover FP64 with
 // two Newton corrections. The residual FMAs keep the low bits of 1 - d*x.
+template <bool weighted>
 static inline double reciprocal(double d) {
-    using U = std::uint64_t;
-    U u = sycl::bit_cast<U>(d);
-    U exponent = (U(2046) << 52) - (u & (U(2047) << 52));
-    // The top 23 fraction bits suffice to seed the two refinements.
-    auto bits = static_cast<std::uint32_t>(u >> 29);
-    float m = sycl::bit_cast<float>((bits & 0x7fffffu) | 0x3f800000u);
-    double x = sycl::native::recip(m) * sycl::bit_cast<double>(exponent);
+    double x;
+    if constexpr (weighted) {
+        // PVC stores the high word of a double in element 1. The upper
+        // 20 fraction bits seed the two Newton steps without a 64-bit shift.
+        auto words = sycl::bit_cast<sycl::uint2>(d);
+        std::uint32_t hi = words[1];
+        auto top = 0x7fe00000u - (hi & 0x7ff00000u);
+        float m = sycl::bit_cast<float>(((hi & 0xfffffu) << 3) | 0x3f800000u);
+        x = sycl::native::recip(m) * sycl::bit_cast<double>(sycl::uint2(0u, top));
+    } else {
+        using U = std::uint64_t;
+        U u = sycl::bit_cast<U>(d);
+        U exponent = (U(2046) << 52) - (u & (U(2047) << 52));
+        auto bits = static_cast<std::uint32_t>(u >> 29);
+        float m = sycl::bit_cast<float>((bits & 0x7fffffu) | 0x3f800000u);
+        x = sycl::native::recip(m) * sycl::bit_cast<double>(exponent);
+    }
     x = sycl::fma(x, sycl::fma(-d, x, 1.), x);
     return sycl::fma(x, sycl::fma(-d, x, 1.), x);
 }
@@ -99,7 +116,7 @@ static inline double reciprocal(double d) {
 // The denominator is g_i g_j (g_i + g_j). Factor the product of
 // four denominators as in the full VV10 kernel. Invalid tail entries
 // have zero quadrature weight and finite positive g.
-template <bool bounded, typename SumType>
+template <bool bounded, bool weighted, typename SumType>
 static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) {
     double rr[4], g[4], h[4], d[4], inv[4], pair[4];
 #pragma unroll
@@ -113,7 +130,7 @@ static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) 
     }
     double d01 = d[0] * d[1], d23 = d[2] * d[3], prod = d01 * d23;
     if (bounded || (prod > 1e-250 && prod < 1e250)) {
-        double r = reciprocal(prod), r01 = r * d23, r23 = r * d01;
+        double r = reciprocal<weighted>(prod), r01 = r * d23, r23 = r * d01;
         inv[0] = r01 * d[1];
         inv[1] = r01 * d[0];
         inv[2] = r23 * d[3];
@@ -126,7 +143,25 @@ static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) 
     SumType result = {};
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        double s = g[k] + h[k], ei = b.weight * inv[k], ej = a[k].weight * inv[k];
+        double s = g[k] + h[k];
+        if constexpr (weighted) {
+            // Share the pair energy ri*rj/d in both directions. The two
+            // derivative factors are (s*h+g*h)/d and (s*g+g*h)/d.
+            // With the checked weights and denominators, en and fac
+            // have magnitudes in [2^-568,2^438] for real grid points.
+            double en = (a[k].weight * b.weight) * inv[k];
+            double fac = en * inv[k], wf = fac * rr[k];
+            double ci = sycl::fma(s, h[k], pair[k]);
+            double cj = sycl::fma(s, g[k], pair[k]);
+            out[k].u = sycl::fma(fac, ci, out[k].u);
+            result.u = sycl::fma(fac, cj, result.u);
+            out[k].w = sycl::fma(wf, ci, out[k].w);
+            result.w = sycl::fma(wf, cj, result.w);
+            out[k].e += en;
+            result.e += en;
+            continue;
+        }
+        double ei = b.weight * inv[k], ej = a[k].weight * inv[k];
         double ui, uj;
         if constexpr (bounded && std::is_same_v<SumType, Sum>) {
             // Reuse g*h from the denominator for both derivatives:
@@ -181,11 +216,12 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
         int groups = (ng + subgroups - 1) / subgroups;
         sycl::nd_range<1> range{sycl::range<1>(groups * subgroups * lanes),
                                 sycl::range<1>(subgroups * lanes)};
-        auto launch = [&](auto mode) {
-            constexpr bool bounded = decltype(mode)::value;
+        auto launch = [&](auto tag) {
+            constexpr unsigned mode = decltype(tag)::value;
+            constexpr bool bounded = mode < 2, weighted = mode == 0;
             q.parallel_for(range, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 int id = it.get_global_linear_id(), job = id / lanes, lane = id % lanes;
-                if (job >= ng || (bad && ((*bad == 0) != bounded)))
+                if (job >= ng || (bad && *bad != mode))
                     return;
                 int row = job % height, col = c0 + job / height;
                 int i0 = (first + row) * rows, j0 = col * columns;
@@ -210,7 +246,7 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                                     sycl::select_from_group(sg, b.omega, l),
                                     sycl::select_from_group(sg, b.kappa, l),
                                     sycl::select_from_group(sg, b.weight, l)};
-                        SumType x = interact<bounded>(a, other, left).reduce(sg);
+                        SumType x = interact<bounded, weighted>(a, other, left).reduce(sg);
                         if (lane == l)
                             right = x;
                     }
@@ -223,10 +259,12 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
             });
         };
         if constexpr (std::is_same_v<SumType, Sum>) {
-            if (bad)
-                launch(std::true_type{});
+            if (bad) {
+                launch(std::integral_constant<unsigned, 0>{});
+                launch(std::integral_constant<unsigned, 1>{});
+            }
         }
-        launch(std::false_type{});
+        launch(std::integral_constant<unsigned, 2>{});
         // Earlier rows contribute to a column. The row owning i and
         // all later columns contribute to i in the second reduction.
         q.parallel_for(sycl::range<1>(n - first * rows), [=](sycl::id<1> id) {
@@ -258,7 +296,15 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                 u[i] += 1.5 * sum.u;
                 w[i] += 1.5 * sum.w;
                 e[i] -= 1.5 * sum.e;
-                if constexpr (std::is_same_v<SumType, MovingSum>) {
+                // This row is complete. Later stripes only update higher rows.
+                if constexpr (std::is_same_v<SumType, Sum>) {
+                    if (bad && *bad == 0) {
+                        double inv = 1. / grid.weight[i];
+                        u[i] *= inv;
+                        w[i] *= inv;
+                        e[i] *= inv;
+                    }
+                } else {
                     shift[3 * i] += sum.x;
                     shift[3 * i + 1] += sum.y;
                     shift[3 * i + 2] += sum.z;

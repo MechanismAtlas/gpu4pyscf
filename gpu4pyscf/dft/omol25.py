@@ -432,7 +432,7 @@ def evaluate_omol25(
         if wide_grid:
             grids_fine._rks_block_size = 24576
         if spatial:
-            grids_fine._spatial_block = grids_fine._rks_block_size = 8192
+            grids_fine._spatial_block = grids_fine._rks_block_size = 4096
         grids_fine.build()
 
     use_coarse = (not (singlet_start or high_spin) and dm0 is None

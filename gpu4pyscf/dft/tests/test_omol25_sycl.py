@@ -13,6 +13,82 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_checked_metric(self):
+        from unittest.mock import patch
+        from gpu4pyscf.df import _metric_factor as solver
+
+        rng = np.random.default_rng(237)
+        lib = solver._native(17)
+        for n in (1, 15, 16, 17, 64, 128, 257, 513):
+            with self.subTest(n=n):
+                b = rng.normal(size=(n, min(n, 24)))
+                raw = b @ b.T + np.eye(n)
+                a = cp.asarray(raw, order='F')
+                factor = solver.cholesky(a)
+                lower = factor.get()
+                np.testing.assert_allclose(lower @ lower.T, raw, rtol=1.e-12, atol=1.e-12)
+                np.testing.assert_array_equal(a.get(), raw)
+                np.testing.assert_array_equal(np.triu(lower, 1), 0.)
+                self.assertTrue((lower.diagonal() > 0.).all())
+                if lib is None:
+                    continue
+                a = cp.ascontiguousarray(a)
+                work = cp.empty(n*min(n, 512)+1, dtype=np.float64)
+                self.assertTrue(solver._check(lib, a, factor, work))
+                for i, j in ((n-1, 0), (0, n-1), (n-1, n-1)):
+                    for value in (lower[i, j] + 1.e-6, np.inf, np.nan):
+                        bad = lower.copy()
+                        bad[i, j] = value
+                        self.assertFalse(solver._check(lib, a, cp.asarray(bad), work))
+                # A sign change on a whole column preserves L L.T.
+                bad = lower.copy()
+                bad[:, 0] *= -1.
+                self.assertFalse(solver._check(lib, a, cp.asarray(bad), work))
+
+        if lib is not None:
+            # A false success from the device must never enter a solve.
+            with patch.object(solver, '_check', side_effect=(False, True)) as checks, \
+                    patch.object(solver, '_host_factor', wraps=solver._host_factor) as host:
+                lower = solver.cholesky(a).get()
+                host.assert_called_once()
+                self.assertEqual(checks.call_count, 2)
+                np.testing.assert_allclose(lower @ lower.T, raw, atol=1.e-12)
+            with patch.object(solver, '_check', return_value=False), \
+                    self.assertRaises(ArithmeticError):
+                solver.cholesky(a)
+
+    def test_metric_rank(self):
+        from unittest.mock import patch
+        from gpu4pyscf.df import _metric_factor as solver
+
+        for eigenvalues in ([0., 1., 3.], [-1., 1., 3.]):
+            a = cp.asarray(np.diag(eigenvalues))
+            with self.assertRaises(solver.NotPositiveDefinite):
+                solver.cholesky(a)
+            w, v = solver.eigh(a)
+            np.testing.assert_allclose(w.get(), eigenvalues, atol=1.e-14)
+            np.testing.assert_allclose((v @ (v*w).T).get(), a.get(), atol=1.e-14)
+        with patch.object(solver.linalg, 'eigh', return_value=(np.arange(3.), np.eye(3))), \
+                self.assertRaises(ArithmeticError):
+            solver.eigh(a)
+        for bad in (cp.eye(5, dtype=np.float32), cp.empty((9, 7))):
+            with self.assertRaises(ValueError):
+                solver.cholesky(bad)
+
+    def test_eigenpair_integrity(self):
+        from gpu4pyscf.dft._omol25_scf import _valid_eigenpairs
+
+        w = cp.asarray(np.array([1.2e-6, 1., 100.]))
+        v = cp.eye(3)
+        a = cp.diag(w)
+        self.assertTrue(_valid_eigenpairs(a, w, v, overlap=True))
+        # A joint permutation has zero residual, but changes the filling.
+        self.assertFalse(_valid_eigenpairs(a, w[::-1].copy(), v[:, ::-1].copy()))
+        # A small global residual can still damage the orthogonalizer.
+        w_bad = w.copy()
+        w_bad[0] += 1.2e-8
+        self.assertFalse(_valid_eigenpairs(a, w_bad, v, overlap=True))
+
     def test_evaluation_releases_scf_reference(self):
         import gc
         import weakref
@@ -1003,6 +1079,134 @@ class DeviceKernels(unittest.TestCase):
                 opt, grid, block, strided, out, den, exc, cp.empty_like(device),
                 orbitals, cp.empty(5 * block), action, work))
 
+    def test_nlc_assembly(self):
+        """All AO pairs and all derivative axes, with and without orbital storage."""
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid
+
+        if numint.num_devices != 1:
+            self.skipTest('single tile')
+        mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0', basis='def2-tzvpd', verbose=0)
+        ni = numint.NumInt()
+        rng = np.random.default_rng(8102)
+        step = 4096
+        size = step + 131  # partial work-group and subgroup
+        xyz = rng.normal(size=(size, 3))
+        weights = rng.uniform(-.5, 1., size) / size
+        potential = rng.normal(size=(4, size))
+        ni.build(mol, cp.asarray(xyz))
+        ni._device_wb97mv = True
+        smol = ni.gdftopt._sorted_mol
+        n = smol.nao
+        coeff = rng.normal(size=(n, 7)) / np.sqrt(n)
+        c = cp.asarray(coeff)
+        v = cp.asarray(potential)
+        ao = cpu_numint.eval_ao(smol, xyz, deriv=2).transpose(0, 2, 1)
+        for order in ('C', 'F'):
+            grid = gen_grid.Grids(mol)
+            grid._rks_block_size = step
+            grid.coords = cp.asarray(xyz, order=order)
+            grid.weights = cp.asarray(weights)
+            matrix = np.zeros((n, n))
+            grad = np.zeros((n, 3))
+            samples = []
+            for ib, (_, idx, *_) in enumerate(grid.get_non0ao_idx(ni.gdftopt)):
+                ix = idx.get()
+                sl = slice(ib * step, (ib + 1) * step)
+                vals = ao[:, ix, sl]
+                phi = coeff[ix].T @ vals[:4]
+                samples.append(phi.ravel())
+                w = potential[:, sl] * weights[sl]
+                w[0] *= .5
+                aow = (vals[:4] * w[:, None]).sum(axis=0)
+                matrix[np.ix_(ix, ix)] += vals[0] @ aow.T
+                # Independent density-matrix contraction of both derivatives.
+                dm = coeff[ix] @ coeff[ix].T
+                q = dm @ vals[0]
+                wa = dm @ aow + w[0] * q
+                for i, (x, y, z) in enumerate(((4, 5, 6), (5, 7, 8), (6, 8, 9))):
+                    h = vals[x] * w[1] + vals[y] * w[2] + vals[z] * w[3]
+                    grad[ix, i] += (vals[i+1] * wa + h * q).sum(axis=1)
+            got = numint._nlc_assembly(ni, grid, v)
+            self.assertIsNotNone(got)
+            np.testing.assert_allclose(got.get(), matrix, rtol=2.e-11, atol=1.e-13)
+            saved = cp.asarray(np.concatenate(samples))
+            for values in (None, saved):
+                got = numint._nlc_assembly(ni, grid, v, c, values)
+                self.assertIsNotNone(got)
+                np.testing.assert_allclose(got.get(), grad, rtol=2.e-11, atol=1.e-13)
+            self.assertIsNone(numint._nlc_assembly(ni, grid, v, c, saved[:-1]))
+            ni._return_nlc_matrix = True
+            self.assertIsNone(numint._nlc_assembly(ni, grid, v, c, saved))
+            ni._return_nlc_matrix = False
+        ni._device_wb97mv = False
+        self.assertIsNone(numint._nlc_assembly(ni, grid, v))
+
+    def test_nlc_compact(self):
+        """Check the two-plane GGA identity using signed weights and a partial panel."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid
+
+        if numint.num_devices != 1:
+            self.skipTest('single tile')
+        policy = numint._NLCCompact.budget
+        for step in (8192, 16384):
+            args = (3384, 288, 1852, 540928, step)
+            budget = policy(*args, 23_000_000_000)
+            self.assertGreater(budget, 0)
+            self.assertLess(budget + 16 * 288 * 540928, 3_900_000_000)
+            self.assertEqual(policy(*args, 22_000_000_000), 0)
+            self.assertEqual(policy(1284, 108, 800, 256000, step, 28_000_000_000), 0)
+            self.assertEqual(policy(4096, 900, 4096, 720000, step, 64_000_000_000), 0)
+        mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0', basis='def2-tzvpd', verbose=0)
+        ni = numint.NumInt()
+        rng = np.random.default_rng(8117)
+        step = 4096
+        size = step + 129
+        xyz = rng.normal(size=(size, 3))
+        weights = rng.uniform(-.5, 1., size) / size
+        weights[::7] = 0.
+        ni.build(mol, cp.asarray(xyz))
+        ni._device_wb97mv = True
+        smol = ni.gdftopt._sorted_mol
+        c = cp.asarray(rng.normal(size=(smol.nao, 6)) / np.sqrt(smol.nao))
+        occ = cp.asarray([1., 0., 2., .5, 0., .25])
+        sigma = rng.uniform(-.7, .9, size)
+        sigma[::11] = 0.
+        for order in ('C', 'F'):
+            grid = gen_grid.Grids(mol)
+            grid._rks_block_size = step
+            grid.coords = cp.asarray(xyz, order=order)
+            grid.weights = cp.asarray(weights)
+            args = (ni, smol, grid, c, occ, 2000)
+            with patch.object(numint, 'get_avail_mem', return_value=40.e9):
+                ref, coeff, saved = numint._nlc_projection(*args, keep=True, compact=True)
+            self.assertEqual(saved.shape, (4 * 4 * size,))
+            with patch.object(numint, 'get_avail_mem', return_value=2.e9):
+                self.assertIsNone(numint._nlc_projection(*args, keep=True, compact=True)[2])
+                with patch.object(numint._NLCCompact, 'budget', return_value=2**20):
+                    rho, factor, cache = numint._nlc_projection(*args, keep=True, compact=True)
+                    ni._return_nlc_matrix = True
+                    self.assertIsNone(numint._nlc_projection(*args, keep=True, compact=True)[2])
+                    ni._return_nlc_matrix = False
+            self.assertIsInstance(cache, numint._NLCCompact)
+            self.assertEqual(cache.values.shape, (2 * 4 * size,))
+            np.testing.assert_allclose(factor.get(), coeff.get(), rtol=2.e-14)
+            np.testing.assert_allclose(rho.get(), ref.get(), rtol=1.e-12, atol=1.e-12)
+            vv = ref.get()
+            vv[0] = rng.normal(size=size)
+            vv[1:] *= 2 * sigma
+            vv = cp.asarray(vv)
+            expected = numint._nlc_assembly(ni, grid, vv, coeff, saved)
+            got = numint._nlc_assembly(ni, grid, vv, factor, compact=cache, vsigma=cp.asarray(sigma))
+            np.testing.assert_allclose(got.get(), expected.get(), rtol=2.e-11, atol=1.e-13)
+            self.assertIsNone(numint._nlc_assembly(ni, grid, vv, coeff, compact=cache))
+            self.assertIsNone(numint._nlc_assembly(ni, grid, vv, coeff, compact=cache,
+                                                    vsigma=cp.asarray(sigma[:-1])))
+            self.assertIsNone(numint._nlc_assembly(ni, grid, vv, coeff, saved, compact=cache,
+                                                    vsigma=cp.asarray(sigma)))
+
     def test_nlc_orbital_samples(self):
         from unittest.mock import patch
         from pyscf import gto
@@ -1429,6 +1633,36 @@ class DeviceKernels(unittest.TestCase):
                 np.testing.assert_allclose(out[0].get(), 1.125*n/k**4, rtol=1e-12, atol=0.)
                 np.testing.assert_array_equal(out[1].get(), 0.)
                 np.testing.assert_allclose(out[2].get(), -.75*n/k**3, rtol=1e-12, atol=0.)
+
+    def test_vv10_weight_guards(self):
+        """Recover both directions for signed, zero and extreme target weights."""
+        n = 8201
+        rng = np.random.default_rng(916)
+        xyz = rng.standard_normal((n, 3))
+        xyz[1024] = xyz[0]
+        rw = rng.uniform(-.01, .01, n)
+        omega = 2. ** rng.uniform(-5., 6., n)
+        kappa = rng.uniform(.35, 6., n)
+        coords, om, kp = map(cp.asarray, (xyz, omega, kappa))
+        out = [cp.empty(n, dtype=np.float64) for _ in range(3)]
+        row = numint.libgdft.VXC_vv10_pair_workspace(n)
+        # Include column and stripe boundaries, and an incomplete last row.
+        sample = [0, 1, 63, 64, 1023, 1024, 1087, 1088, 8192, n-1]
+        for weight in (-2.**-100, 2.**40, 0., 2.**-101, -2.**41):
+            with self.subTest(weight=weight):
+                rw[[0, 1088, n-1]] = weight
+                args = (coords, cp.asarray(rw), om, kp)
+                self.assertTrue(numint._vv10_pairs(*out, *args, row * 17))
+                result = np.asarray([a.get() for a in out])
+                self.assertTrue(np.isfinite(result).all())
+                for i in sample:
+                    r2 = np.sum((xyz - xyz[i])**2, axis=1)
+                    g = omega[i] * r2 + kappa[i]
+                    h = omega * r2 + kappa
+                    e = rw / (g * h * (g + h))
+                    u = e * (1./g + 1./(g + h))
+                    ref = 1.5 * np.array([u.sum(), (u * r2).sum(), -e.sum()])
+                    np.testing.assert_allclose(result[:, i], ref, rtol=1e-11, atol=1e-14)
 
     def test_symmetric_vv10(self):
         """Check both sides of diagonal, stripe and ragged column boundaries."""
@@ -1956,6 +2190,66 @@ class DeviceKernels(unittest.TestCase):
             with patch.object(em.ExchangeMetric, '_prepare', side_effect=TypeError('unexpected')):
                 with self.assertRaisesRegex(TypeError, 'unexpected'):
                     plan.prepare(*args)
+
+    def test_exchange_term_bounds(self):
+        """Check all omitted blocks against independently recomputed FP64 bounds."""
+        from gpu4pyscf.df._exchange_metric import _library, _pointer
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        lib = _library()
+        if not _supported() or not hasattr(lib, 'exchange_project_terms'):
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(1103)
+        for m, n in ((1, 33), (63, 256), (129, 1025)):
+            with self.subTest(rows=m, auxiliaries=n):
+                nr, nb = (m+31)//32, (n+31)//32
+                pitch = 32*nb + 64
+                nk = 4*nb
+                # Wide variation across terms, a zero block and near-cutoff
+                # inputs. The last row of output is a guard against overrun.
+                u = np.triu(rng.uniform(-1., 1., (n, n)))
+                u *= np.exp2(-rng.uniform(0., 36., size=(n, nb)).repeat(32, axis=1)[:, :n])
+                x = rng.uniform(-1., 1., (m, n))
+                x *= np.exp2(-rng.uniform(0., 32., size=(nr, n)).repeat(32, axis=0)[:m])
+                if nr > 1:
+                    x[:32] = 0.
+                if nr > 2:
+                    x[32:64] = 1.25e-9*(1.+rng.uniform(-1.e-7, 1.e-7, (32, n)))
+
+                perm = cp.asarray(rng.permutation(n).astype(np.int32))
+                raw = cp.asarray(x)
+                mat = cp.asarray(u)
+                weight = cp.ones((1, n), dtype=np.float64)
+                packed = cp.empty((pitch, pitch), dtype=np.float64)
+                bounds = cp.empty((9, nb, nk), dtype=np.float64)
+                tmp = cp.empty((nr*32, pitch), dtype=np.float64)
+                peak = cp.empty((nr*4, pitch), dtype=np.float64)
+                flags = cp.empty((8, nr, pitch//8), dtype=np.float64)
+                masks = cp.empty((nr, nb, (nk+31)//32), dtype=np.uint32)
+                output = cp.full((m+1, n), 19., dtype=np.float64)
+                self.assertEqual(lib.exchange_pack_terms(
+                    _pointer(mat), _pointer(packed), _pointer(bounds), n, pitch), 0)
+                params = (raw, perm, weight, perm, packed, bounds, tmp, peak, flags, masks, output)
+                self.assertEqual(lib.exchange_project_terms(
+                    *map(_pointer, params), 1, n, m, n, pitch), 0)
+                result = output.get()
+                np.testing.assert_array_equal(result[m], 19.)
+
+                row = np.maximum.reduceat(abs(x), np.arange(0, m, 32), axis=0)
+                col = np.maximum.reduceat(abs(u), np.arange(0, n, 32), axis=1)
+                inner = np.arange(0, n, 8)
+                terms = np.add.reduceat(row[:, :, None]*col[None, :, :], inner, axis=1)
+                row_max = np.maximum.reduceat(row, inner, axis=1)
+                col_sum = np.maximum.reduceat(
+                    np.add.reduceat(abs(u), inner, axis=0), np.arange(0, n, 32), axis=1)
+                bound = np.minimum(terms, row_max[:, :, None]*col_sum[None, :, :])
+                bits = np.unpackbits(masks.get().view(np.uint8), axis=2, bitorder='little')
+                self.assertFalse(bits[:, :, len(inner):].any())
+                used = bits[:, :, :len(inner)].transpose(0, 2, 1)
+                omitted = np.where(used, 0., bound).sum(axis=1)
+                budget = 1.25e-9*np.minimum(4*(np.arange(nb)+1), len(inner))
+                self.assertTrue((omitted <= budget).all())
+                self.assertTrue((abs(result[:m]-x@u) <= np.repeat(budget, 32)[:n]+1.e-11).all())
 
     def test_local_exchange_metric(self):
         """Compare both the packed product and the unrotated gradient map."""

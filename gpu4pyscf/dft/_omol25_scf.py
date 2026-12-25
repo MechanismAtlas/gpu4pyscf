@@ -16,7 +16,8 @@
 
 import numpy as np
 import cupy as cp
-from gpu4pyscf.lib.cupy_helper import cholesky, tag_array
+from gpu4pyscf.lib.cupy_helper import tag_array
+from gpu4pyscf.df._metric_factor import cholesky, NotPositiveDefinite
 
 
 def projected_pulay(fock, coeff, occ):
@@ -499,11 +500,19 @@ def _padded_eigh(a, size):
     return e[:n], v[:n, :n]
 
 
-def _valid_eigenpairs(a, w, v):
+def _valid_eigenpairs(a, w, v, *, overlap=False):
     """Check every vector in working precision before accepting a solve."""
     gram = cp.linalg.norm(v.T @ v - cp.eye(len(a)))
-    residual = cp.linalg.norm(a @ v - v * w) / (1. + cp.linalg.norm(w))
-    return float(gram + residual) < 1.e-8
+    error = a @ v - v * w
+    residual = cp.linalg.norm(error) / (1. + cp.linalg.norm(w))
+    if overlap:
+        # S^(-1/2) amplifies relative error in small eigenvalues. Reuse
+        # the full residual, also checking it in each column's own scale.
+        scaled = error / cp.maximum(cp.abs(w), 1.e-6)
+        if not float(cp.linalg.norm(scaled)) < 1.e-5:
+            return False
+    return (float(gram + residual) < 1.e-8
+            and (len(w) < 2 or bool(cp.all(w[1:] >= w[:-1]))))
 
 
 class OverlapSolve:
@@ -557,16 +566,16 @@ class OverlapSolve:
             n = len(s)
             w, v = self.w[:n], self.v[:n, :n].T
             self.v = self.w = None
-            if _valid_eigenpairs(s, w, v):
+            if _valid_eigenpairs(s, w, v, overlap=True):
                 return w, v
-        return _checked_eigh(s)
+        return _checked_eigh(s, overlap=True)
 
     def __call__(self, s, verbose=None):
         from gpu4pyscf.scf.hf import check_linear_dependency
         return check_linear_dependency(s, solver=self._eigenpairs)
 
 
-def _checked_eigh(a):
+def _checked_eigh(a, *, overlap=False):
     """FP64 Hermitian solve with an independent residual and Gram check.
 
     On PVC, repeated oneMKL solves at some nonaligned dimensions can return
@@ -580,14 +589,14 @@ def _checked_eigh(a):
     first = aligned if 128 <= n < 2048 else n
     for size in (first, aligned + 128, aligned + 256):
         w, v = _padded_eigh(a, size)
-        if _valid_eigenpairs(a, w, v):
+        if _valid_eigenpairs(a, w, v, overlap=overlap):
             return w, v
     raise np.linalg.LinAlgError('FP64 eigenpairs failed the residual or orthogonality check')
 
 
 def _checked_overlap(s, verbose=None):
     from gpu4pyscf.scf.hf import check_linear_dependency
-    return check_linear_dependency(s, solver=_checked_eigh)
+    return check_linear_dependency(s, solver=lambda a: _checked_eigh(a, overlap=True))
 
 
 def _host_eigh(a):
@@ -806,7 +815,7 @@ def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
     if not _positive_shift(vv, shift):
         try:
             cholesky(vv - shift * cp.eye(vv.shape[0]))
-        except RuntimeError:
+        except NotPositiveDefinite:
             return None
 
     co, cv = reference[:, :nocc], reference[:, nocc:]

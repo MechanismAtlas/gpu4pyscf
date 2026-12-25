@@ -616,7 +616,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
-    ready = saved = None
+    ready = saved = compact = None
     xctype = "GGA"
     opt = getattr(ni, 'gdftopt', None)
     if opt is None:
@@ -716,8 +716,11 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         rho = cupy.asarray(numpy.hstack(rho_parts_h))
         p1_states = rho_parts_h = None
     elif (nset == 1 and (projected := numint._nlc_projection(
-            ni, _sorted_mol, grids, mo_coeff, mo_occ, max_memory, keep=True)) is not None):
+            ni, _sorted_mol, grids, mo_coeff, mo_occ, max_memory, keep=True,
+            compact=motion is None and not combine)) is not None):
         rho, ready, saved = projected
+        if isinstance(saved, numint._NLCCompact):
+            compact, saved = saved, None
         del projected
     else:
         vvrho = []
@@ -737,12 +740,20 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         vvrho = None
 
     exc_vv, vxc = numint._vv10nlc(rho, grids.coords, grids.weights, nlc_pars,
-                                  symmetric=combine or getattr(ni, '_device_wb97mv', False), motion=motion)
+                                  symmetric=combine or getattr(ni, '_device_wb97mv', False),
+                                  motion=motion, pair_budget=compact.pair_budget if compact else None)
     ni._last_nlc_energy = float(cupy.sum(rho[0] * grids.weights * exc_vv))
     vv_vxc = xc_deriv.transform_vxc(rho, vxc, 'GGA', spin=0)
 
     ao_deriv = 2
-    if nset == 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
+    fixed = None
+    if ready is not None and motion is None and not combine:
+        fixed = numint._nlc_assembly(ni, grids, vv_vxc, ready, saved, compact=compact,
+                                     vsigma=vxc[1] if compact else None)
+    compact = None
+    if fixed is not None:
+        exc1 = fixed
+    elif nset == 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
         # Low-rank MO-factored NLC gradient (both 1-tile and multi-tile)
         save_vnlc = num_devices == 1 and getattr(ni, '_return_nlc_matrix', False)
         project = combine or (num_devices == 1 and getattr(ni, '_device_wb97mv', False))

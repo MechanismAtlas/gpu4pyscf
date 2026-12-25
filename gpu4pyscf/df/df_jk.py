@@ -1434,11 +1434,19 @@ def get_j(dfobj, dm, hermi=1):
     if getattr(dfobj, cd_attr, None) is None:
         j2c = int2c2e(j_auxmol)
         setattr(dfobj, cd_attr + '_maxq', float(cp.sqrt(cp.max(cp.abs(cp.diag(j2c))))))
+        checked = (getattr(dfobj, '_fixed_geometry', False)
+                   and getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+        if checked:
+            from gpu4pyscf.df import _metric_factor
+            factor = _metric_factor.cholesky
+            failure = _metric_factor.NotPositiveDefinite
+        else:
+            factor, failure = cholesky, RuntimeError
         try:
-            setattr(dfobj, cd_attr, (cholesky(j2c), 'cd'))
-        except RuntimeError:  # cusolver.LinAlgError and any backend equivalent both subclass RuntimeError
+            setattr(dfobj, cd_attr, (factor(j2c), 'cd'))
+        except failure:
             from gpu4pyscf.df.df import LINEAR_DEP_THR
-            w, v = cp.linalg.eigh(j2c)
+            w, v = _metric_factor.eigh(j2c) if checked else cp.linalg.eigh(j2c)
             keep = cp.where(w > LINEAR_DEP_THR)[0]
             setattr(dfobj, cd_attr, (v[:, keep] / cp.sqrt(w[keep]), 'eig'))
 

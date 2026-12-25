@@ -147,6 +147,7 @@ def _library():
 class ExchangeMetric:
     """Workspace owned by one build. Only the dense gradient map outlives it."""
     active = False
+    term_bounds = False
     limit = 16384
     request_response = False
     probe_pairs = 0
@@ -163,11 +164,26 @@ class ExchangeMetric:
         # batches, FP64 packed operands, and a reserve for the eigensolve.
         resident = n * (2*pairs + 4*groups*((pairs+63)//64))
         scratch = 8 * (batch*(aux.nao+n) + 2*self.limit*(n+96) + n*(n+aux.nao))
+        # Include all bound and maxima planes, the 8-row peak buffer
+        # and output masks. Fall back to aggregate screening first.
+        nb = (n+31)//32
+        pitch = 32*nb + 64
+        nk = 4*nb
+        left = (self.limit//32)*(pitch//8)
+        right = nb*nk
+        scratch += 8*(left + right + (self.limit//8)*pitch)
+        scratch += 4*(self.limit//32)*nb*((nk+31)//32)
         if resident + scratch + 8.e9 > available:
             return None
         lib = _library()
         if not (hasattr(lib, 'exchange_pack_inverse') and hasattr(lib, 'exchange_project')):
             return None
+        terms = 8*(7*left + 8*right)
+        self.term_bounds = (hasattr(lib, 'exchange_pack_terms')
+                            and hasattr(lib, 'exchange_project_terms')
+                            and resident + scratch + terms + 8.e9 <= available)
+        if self.term_bounds:
+            scratch += terms
         try:
             self.probe_pairs = 0
             if self.request_response and 0 < aux.mol.natm <= 256:
@@ -191,8 +207,8 @@ class ExchangeMetric:
         return None
 
     def _prepare(self, lib, aux, omega, lr, sr):
-        from gpu4pyscf.df.df import (_auxiliary_columns, cholesky, int3c2e_bdiv,
-                                     solve_triangular)
+        from gpu4pyscf.df.df import _auxiliary_columns, int3c2e_bdiv, solve_triangular
+        from gpu4pyscf.df._metric_factor import cholesky, NotPositiveDefinite
         source = _auxiliary_columns(aux)
         if source is None:
             raise _Unsupported('Cannot factor the Cartesian projection')
@@ -213,7 +229,7 @@ class ExchangeMetric:
         del metric
         try:
             lower = cholesky((h+h.T)*.5)
-        except RuntimeError as exc:
+        except NotPositiveDefinite as exc:
             raise _Unsupported('Cholesky factorization failed') from exc
         del h
         u = cp.ascontiguousarray(
@@ -238,9 +254,16 @@ class ExchangeMetric:
         # independently bounded 8-component input slices per tile.
         nk = 4*nb
         self.inverse = cp.empty((pitch, pitch), dtype=np.float64)
-        self.bounds = cp.empty((nb, nk), dtype=np.float64)
-        rc = lib.exchange_pack_inverse(_pointer(scaled), _pointer(self.inverse),
-                                       _pointer(self.bounds), n, pitch)
+        if self.term_bounds:
+            pack = lib.exchange_pack_terms
+            self.kernel = lib.exchange_project_terms
+            planes, peaks = 9, 8
+        else:
+            pack = lib.exchange_pack_inverse
+            self.kernel = getattr(lib, 'exchange_project_bounded', lib.exchange_project)
+            planes = peaks = 1
+        self.bounds = cp.empty((planes, nb, nk), dtype=np.float64)
+        rc = pack(_pointer(scaled), _pointer(self.inverse), _pointer(self.bounds), n, pitch)
         if rc:
             raise _Unsupported('Cannot pack the metric on this queue')
         index, weight = _columns(cart @ (rotation @ sparse.diags(weights)))
@@ -250,11 +273,10 @@ class ExchangeMetric:
         self.weight = cp.asarray(np.ascontiguousarray(weight[:, order]))
         self.panel = cp.empty((self.limit, pitch), dtype=np.float64)
         self.peak = cp.empty((self.limit//8, pitch), dtype=np.float64)
-        self.flags = cp.empty((self.limit//32, pitch//8), dtype=np.float64)
+        self.flags = cp.empty((peaks, self.limit//32, pitch//8), dtype=np.float64)
         self.mask = cp.empty((self.limit//32, nb, (nk+31)//32), dtype=np.uint32)
         if self.panel.data.ptr % 64:
             raise _Unsupported('Unaligned input panel')
-        self.kernel = getattr(lib, 'exchange_project_bounded', lib.exchange_project)
         return coef
 
     def project(self, raw, out):
