@@ -1,0 +1,254 @@
+// Licensed under the Apache License, Version 2.0.
+// FP64 three-center exchange fit for Intel Data Center GPU Max.
+// C is a sparse Cartesian -> local auxiliary basis transformation. U is
+// upper triangular in that basis. Evaluate (J3c C) U in panels of AO pairs.
+// Do not use this screened operation for J or general density fitting.
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+
+extern "C" void *sycl_get_queue_ptr();
+
+namespace {
+using namespace sycl::ext::intel::esimd;
+
+constexpr int block = 32;
+constexpr int span_k = 8;
+constexpr int parts = 32/span_k;
+constexpr int max_rows = 16384;
+constexpr int max_aux = 7168;
+// Maximum absolute contribution of one omitted 8-term inner product.
+// At most ceil(n/8) terms can be skipped per entry, before int16 packing.
+constexpr double threshold = 5.e-9 / parts;
+
+bool layout(int n, int pitch) {
+    return n > 0 && n <= max_aux && pitch == (n+31)/32*32 + 64;
+}
+
+bool aligned(const void *p) {
+    return reinterpret_cast<std::uintptr_t>(p) % 64 == 0;
+}
+
+// U is reused over all AO batches. Store groups of 16 adjacent columns
+// together so a cache line never spans two loads of the ESIMD kernel.
+void pack_inverse(sycl::queue &q, const double *u, double *packed, double *bound,
+                  int n, int pitch) {
+    q.parallel_for(sycl::range<1>(size_t(pitch)*pitch), [=](sycl::id<1> pos) {
+        int i = pos[0] / pitch, j = pos[0] % pitch;
+        double v = (j < n && i <= j) ? u[i*n+j] : 0.;
+        packed[(j/16*pitch+i)*16+j%16] = v;
+    });
+    int nb = (n+31)/32, nk = nb*parts;
+    q.parallel_for(sycl::nd_range<1>(size_t(nb)*nk*32, 32),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int id = it.get_group(0), j = id/nk, k = id%nk;
+            int col = j*32 + it.get_local_id(0);
+            double value = 0.;
+            if (k/parts <= j && col < n) {
+#pragma unroll 8
+                for (int r = 0; r < span_k; ++r) {
+                    int a = span_k*k + r;
+                    if (a <= col) value += sycl::fabs(u[a*n+col]);
+                }
+            }
+            if (!sycl::isfinite(value)) value = std::numeric_limits<double>::infinity();
+            double largest = sycl::reduce_over_group(it.get_group(), value, sycl::maximum<double>());
+            if (!it.get_local_id(0)) bound[id] = largest;
+        });
+}
+
+// C is stored by column with a negative terminator. Lanes visit columns in
+// increasing length and source address order, then scatter the 8-row results
+// into the order used by the Cholesky decomposition. Zero-fill both edges.
+void gather(sycl::queue &q, const double *raw, const int *ix, const double *wt,
+            const int *perm, int width, int cart, double *packed, double *peak,
+            int rows, int n, int pitch) {
+    constexpr int wg = 64;
+    int nr = (rows+31)/32, outer = (pitch+wg-1)/wg;
+    q.parallel_for(sycl::nd_range<1>(size_t(nr)*4*outer*wg, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int task = it.get_group(0), lane = it.get_local_linear_id();
+            int c = task%outer*wg + lane, row = task/outer*8;
+            if (c >= pitch) return;
+            int col = c < n ? perm[c] : c;
+            sycl::vec<double,8> u(0.);
+            double hi = 0.;
+            if (c < n && row < rows) {
+                for (int b = 0; b < width; ++b) {
+                    int a = ix[b*n+c];
+                    if (a < 0) break;
+                    double t = wt[b*n+c];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        if (row+j < rows) u[j] += t * raw[size_t(row+j)*cart+a];
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    double x = sycl::fabs(u[j]);
+                    hi = sycl::isfinite(x) ? sycl::fmax(hi, x)
+                                           : std::numeric_limits<double>::infinity();
+                }
+            }
+            int dest = row/8*pitch + col;
+            peak[dest] = hi;
+            *reinterpret_cast<sycl::vec<double,8>*>(packed + dest*8) = u;
+        });
+}
+
+// For each output block (r,j), a set bit k selects all of B[r,k] U[k,j].
+// max|B| times the maximum absolute column sum of U bounds each entry.
+// All work-items of a subgroup consume the same output word.
+void select_blocks(sycl::queue &q, const double *peak, double *magnitudes,
+                   const double *bound, unsigned *masks, int rows, int n, int pitch) {
+    int nr = (rows+31)/32, nb = (n+31)/32, stride = pitch/span_k;
+    int nk = nb*parts, words = (nk+31)/32;
+    q.parallel_for(sycl::nd_range<1>(size_t(nr)*stride*16, 16),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int tile = it.get_group(0), lane = it.get_local_linear_id();
+            // Sixteen lanes cover four rows of eight peaks in two reads.
+            int start = tile/stride*4*pitch + tile%stride*span_k
+                        + lane%span_k + (lane/span_k)*pitch;
+            double z = 0.;
+#pragma unroll
+            for (int k = 0; k < 4; k += 2) z = sycl::fmax(z, peak[start+k*pitch]);
+            double mx = sycl::reduce_over_group(it.get_group(), z, sycl::maximum<double>());
+            if (!lane) magnitudes[tile] = mx;
+        });
+
+    q.parallel_for(sycl::nd_range<1>(((size_t(nr)*nb*words+7)/8)*128, 128),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int id = it.get_global_linear_id()/16;
+            if (id >= nr*nb*words) return;
+            int b = id/words, j = b%nb, r = b/nb;
+            int lane = it.get_local_linear_id()%16;
+            unsigned flags = 0;
+#pragma unroll
+            for (int bit = lane; bit < 32; bit += 16) {
+                int k = (id%words)*32 + bit;
+                if (k/parts <= j && !(magnitudes[r*stride+k]*bound[j*nk+k] <= threshold))
+                    flags |= 1u << bit;
+            }
+            auto active = sycl::reduce_over_group(it.get_sub_group(), flags, sycl::bit_or<unsigned>());
+            if (!lane) masks[id] = active;
+        });
+}
+
+// One ESIMD work-item accumulates 32x32 outputs. The workgroup order
+// sweeps four adjacent column groups in reverse triangular order for L2
+// reuse. The inputs are padded, and the surface stores clip both tails.
+void multiply(sycl::queue &q, const unsigned *masks, const double *a,
+              const double *b, double *out, int rows, int n, int pitch) {
+    constexpr int group = 4;
+    constexpr int panel = group*block;
+    int mb = (rows+panel-1)/panel;
+    int nb = (n+panel-1)/panel;
+    q.parallel_for(sycl::nd_range<2>({size_t(mb)*group, size_t(nb)*group}, {group, group}),
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            int task = it.get_group(0)*nb + it.get_group(1);
+            int span = group*mb;
+            int base = task/span*group;
+            int width = nb-base < group ? nb-base : group;
+            int v = base + (task%span)%width;
+            int u = (task%span)/width;
+            int m = (u*group + it.get_local_id(0))*block;
+            int j = ((nb-1-v)*group + it.get_local_id(1))*block;
+            if (m >= rows || j >= n) return;
+            simd<double,128> sums[4][2];
+#pragma unroll
+            for (int x = 0; x < 4; ++x)
+#pragma unroll
+                for (int y = 0; y < 2; ++y) sums[x][y] = 0.;
+
+            auto props = properties{alignment<64>, cache_hint_L1<cache_hint::cached>,
+                                    cache_hint_L2<cache_hint::cached>};
+            int blocks = (n+31)/32, words = (blocks*parts+31)/32;
+            auto ptr = masks + ((m/32)*blocks + j/32)*words;
+            for (int iw = 0; iw <= (j+31)/(32*span_k); ++iw) {
+                unsigned enabled = ptr[iw];
+                while (enabled) {
+                    int bit = __builtin_ctz(enabled);
+                    enabled &= enabled-1;
+                    int k = (iw*32 + bit)*span_k;
+                    simd<double,64> left[4];
+                    simd<double,128> right[2];
+#pragma unroll
+                    for (int x = 0; x < 4; ++x)
+                        left[x] = block_load<double,64>(b + (m+x*8)*pitch + k*8, props);
+#pragma unroll
+                    for (int y = 0; y < 2; ++y) {
+                        auto src = a + (j+16*y)*pitch + k*16;
+                        right[y].select<64,1>(0) = block_load<double,64>(src, props);
+                        right[y].select<64,1>(64) = block_load<double,64>(src+64, props);
+                    }
+#pragma unroll
+                    for (int p = 0; p < 8; ++p)
+#pragma unroll
+                        for (int x = 0; x < 4; ++x)
+#pragma unroll
+                            for (int y = 0; y < 2; ++y) {
+                                simd<double,16> vec = right[y].select<16,1>(p*16);
+#pragma unroll
+                                for (int r = 0; r < 8; ++r) {
+                                    double s = left[x][p*8+r];
+                                    sums[x][y].select<16,1>(r*16) += vec * s;
+                                }
+                            }
+                }
+            }
+
+            unsigned bytes = n*8-1, last = rows-1;
+#pragma unroll
+            for (int x = 0; x < 4; ++x)
+#pragma unroll
+                for (int y = 0; y < 2; ++y) {
+                    simd<double,64> lo, hi;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        lo.select<8,1>(8*r) = sums[x][y].select<8,1>(r*16);
+                        hi.select<8,1>(8*r) = sums[x][y].select<8,1>(r*16+8);
+                    }
+                    store_2d<double,8,8>(out, bytes, last, bytes, j+16*y, m+8*x, lo);
+                    store_2d<double,8,8>(out, bytes, last, bytes, j+16*y+8, m+8*x, hi);
+                }
+        });
+}
+}  // namespace
+
+extern "C" int exchange_pack_inverse(const double *u, double *packed, double *bound,
+                                     int n, int pitch) {
+    if (!u || !packed || !bound || !aligned(packed) || !layout(n, pitch)) return 1;
+    try {
+        auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        pack_inverse(*q, u, packed, bound, n, pitch);
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Packing exchange metric failed: %s\n", e.what());
+        return 3;
+    }
+}
+
+extern "C" int exchange_project(const double *raw, const int *ix, const double *wt,
+                                const int *perm, const double *inverse, const double *bound,
+                                double *packed, double *peak, double *magnitudes,
+                                unsigned *masks, double *out, int width, int cart,
+                                int rows, int n, int pitch) {
+    if (!raw || !ix || !wt || !perm || !inverse || !bound || !packed || !peak ||
+        !magnitudes || !masks || !out || !aligned(packed) || !aligned(inverse) ||
+        !aligned(out) || !layout(n, pitch) || width <= 0 || width > 128 || cart <= 0 ||
+        rows <= 0 || rows > max_rows) return 1;
+    try {
+        auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        gather(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
+        select_blocks(*q, peak, magnitudes, bound, masks, rows, n, pitch);
+        multiply(*q, masks, inverse, packed, out, rows, n, pitch);
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Projecting three-center exchange integrals failed: %s\n", e.what());
+        return 3;
+    }
+}

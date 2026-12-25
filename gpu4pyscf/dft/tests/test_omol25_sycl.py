@@ -13,6 +13,89 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_exchange_tail_requires_partial_build(self):
+        from gpu4pyscf.dft._omol25_scf import CoarseExchange
+
+        rows = SimpleNamespace(first=0, rotated=True, updated=None)
+        state = dict(cyc=7, fine=False, exchange=rows)
+
+        def full(mol, dm, *, partial=False):
+            if partial:
+                rows.updated = state['fine_steps']
+            return dm * 2.
+
+        eye = cp.eye(5)
+        mf = SimpleNamespace(get_k=full, get_ovlp=lambda: eye)
+        predictor = CoarseExchange(mf, state)
+        predictor.root = predictor.weight = eye
+        predictor(None, eye)
+        state.update(fine=True, fine_steps=1)
+        dm = .9 * eye
+        partial = predictor(None, dm, partial=True)
+        self.assertLess(float(partial[0, 0]), 1.8)
+        # A second build on this step that uses every row needs no correction.
+        np.testing.assert_array_equal(predictor(None, dm).get(), (2*dm).get())
+        state['fine_steps'] = 4
+        np.testing.assert_array_equal(predictor(None, dm).get(), (2*dm).get())
+        self.assertIsNone(predictor.tail_density)
+        self.assertIsNone(predictor.root)
+
+    def test_charge_preconditioner(self):
+        """Check the small response solve, sign, and AO pair expansion."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft._omol25_scf import ChargeResponse
+
+        mol = gto.M(atom='O 0 0 0; H 0 1 0; H 1 0 0', basis='sto-3g', verbose=0)
+        aux = mol.copy()
+        aux.cart = True
+        rng = np.random.default_rng(473)
+        n, k, m = mol.nao, mol.nelec[0], mol.natm
+        i, j = np.tril_indices(n)
+        # Nontrivial order and a dropped pair exercise the cleared entries.
+        order = rng.permutation(len(i))[1:]
+        i, j = i[order], j[order]
+        addr = cp.asarray(i*n + j, dtype=np.int32)
+        a = rng.normal(size=(aux.nao, 8)) * .03
+        b = rng.normal(size=(8, len(i))).astype(np.float32) * .02
+        sort = rng.permutation(aux.nao)
+        fit = SimpleNamespace(_cderi=[cp.asarray(b)], _cderi_idx=[addr],
+                              _aux_sorting=sort, _aux_coef_host=a[np.argsort(sort)],
+                              intopt=SimpleNamespace(auxmol=aux))
+        df = SimpleNamespace(_rsh_df={'rsh': fit})
+        c = np.linalg.qr(rng.normal(size=(n, n)))[0]
+        source = SimpleNamespace(_closed_shell=k, mo_coeff=cp.asarray(c))
+        eps = np.linspace(-1., 1., n)
+        orbitals = ChargeResponse._orbitals(source, cp.asarray(eps))
+        self.assertIsNone(ChargeResponse._orbitals(None, cp.asarray(eps)))
+        self.assertIsNone(ChargeResponse._orbitals(source, None))
+        with patch.object(cp.cuda.runtime, 'memGetInfo', return_value=(1024, 1024)):
+            self.assertIsNone(ChargeResponse.plan(mol, df, orbitals))
+        with patch.object(cp.cuda.runtime, 'memGetInfo', return_value=(50.e9, 64.e9)):
+            plan = ChargeResponse.plan(mol, df, orbitals)
+        self.assertIsNotNone(plan)
+
+        probes = gto.fakemol_for_charges(mol.atom_coords(), expnt=[1.6, 1., 1.])
+        cross = gto.intor_cross('int2c2e_cart', probes, aux)
+        q = np.zeros((m, n, n))
+        q[:, i, j] = q[:, j, i] = cross @ a @ b
+        np.testing.assert_allclose(plan.q.get(), q.reshape(m, -1), atol=2.e-8)
+        o, v = c[:, :k], c[:, k:]
+        qov = o.T @ q @ v
+        gap = eps[None, k:] - eps[:k, None] + .1
+        chi = 4. * np.einsum('aij,bij,ij->ab', qov, qov, 1./gap)
+        h = rng.normal(size=(n, n))
+        f = (h + h.T) * .05
+        dq = -4. * np.einsum('aij,ij->a', qov, (o.T @ f @ v)/gap)
+        u = np.linalg.solve(probes.intor_symmetric('int2c2e') + chi, dq)
+        expected = f + .91 * np.einsum('a,aij->ij', u, q)
+        gpu_f = cp.asarray(f)
+        out = plan.apply(gpu_f, orbitals)
+        np.testing.assert_allclose(out.get(), expected, rtol=1.e-6, atol=2.e-9)
+        np.testing.assert_array_equal(gpu_f.get(), f)
+        plan.inverse.fill(np.nan)
+        self.assertIs(plan.apply(gpu_f, orbitals), gpu_f)
+
     def test_device_pulay(self):
         from gpu4pyscf.dft._omol25_scf import _DevicePulay
         from gpu4pyscf.lib.cupy_helper import tag_array
@@ -1696,6 +1779,112 @@ class DeviceKernels(unittest.TestCase):
                     cp.empty(phi.shape), cp.empty((4, n, g)), cp.empty((n, 3)),
                     cp.cuda.cublas._onemkl())
                 np.testing.assert_allclose(out.get(), ref, atol=1e-11, rtol=2e-13)
+
+    def test_local_exchange_metric(self):
+        """Compare both the packed product and the unrotated gradient map."""
+        from pyscf import gto
+        from pyscf.df import addons
+        from gpu4pyscf.df._exchange_metric import ExchangeMetric, _library, _rotation
+        from gpu4pyscf.df._sparse_exchange import _supported
+        from gpu4pyscf.gto.mole import SortedMole
+
+        if not _supported() or not hasattr(_library(), 'exchange_project'):
+            self.skipTest('PVC only')
+
+        mol = gto.M(atom='O 0 0 0; H 0 0 1; H 1 0 0', basis='def2-tzvpd', verbose=0)
+        aux = addons.make_auxmol(mol, 'def2-universal-jkfit')
+        a = SortedMole.from_mol(aux)
+        plan = ExchangeMetric()
+        # The public dispatch stays off at this size. Exercise two full
+        # panels plus a partial panel via the private implementation.
+        self.assertIsNone(plan.prepare(a, -.3, 1., .15, 64.e9, 1234, 64, 16))
+        plan.limit = 64
+        coef = plan._prepare(_library(), a, -.3, 1., .15)
+        metric = .15 * aux.intor('int2c2e', hermi=1)
+        with aux.with_range_coulomb(.3):
+            metric += .85 * aux.intor('int2c2e', hermi=1)
+        t = _rotation(aux).toarray()
+        n = aux.nao
+        lower = np.linalg.cholesky(t.T @ metric @ t)
+        original = np.linalg.solve(lower, t.T).T
+        np.testing.assert_allclose(original.T @ metric @ original, np.eye(n),
+                                   atol=2.e-8, rtol=2.e-8)
+        rng = np.random.default_rng(765)
+        x = rng.standard_normal((131, a.nao))
+        x[32:64] *= 1.e-13
+        x[64:96] = 0.
+        raw = cp.asarray(x)
+        out = cp.full((132, n), 19., dtype=np.float64)
+        value = plan.project(raw, out)
+        self.assertEqual(value.shape, (131, n))
+        np.testing.assert_array_equal(out[-1].get(), 19.)
+        # The gradient receives the unscaled, unpermuted dense map.
+        dense = x @ coef.get()
+        spherical = a.mat_dot_C(raw).get()
+        expected = spherical @ original
+        # The independently integrated metric has condition number ~1e8.
+        # Test forward error on the scale of each transformed column,
+        # including entries that cancel to nearly zero.
+        eps = np.finfo(metric.dtype).eps * np.linalg.cond(metric)
+        scale = np.linalg.norm(expected, axis=0)
+        self.assertTrue(np.all(np.linalg.norm(dense-expected, axis=0) <= 4*eps*scale))
+        # The fitted Gram matrix must agree with a solve in the original
+        # spherical basis, independently of the rotation and Cholesky order.
+        gram = spherical @ np.linalg.solve(metric, spherical.T)
+        self.assertLess(np.linalg.norm(dense @ dense.T - gram), 4*eps*np.linalg.norm(gram))
+        np.testing.assert_allclose(value.get(), dense,
+                                   atol=((n+7)//8)*1.25e-9, rtol=2.e-12)
+        np.testing.assert_array_equal(value[64:96].get(), 0.)
+        with self.assertRaises(ValueError):
+            plan.project(raw[:, :-1], out)
+
+    def test_local_exchange_screening(self):
+        """Verify partial tiles, bit order and the per-slice bound independently."""
+        from gpu4pyscf.df._exchange_metric import ExchangeMetric, _library, _pointer
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        if not _supported() or not hasattr(_library(), 'exchange_project'):
+            self.skipTest('PVC only')
+
+        rng = np.random.default_rng(2309)
+        for m, n in [(1, 33), (63, 256), (129, 1025)]:
+            with self.subTest(m=m, n=n):
+                metric = ExchangeMetric()
+                metric.n = metric.cart = n
+                metric.pitch = ld = (n+31)//32*32 + 64
+                mr, nb = (m+31)//32, (n+31)//32
+                nk = nb*4
+                u = np.triu(rng.normal(size=(n, n)))
+                u *= np.exp2(-rng.uniform(0, 30, size=(nk, 1)).repeat(8, axis=0)[:n])
+                x = rng.normal(size=(m, n))
+                x *= np.exp2(-rng.uniform(0, 37, size=(mr, 1)).repeat(32, axis=0)[:m])
+                up = cp.asarray(u)
+                metric.inverse = cp.empty((ld, ld), dtype=np.float64)
+                metric.bounds = cp.empty((nb, nk), dtype=np.float64)
+                rc = _library().exchange_pack_inverse(
+                    _pointer(up), _pointer(metric.inverse), _pointer(metric.bounds), n, ld)
+                self.assertEqual(rc, 0)
+                perm = rng.permutation(n).astype(np.int32)
+                metric.perm = cp.asarray(perm)
+                metric.index = cp.asarray(perm[None, :].copy())
+                metric.weight = cp.ones((1, n), dtype=np.float64)
+                metric.panel = cp.empty((mr*32, ld), dtype=np.float64)
+                metric.peak = cp.empty((mr*4, ld), dtype=np.float64)
+                metric.flags = cp.empty((mr, ld//8), dtype=np.float64)
+                metric.mask = cp.empty((mr, nb, (nk+31)//32), dtype=np.uint32)
+                metric.kernel = _library().exchange_project
+                out = cp.full((m+1, n), 17., dtype=np.float64)
+                y = metric.project(cp.asarray(x), out).get()
+                xx = np.pad(abs(x), ((0, mr*32-m), (0, nb*32-n)))
+                uu = np.pad(abs(u), ((0, nb*32-n), (0, nb*32-n)))
+                top = xx.reshape(mr, 32, nk, 8).max(axis=(1, 3))
+                norm = uu.reshape(nk, 8, nb, 32).sum(axis=1).max(axis=2)
+                bits = np.unpackbits(metric.mask.get().view(np.uint8), axis=2, bitorder='little')
+                on = top[:, None, :] * norm.T[None, :, :] > 1.25e-9
+                np.testing.assert_array_equal(bits[:, :, :nk], on)
+                self.assertFalse(bits[:, :, nk:].any())
+                np.testing.assert_array_equal(out[-1].get(), 17.)
+                np.testing.assert_allclose(y, x @ u, atol=((n+7)//8)*1.25e-9, rtol=1.e-12)
 
     def test_auxiliary_transform(self):
         from pyscf import gto

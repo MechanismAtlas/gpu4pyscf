@@ -119,11 +119,15 @@ discarded on return. A new QM geometry requires a new call.
 
 ## Additional checks
 
-`perturbations.py` supports `gas` and `wide` (indices 0–11), and `enzyme`
-(indices 1–36, requires `--bundle`). Generate each reference once with
-`--make-reference`, using multiple tiles for large FP64 working sets.
+`perturbations.py` supports `gas` and `wide` (indices 0–11), `contacts` (0–95),
+and `enzyme` (indices 1–36, requires `--bundle`). Generate each reference
+once with `--make-reference`, using multiple tiles for large FP64 working sets.
 Run the same command on one tile without that option to check the result.
-The displacement and rotation seeds are fixed.
+The displacement and rotation seeds are fixed. The `contacts` suite uses
+the packed 63-atom fixture with small displacements, rotations,
+translations and permutations. These synthetic structures can place
+nuclei as close as 0.10 Å. Use them to stress convergence and forces,
+and keep them out of any dataset intended for training.
 
 ```bash
 ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 python -m pytest -q \

@@ -71,6 +71,40 @@ def cluster(i, wide=False):
     return gto.M(atom=atoms, basis='def2-tzvpd', ecp='def2-tzvpd', spin=0, verbose=0)
 
 
+def close_contacts(i):
+    """Stress the same short inter-cluster contacts as the packed 63-atom fixture."""
+    if not 0 <= i < 96:
+        raise ValueError('Contact index must be between 0 and 95')
+    mol = molecule(63)
+    xyz = mol.atom_coords(unit='Ang')
+    order = np.arange(mol.natm)
+    if i < 36:
+        rng = np.random.default_rng(252617300 + i)
+        case = i // 6
+        sigma = (.003, .012, .030, 0., .005, .042)
+    else:
+        rng = np.random.default_rng(252619500 + i - 36)
+        case = (i - 36) // 12
+        sigma = (.005, .018, .034, .010, .026)
+
+    if case == 3:
+        rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        if np.linalg.det(rotation) < 0:
+            rotation[:, 0] *= -1
+        if sigma[case]:
+            xyz += rng.normal(size=xyz.shape) * sigma[case]
+        xyz = xyz @ rotation + rng.uniform(-1., 1., size=3)
+    elif case == 5:
+        # Independent translations of the three 21-atom clusters.
+        xyz += (rng.normal(size=(3, 3)) * sigma[case]).repeat(21, axis=0)
+    else:
+        xyz += rng.normal(size=xyz.shape) * sigma[case]
+        if case == 4:
+            order = rng.permutation(order)
+    return gto.M(atom=[(mol.atom_symbol(k), xyz[k]) for k in order],
+                 basis='def2-tzvpd', ecp='def2-tzvpd', spin=0, verbose=0)
+
+
 def gas_reference(mol, wide, path):
     from gpu4pyscf.dft import rks
     from gpu4pyscf.lib import cutensor
@@ -114,8 +148,8 @@ def gas_errors(mol, result, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('suite', choices=('enzyme', 'gas', 'wide'))
-    parser.add_argument('index', type=int, help='One-based for enzyme, zero-based for gas and wide')
+    parser.add_argument('suite', choices=('enzyme', 'gas', 'wide', 'contacts'))
+    parser.add_argument('index', type=int, help='One-based for enzyme, zero-based otherwise')
     parser.add_argument('references', type=Path)
     parser.add_argument('--bundle', type=Path)
     parser.add_argument('--make-reference', action='store_true')
@@ -130,6 +164,11 @@ def main():
             parser.error('Invalid displacement index')
         inputs = displaced(args.bundle, i)
         path = args.references / f'fp64_d{i}.npz'
+    elif args.suite == 'contacts':
+        if not 0 <= i < 96:
+            parser.error('Invalid contact index')
+        inputs = (close_contacts(i),)
+        path = args.references / f'contacts{i}.npz'
     else:
         if not 0 <= i < len(GAS_SIGMA):
             parser.error('Invalid cluster index')

@@ -146,6 +146,109 @@ class _DevicePulay:
         return out
 
 
+class ChargeResponse:
+    """Screen a DIIS step in a small space of atomic charge fluctuations.
+
+    The density fit maps a unit charge on each atom to symmetric AO
+    matrices Q. For occupied-virtual matrix elements Qia and positive
+    excitation gaps g, form H = V + 4 Qia g^-1 Qia.T once, with the
+    Coulomb metric V of the charges. On later iterations project the
+    independent-particle response to the proposed Fock matrix into this
+    space and solve with H. This is a preconditioner only. Neither the
+    physical potential nor the energy or gradient uses these charges.
+    """
+
+    @staticmethod
+    def _orbitals(source, energy):
+        occ = getattr(source, '_closed_shell', 0)
+        if not occ or energy is None or energy.ndim != 1:
+            return None
+        c = source.mo_coeff
+        if c.dtype != np.float64 or c.shape[1] != energy.size or occ >= energy.size:
+            return None
+        # A positive shift limits the response of nearly degenerate pairs.
+        gap = cp.maximum(energy[None, occ:] - energy[:occ, None] + .1, .065)
+        return c[:, :occ], c[:, occ:], gap
+
+    @classmethod
+    def plan(cls, mol, df, orbitals):
+        fits = getattr(df, '_rsh_df', None)
+        if not fits or len(fits) != 1:
+            return None
+        fit = next(iter(fits.values()))
+        if fit._cderi is None or len(fit._cderi) != 1 or fit._aux_coef_host is None:
+            return None
+        b = fit._cderi[0]
+        order = fit._aux_sorting
+        addr = fit._cderi_idx[0]
+        if (not isinstance(b, cp.ndarray) or b.dtype != np.float32
+                or b.ndim != 2 or b.shape[1] != addr.size):
+            return None
+        o, v, gap = orbitals
+        n, m = mol.nao, mol.natm
+        aux = fit.intopt.auxmol
+        a = fit._aux_coef_host
+        if a.shape != (aux.nao, b.shape[0]) or not aux.cart or n != len(o):
+            return None
+        # Include temporary layout conversions. All workers on this tile
+        # might build their preconditioners concurrently.
+        need = 12*m*n*n + 16*m*o.size + 2*a.nbytes
+        if need > 2.5e9 or cp.cuda.runtime.memGetInfo()[0] < need + 8.e9:
+            return None
+        try:
+            if not isinstance(order, slice):
+                a = a[order]
+            return cls(mol, aux, a, b, addr, o, v, gap)
+        except cp.cuda.memory.OutOfMemoryError:
+            return None
+        except np.linalg.LinAlgError:
+            return None
+
+    def __init__(self, mol, aux, a, b, addr, o, v, gap):
+        from pyscf import gto
+        n, k = o.shape
+        m = mol.natm
+        # A single normalized s Gaussian per atom, slightly wider on H.
+        zeta = np.where(mol.atom_charges() <= 1, 1., 1.6)
+        probes = gto.fakemol_for_charges(mol.atom_coords(), expnt=zeta)
+        metric = probes.intor_symmetric('int2c2e')
+        with aux.with_range_coulomb(0.):
+            cross = gto.intor_cross('int2c2e_cart', probes, aux)
+        # Use the same Cartesian transform as the exchange gradient. The
+        # probe metric itself is the full Coulomb metric.
+        weights = cp.asarray(cross) @ cp.asarray(a)
+        packed = weights.astype(np.float32) @ b
+        tmp = cp.zeros((n*n, m), dtype=np.float32)
+        row, col = divmod(addr, n)
+        tmp[addr] = packed.T
+        tmp[col*n + row] = packed.T
+        self.q = cp.ascontiguousarray(tmp.T)
+        del tmp, packed
+        occ = cp.ascontiguousarray(o.astype(np.float32))
+        virt = cp.ascontiguousarray(v.astype(np.float32))
+        h = (self.q.reshape(-1, n) @ occ).reshape(m, n, k).transpose(0, 2, 1)
+        ov = (cp.ascontiguousarray(h).reshape(m*k, n) @ virt).reshape(m, k, -1)
+        response = (ov / cp.sqrt(gap.astype(np.float32))).reshape(m, -1)
+        chi = (response @ response.T).get().astype(np.float64)
+        hessian = metric + 2. * (chi + chi.T)
+        inverse = np.linalg.inv(hessian)
+        if not np.isfinite(inverse).all() or np.max(np.abs(inverse)) > 1.e4:
+            raise np.linalg.LinAlgError('Singular charge response')
+        self.inverse = cp.asarray(np.ascontiguousarray(inverse))
+
+    def apply(self, fock, orbitals):
+        o, v, gap = orbitals
+        delta = -v @ ((o.T @ (fock @ v)) / gap).T
+        dm = (delta @ o.T).astype(np.float32)
+        dq = 4. * (self.q @ dm.ravel()).astype(np.float64)
+        charges = self.inverse @ dq
+        corr = (self.q.T @ charges.astype(np.float32)).reshape(fock.shape)
+        # Discard an ill-conditioned or nonfinite trial step.
+        if not float(cp.max(cp.abs(corr))) < .5:
+            return fock
+        return fock + .91 * corr.astype(np.float64)
+
+
 class ClosedShell:
     """Reuse the occupied prefix during a single closed-shell SCF.
 
@@ -771,13 +874,15 @@ class GridCorrection:
 
 
 class CoarseExchange:
-    """Predict exchange only while the coarse grid is active.
+    """Predict exchange on the coarse grid and during the grid transition.
 
     The initial MINAO density is not an occupied projector. Avoid its
     expensive full-rank factorization using an overlap-weighted guess.
     Subsequent predictions interpolate around a recent full DF build, with
     a screened atom-pair interaction in the symmetric orthogonal basis.
-    No approximate exchange or DIIS history crosses the fine-grid switch.
+    When the row predictor reuses the last complete exchange, the same
+    model estimates the change in its uncomputed tail. Neither predicted
+    exchange nor coarse DIIS history is used to check convergence.
     """
 
     def __init__(self, mf, state):
@@ -787,6 +892,7 @@ class CoarseExchange:
         self.anchor = None
         self.root = self.weight = None
         self.initial_range = None
+        self.tail_density = None
 
     def first_fock(self, matrix, *, df):
         """Overlap the initial eigensolve with the first required exchange fit.
@@ -827,10 +933,33 @@ class CoarseExchange:
 
     def __call__(self, mol, dm, *args, **kwargs):
         if self.state['fine']:
+            step = self.state.get('fine_steps', 0)
+            prediction = self.state.get('exchange')
+            # Only the partial updates around the last complete coarse
+            # K can use its density. A fresh fine-grid anchor, a fallback
+            # contraction or the final evaluations need no correction.
+            respond = (prediction is not None and prediction.first == 0
+                       and prediction.rotated and 1 <= step <= 3)
+            if respond:
+                # Only this call can confirm a partial build. A retry on
+                # the same step may have fallen back to full exchange.
+                prediction.updated = None
+            if respond and step == 1 and self.anchor is not None:
+                self.tail_density = self.anchor[1]
             self.anchor = None
-            if not self.state.get('native'):
-                self.root = self.weight = None
+            if not respond:
+                self.tail_density = None
+                if not self.state.get('native'):
+                    self.root = self.weight = None
             k = self.full(mol, dm, *args, **kwargs)
+            if (respond and prediction.updated == step and self.tail_density is not None
+                    and self.root is not None):
+                # Estimate only the omitted part of the exchange response.
+                # The third partial update has a larger explicit prefix.
+                scale = 0.18 if step < 3 else 0.09
+                r = self.root
+                delta = r @ (dm - self.tail_density) @ r
+                k += scale * (r @ (self.weight * delta) @ r)
             if self.state.get('save_response') and self.root is not None:
                 self.state['fine_k'] = self.root, self.weight, k.copy()
             return k

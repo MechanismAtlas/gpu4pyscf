@@ -77,6 +77,7 @@ class DF(lib.StreamObject):
         self._cderi = None
         self._cderi_idx = None
         self._cderi_scales = None
+        self._rotated_metric = False
         self._clear_cderi_workspace()
         self._cd_j2c = None
         self._rsh_df = {}
@@ -145,12 +146,17 @@ class DF(lib.StreamObject):
             self._clear_cderi_workspace()
             log.debug(f"Building cderi for omega={omega}, lr_factor={lr_factor}, sr_factor={sr_factor}")
             self._rsh_parameters = (omega, lr_factor, sr_factor)
+            local = None
+            if omega and getattr(self, '_local_exchange_metric', False):
+                from gpu4pyscf.df._exchange_metric import ExchangeMetric
+                local = ExchangeMetric()
             res = _cholesky_eri(
                 intopt, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
                 use_gpu_memory=self.use_gpu_memory, cderi_dtype=self.cderi_dtype,
                 sparse_aux=getattr(self, '_fixed_geometry', False),
                 device_transform=getattr(self, '_keep_auxiliary_transform', False),
-                return_aux_coef=True)
+                return_aux_coef=True, local=local)
+            self._rotated_metric = local is not None and local.active
             self._cderi, self._cderi_idx, coef, self._aux_sorting, self._cderi_scales = res
             if isinstance(coef, cp.ndarray):
                 self._aux_coef_device, self._aux_coef_host = coef, None
@@ -558,6 +564,7 @@ class DF(lib.StreamObject):
         self._cderi = None
         self._cderi_idx = None
         self._cderi_scales = None
+        self._rotated_metric = False
         self._clear_cderi_workspace()
         self._cd_j2c = None
         self._cd_j2c_j = None
@@ -851,7 +858,8 @@ def _pack_auxiliary_block(out, scales, boundary, values, first):
 
 def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                   use_gpu_memory=None, cderi_dtype=np.float64,
-                  return_aux_coef=False, sparse_aux=False, device_transform=False):
+                  return_aux_coef=False, sparse_aux=False, device_transform=False,
+                  local=None):
     assert isinstance(intopt, int3c2e_bdiv.Int3c2eOpt)
     if intopt._int3c2e_envs is None:
         intopt.build()
@@ -921,9 +929,21 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
         pair_addresses = cp.asarray(pair_addresses, dtype=np.int32)
         cderi_idx = (pair_addresses, diag_addrs)
 
-    aux_coef, tag, inv_lt = _decompose_j2c(
-        auxmol, aux_sorting, omega, lr_factor, sr_factor,
-        return_inv_lt=_is_sycl_build)
+    aux_coef = inv_lt = tag = None
+    if (local is not None and _is_sycl_build and num_devices == 1
+            and sparse_aux and is_i16 and isinstance(aux_sorting, slice)
+            and not needs_recontraction and num_batches >= 4 and use_gpu_memory is not False):
+        aux_coef = local.prepare(auxmol, omega, lr_factor, sr_factor, mem_avail,
+                                 cderi_npairs, batch_size, groups=16)
+        if aux_coef is not None:
+            # Rotating the fit can place large and diffuse components
+            # together. Limit rounding noise to groups of four pairs.
+            groups = 16
+    if aux_coef is None:
+        local = None
+        aux_coef, tag, inv_lt = _decompose_j2c(
+            auxmol, aux_sorting, omega, lr_factor, sr_factor,
+            return_inv_lt=_is_sycl_build)
     if num_devices > 1:
         # cupy cannot copy non-contiguous array aux_coef[:,aux0:aux1] between
         # devices. This slicing is a contiguous array in the F-order storage.
@@ -1303,7 +1323,9 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                 aux1 = min(naux, aux0 + naux_per_device)
                 naux_d = aux1 - aux0
                 gemm_dt = np.float64
-                if _use_1t_trgemm:
+                if local is not None:
+                    c = None  # The packed inverse is already on this device.
+                elif _use_1t_trgemm:
                     c = cp.ascontiguousarray(inv_lt, dtype=np.float64)
                 elif aux_coef_host is not None:
                     c = cp.asarray(aux_coef_host[:,aux0:aux1], dtype=gemm_dt, order='F')
@@ -1331,7 +1353,9 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     out_sc = None
                 work = cp.empty(naux_sorted * batch_size)
                 trmm = None
-                if _use_1t_trgemm:
+                if local is not None:
+                    project = local.project
+                elif _use_1t_trgemm:
                     columns = None
                     if sparse_aux and num_batches >= 4:
                         columns = _auxiliary_columns(auxmol)
@@ -1362,7 +1386,9 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                         return _trgemm_p8(c, sph, dest, nout=naux_d)
 
                 work2 = None
-                if trmm is None and (cderi_dtype == np.float32 or is_i16):
+                if local is not None:
+                    work2 = cp.empty((batch_size, naux_d), dtype=gemm_dt)
+                elif trmm is None and (cderi_dtype == np.float32 or is_i16):
                     work2 = cp.empty(naux_d * batch_size, dtype=gemm_dt)
                 if needs_recontraction:
                     work1 = cp.empty(naux_per_device * batch_size)
@@ -1389,7 +1415,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                             recontract(batch_id, tmp, out=out[p0:p1])
                     else:
                         if is_i16:
-                            if _use_1t_trgemm:
+                            if local is not None or _use_1t_trgemm:
                                 rec = project(j3c, work2)
                             else:
                                 rec = ndarray((j3c.shape[0], naux_d), dtype=np.float64, buffer=work2)

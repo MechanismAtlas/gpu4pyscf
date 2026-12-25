@@ -430,6 +430,12 @@ def evaluate_omol25(
                   and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
     if use_coarse:
         grids_coarse = gen_grid.Grids(mol)
+        if (large and automatic_cutoff and cderi_dtype == 'auto' and not heavy
+                and 3072 <= mol.nao <= 4096 and _workspace is None and not grid_response
+                and isinstance(auxbasis, str) and auxbasis == 'def2-universal-jkfit'
+                and coarse_j_auxbasis is None and level_shift is None
+                and mf.range_separated_mode == 'mix_inside_kernel'):
+            mf.with_df._local_exchange_metric = True
         grids_coarse.level = coarse_grid_level
         if wide_grid:
             grids_coarse._rks_block_size = 24576
@@ -466,6 +472,13 @@ def evaluate_omol25(
     if transfer:
         from gpu4pyscf.lib.cupy_helper import get_avail_mem
         transfer = 64 * mol.nao**2 < get_avail_mem(exclude_memory_pool=True) // 8
+    # Close nuclear contacts can produce a large transient redistribution
+    # of charge. Keep this preconditioner on the restricted FP32 fit, with
+    # its usual coarse-grid transition and no transferred DIIS history.
+    screen_charge = (precise and not heavy and 768 <= mol.nao <= 1600
+                     and mol.charge == 0 and dm0 is None and _workspace is None
+                     and use_coarse and switch_cycle == 7 and coarse_j_auxbasis is None
+                     and level_shift is None and not grid_response and conv_tol_grad is None)
     live_diis = [None]
     class _TrackDIIS(orig_DIIS):
         def __init__(self, *args, **kwargs):
@@ -500,7 +513,26 @@ def evaluate_omol25(
                             st['shell_input'] = dm
                             self._mix(s, dm, coarse + shift, *args, **kwargs)
                         st['shell_input'] = source
-            return self._mix(s, d, f, *args, **kwargs)
+            if not screen_charge or not 4 <= st['cyc'] <= 12:
+                return self._mix(s, d, f, *args, **kwargs)
+            from gpu4pyscf.dft._omol25_scf import ChargeResponse
+            source = st.get('shell_input')
+            result = self._mix(s, d, f, *args, **kwargs)
+            if st['last_gradient'] < .5 and self.Corth is not None:
+                orbitals = ChargeResponse._orbitals(source, st.get('orbital_energies'))
+                if orbitals is not None:
+                    if 'charge_response' not in st:
+                        st['charge_response'] = ChargeResponse.plan(mol, mf.with_df, orbitals)
+                    response = st['charge_response']
+                    if response is not None:
+                        try:
+                            result = response.apply(result, orbitals)
+                        except cp.cuda.memory.OutOfMemoryError:
+                            # A different worker can allocate after our memory check.
+                            st['charge_response'] = None
+            if st['cyc'] == 12:
+                st.pop('charge_response', None)
+            return result
 
         def _mix(self, s, d, f, *args, **kwargs):
             # Keep one representation per history. Losing the occupied
@@ -605,6 +637,9 @@ def evaluate_omol25(
                 return 0.0, 0.0, cp.zeros_like(dm_arg)
             if st['cached_nlc'] is None:
                 st['cached_nlc'] = orig_nlc(*args, **kwargs)
+                if screen_charge and st['refreshed']:
+                    st['nlc_density'] = cp.asarray(args[3]).copy()
+                    st['nlc_cycle'] = st['cyc']
             return st['cached_nlc']
         mf._numint.nr_nlc_vxc = _cached_nlc_vxc
 
@@ -883,6 +918,8 @@ def evaluate_omol25(
     if large or precise or spin_refine or correction is not None:
         def _observe(env):
             st['last_gradient'] = float(env['norm_gorb'])
+            if screen_charge:
+                st['orbital_energies'] = env.get('mo_energy')
             # An ill-conditioned DIIS fit near a spin crossing can raise
             # the energy and converge to an excited stationary point. Give
             # a stalled solve one energy minimization within its budget.
@@ -898,7 +935,7 @@ def evaluate_omol25(
                         st['fine_steps'] >= 2 and st['last_gradient'] > threshold):
                     raise _SpinStall(count, env['mo_coeff'], env['mo_energy'])
             if (precise and do_nlc and st['fine'] and not st['refreshed']
-                    and st['last_gradient'] < 5e-3):
+                    and st['last_gradient'] < (4.e-3 if screen_charge else 5.e-3)):
                 st['cached_nlc'] = None
                 st['refreshed'] = True
 
@@ -923,6 +960,21 @@ def evaluate_omol25(
             if precise and ((do_nlc and not st['refreshed']) or
                             mf.with_df.cderi_compute_dtype != np.float64):
                 return False
+            if screen_charge and do_nlc:
+                # The residual alone cannot detect motion since a frozen
+                # VV10 potential was formed. In the nonorthogonal basis,
+                # tr[(delta_D S)^2] is the squared density change in the
+                # orthogonal frame. Recompute the potential after a large
+                # rotation, then compare two energies on the new surface.
+                if 'nlc_density' not in st or st['cyc'] <= st['nlc_cycle']:
+                    return False
+                if env['norm_gorb'] < 2.e-3:
+                    ds = (env['dm'] - st['nlc_density']) @ env['s1e']
+                    change = float(cp.sum(ds * ds.T))
+                    if not -1.e-7 <= change < .03**2:
+                        st['cached_nlc'] = None
+                        st.pop('nlc_density')
+                        return False
             accepted = (abs(env['e_tot'] - env['last_hf_e']) < eff_conv_tol and
                         env['norm_gorb'] < eff_conv_tol_grad)
             if accepted and (large or compact or precise) and compute_forces:
@@ -1046,6 +1098,9 @@ def evaluate_omol25(
         vars(mf).update(original)
         live_diis[0] = None
         predictor = None
+        st.pop('charge_response', None)
+        st.pop('orbital_energies', None)
+        st.pop('nlc_density', None)
         if correction is not None:
             if had_rks:
                 mf._numint.nr_rks = correction.integrate

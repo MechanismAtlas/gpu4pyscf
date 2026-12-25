@@ -146,6 +146,8 @@ class ExchangePrediction:
         self.first = 0 if coarse else 1
         self.source = self.rows = None
         self.tails = {}
+        self.rotated = False
+        self.updated = None
 
     def select(self, df, block, nao, available):
         step = self.state['fine_steps']
@@ -158,6 +160,7 @@ class ExchangePrediction:
             return None
         indices = _rank_rows(df._cderi_scales[0])
         self.source = q
+        self.rotated = getattr(df, '_rotated_metric', False)
         self.cuts = tuple(block * max(1, round(f * len(q) / block)) for f in (.15, .25))
         self.cut = self.cuts[0]
         self.prefixes = {}
@@ -182,6 +185,7 @@ class ExchangePrediction:
             self.prefixes.clear()
         else:
             vk += self.tails[self.cuts[int(step == 3)]]
+            self.updated = step
             self.state['predicted_step'] = step
 
 
@@ -425,7 +429,8 @@ class Exchange:
         naux = len(df._cderi[0])
         if naux <= 8 * self.block:
             return None
-        count = self.block * round(0.5 * naux / self.block)
+        ratio = 0.6 if getattr(df, '_rotated_metric', False) else .5
+        count = self.block * round(ratio * naux / self.block)
         order = _rank_rows(df._cderi_scales[0])
         return cp.asarray(order[:count], dtype=np.int32)
 

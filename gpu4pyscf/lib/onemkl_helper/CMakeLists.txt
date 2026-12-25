@@ -17,6 +17,10 @@
 
 add_library(onemkl_helper SHARED onemkl_lapack.cpp pulay.cpp md_pairs.cpp)
 
+if(SYCL_ARCHITECTURES STREQUAL "pvc")
+  target_sources(onemkl_helper PRIVATE exchange_metric.cpp)
+endif()
+
 set_target_properties(onemkl_helper PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
   CXX_STANDARD 17
