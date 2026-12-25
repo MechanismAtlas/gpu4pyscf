@@ -158,13 +158,16 @@ class ExchangePrediction:
     scales. The last complete coarse exchange uses the same integrals
     as the first fine-grid build. When available, save its two tails and
     update the dominant 15% of rows on the first fine step as well as
-    the second. Update 25% on the third step. Always revert to complete
+    the second. Expand the update to 25% on step three, or step two
+    with the fitted preconditioner. Always revert to complete
     builds in the original order for convergence and gradients.
     """
 
     def __init__(self, state, *, coarse=False):
         self.state = state
         self.first = 0 if coarse else 1
+        # Stronger preconditioning reaches the larger explicit update sooner.
+        self.expand = 2 if coarse and state.get('fit_response') is not None else 3
         self.source = self.rows = None
         self.tails = {}
         self.rotated = False
@@ -174,7 +177,7 @@ class ExchangePrediction:
         step = self.state['fine_steps']
         q = df._cderi[0]
         if self.first < step <= 3 and q is self.source and self.tails:
-            return self.rows[:self.cuts[int(step == 3)]]
+            return self.rows[:self.cuts[int(step >= self.expand)]]
         if (step != self.first or self.source is not None or len(q) < 4 * block
                 or available < 64 * nao**2 + 1.e9
                 or not hasattr(libdpnp_helper, 'spk_decode_selected')):
@@ -205,7 +208,7 @@ class ExchangePrediction:
             self.tails = {n: vk - v for n, v in self.prefixes.items()}
             self.prefixes.clear()
         else:
-            vk += self.tails[self.cuts[int(step == 3)]]
+            vk += self.tails[self.cuts[int(step >= self.expand)]]
             self.updated = step
             self.state['predicted_step'] = step
 

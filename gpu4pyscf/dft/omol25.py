@@ -428,6 +428,7 @@ def evaluate_omol25(
 
     use_coarse = (not (singlet_start or high_spin) and dm0 is None
                   and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
+    fit_response = False
     if use_coarse:
         grids_coarse = gen_grid.Grids(mol)
         if (large and automatic_cutoff and cderi_dtype == 'auto' and not heavy
@@ -436,6 +437,10 @@ def evaluate_omol25(
                 and coarse_j_auxbasis is None and level_shift is None
                 and mf.range_separated_mode == 'mix_inside_kernel'):
             mf.with_df._local_exchange_metric = True
+            fit_response = (sycl and has_mm and compute_forces and switch_cycle == 7
+                            and conv_tol is None and conv_tol_grad is None
+                            and mf.verbose < logger.INFO)
+            mf.with_df._request_exchange_response = fit_response
         grids_coarse.level = coarse_grid_level
         if wide_grid:
             grids_coarse._rks_block_size = 24576
@@ -513,6 +518,30 @@ def evaluate_omol25(
                             st['shell_input'] = dm
                             self._mix(s, dm, coarse + shift, *args, **kwargs)
                         st['shell_input'] = source
+            # Precondition the Fock matrix entering DIIS. Leave the energy
+            # and orbital residual evaluations outside DIIS unchanged.
+            if fit_response and 3 <= st['cyc'] <= 11:
+                from gpu4pyscf.dft._omol25_scf import ChargeResponse
+                if 'fit_response' not in st:
+                    models = [obj._exchange_response for obj in mf.with_df._rsh_df.values()
+                              if getattr(obj, '_exchange_response', None) is not None]
+                    st['fit_response'] = models[0] if len(models) == 1 else None
+                    if st['fit_response'] is not None:
+                        # Use the full fine grid one step earlier to remove
+                        # the grid predictor before the smaller residuals.
+                        correction.last = 3
+                model = st['fit_response']
+                if model is not None:
+                    try:
+                        orbitals = ChargeResponse._orbitals(
+                            st.get('shell_input'), st.get('orbital_energies'), shift=0.025, minimum=.04)
+                        f = model.apply(f, orbitals)
+                    except cp.cuda.memory.OutOfMemoryError:
+                        st['fit_response'] = None
+                if st['cyc'] == 11 or st['fit_response'] is None:
+                    st['fit_response'] = None
+                    for obj in mf.with_df._rsh_df.values():
+                        obj._exchange_response = None
             if not screen_charge or not 4 <= st['cyc'] <= 12:
                 return self._mix(s, d, f, *args, **kwargs)
             from gpu4pyscf.dft._omol25_scf import ChargeResponse
@@ -924,7 +953,7 @@ def evaluate_omol25(
     if large or precise or spin_refine or correction is not None:
         def _observe(env):
             st['last_gradient'] = float(env['norm_gorb'])
-            if screen_charge:
+            if screen_charge or fit_response:
                 st['orbital_energies'] = env.get('mo_energy')
             # An ill-conditioned DIIS fit near a spin crossing can raise
             # the energy and converge to an excited stationary point. Give
@@ -1132,6 +1161,10 @@ def evaluate_omol25(
         st.pop('occupied_k', None)
         st.pop('shell_input', None)
         st.pop('exchange', None)
+        if fit_response:
+            st.pop('fit_response', None)
+            for obj in mf.with_df._rsh_df.values():
+                obj._exchange_response = None
         vars(mf._numint).pop('_capture_xc_gradient', None)
         mf._numint._prefer_sbf16_vxc = False
         if rks and getattr(mf.with_df, '_j_table', None) is not None:

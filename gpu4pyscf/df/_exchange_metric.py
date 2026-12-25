@@ -148,6 +148,9 @@ class ExchangeMetric:
     """Workspace owned by one build. Only the dense gradient map outlives it."""
     active = False
     limit = 16384
+    request_response = False
+    probe_pairs = 0
+    response = None
 
     def prepare(self, aux, omega, lr, sr, available, pairs, batch, groups):
         from gpu4pyscf.df._sparse_exchange import _supported
@@ -166,6 +169,13 @@ class ExchangeMetric:
         if not (hasattr(lib, 'exchange_pack_inverse') and hasattr(lib, 'exchange_project')):
             return None
         try:
+            self.probe_pairs = 0
+            if self.request_response and 0 < aux.mol.natm <= 256:
+                # Store the FP32 test charges and still leave room for
+                # their double-precision orbital and reduction buffers.
+                extra = 4*pairs*(aux.mol.natm+1) + 2.e9
+                if resident + scratch + extra + 8.e9 < available:
+                    self.probe_pairs = pairs
             coef = self._prepare(lib, aux, omega, lr, sr)
         except (MemoryError, _Unsupported, np.linalg.LinAlgError):
             pass
@@ -196,6 +206,9 @@ class ExchangeMetric:
                                  shape=(self.cart, n))
         rotation = _rotation(aux.mol)
         metric = int3c2e_bdiv.int2c2e(aux, omega=omega, lr_factor=lr, sr_factor=sr)
+        if self.probe_pairs:
+            self.response = ExchangeResponse.plan(
+                lib, aux.mol, metric, cart, self.probe_pairs)
         h = _right_product(_right_product(metric, rotation).T, rotation)
         del metric
         try:
@@ -241,7 +254,7 @@ class ExchangeMetric:
         self.mask = cp.empty((self.limit//32, nb, (nk+31)//32), dtype=np.uint32)
         if self.panel.data.ptr % 64:
             raise _Unsupported('Unaligned input panel')
-        self.kernel = lib.exchange_project
+        self.kernel = getattr(lib, 'exchange_project_bounded', lib.exchange_project)
         return coef
 
     def project(self, raw, out):
@@ -251,6 +264,8 @@ class ExchangeMetric:
                 or not raw.flags.c_contiguous or not out.flags.c_contiguous
                 or raw.dtype != np.float64 or out.dtype != np.float64):
             raise ValueError('Unexpected three-center exchange panel layout')
+        if self.response is not None:
+            self.response.gather(raw)
         args = tuple(map(_pointer, (self.index, self.weight, self.perm, self.inverse,
                                     self.bounds, self.panel, self.peak, self.flags, self.mask)))
         for pos in range(0, len(raw), self.limit):
@@ -260,3 +275,113 @@ class ExchangeMetric:
             if rc:
                 raise RuntimeError(f'PVC three-center exchange projection failed ({rc})')
         return out[:len(raw)]
+
+
+class ExchangeResponse:
+    """Coarse electrostatic response for the restricted DIIS update.
+
+    Use one auxiliary s function per atom as a test charge. For a
+    linearized occupied orbital change dC, fit 2*(dC C.T + C dC.T)
+    to the existing *mixed-range* interaction in this small basis.
+    Only an SCF search direction uses the resulting potential. The
+    Fock residuals, energies and gradients still use the physical fit.
+    """
+
+    @classmethod
+    def plan(cls, lib, mol, metric, cart, pairs):
+        if not (hasattr(lib, 'exchange_collect_probes') and hasattr(lib, 'exchange_response')):
+            return None
+        # Prefer a moderately diffuse probe. Use the geometric mean
+        # exponent to rank contracted shells without changing the basis.
+        offset = mol.ao_loc_nr()
+        chosen = {}
+        for j in range(mol.nbas):
+            if mol.bas_angular(j):
+                continue
+            a = mol.bas_atom(j)
+            target = 0.48 if mol.atom_charge(a) == 1 else 0.8
+            distance = abs(np.mean(np.log(mol.bas_exp(j))) - np.log(target))
+            if a not in chosen or chosen[a][0] > distance:
+                chosen[a] = distance, int(offset[j])
+        if len(chosen) != mol.natm:
+            return None
+        columns = np.asarray([chosen[i][1] for i in range(mol.natm)], dtype=np.int32)
+        probes = cart[:, columns].tocsc()
+        probes.eliminate_zeros()
+        if not np.all(np.diff(probes.indptr) == 1):
+            return None
+        ix = cp.asarray(columns)
+        small = metric[ix][:, ix].get()
+        try:
+            inverse = np.linalg.inv(small)
+        except np.linalg.LinAlgError:
+            return None
+        if not np.all(np.isfinite(inverse)):
+            return None
+        return cls(lib, cart.shape[0], pairs, probes.indices, probes.data, inverse)
+
+    def __init__(self, lib, cart, pairs, columns, weights, inverse):
+        m = len(columns)
+        if (columns.shape != (m,) or weights.shape != (m,) or inverse.shape != (m, m)
+                or not 0 < m <= 256 or pairs <= 0 or columns.dtype.kind not in 'iu'
+                or np.any(columns < 0) or np.any(columns >= cart)):
+            raise ValueError('Invalid exchange response dimensions')
+        self.collect = lib.exchange_collect_probes
+        self.kernel = lib.exchange_response
+        self.cart = cart
+        self.columns = cp.asarray(np.ascontiguousarray(columns, dtype=np.int32))
+        self.weights = cp.asarray(np.ascontiguousarray(weights, dtype=np.float64))
+        self.inverse = cp.asarray(np.ascontiguousarray(inverse, dtype=np.float64))
+        self.panel = cp.empty((pairs, len(columns)), dtype=np.float32)
+        self.count = 0
+        self.address = None
+
+    def gather(self, raw):
+        end = self.count + len(raw)
+        if (end > len(self.panel) or raw.shape != (len(raw), self.cart)
+                or raw.dtype != np.float64 or not raw.flags.c_contiguous):
+            raise ValueError('Unexpected number of exchange pairs')
+        dest = self.panel[self.count:end]
+        args = tuple(map(_pointer, (raw, self.columns, self.weights, dest)))
+        rc = self.collect(*args, len(raw), self.cart, len(self.columns))
+        if rc:
+            raise RuntimeError(f'Collecting exchange probes failed ({rc})')
+        self.count = end
+
+    def bind(self, index, n):
+        """Match the two symmetric writes of the sparse unpacker exactly."""
+        from gpu4pyscf.df._sparse_exchange import _first_indices
+
+        pairs, probes = self.panel.shape
+        if (self.count != pairs or index.shape != (pairs,) or not 0 < n <= 4096
+                or not 0 < pairs <= n*n or index.dtype != np.int32):
+            return False
+        # Some shell blocks contain both orientations, including copies
+        # that straddle a batch boundary. Suppress them in a private copy.
+        addr = cp.asnumpy(index).copy()
+        if addr.min() < 0 or addr.max() >= n*n:
+            return False
+        self.n = n
+        self.address = cp.asarray(_first_indices(addr, n))
+        self.scratch = cp.empty(((pairs+63)//64+2, probes), dtype=np.float64)
+        self.peak = cp.empty(1, dtype=np.float32)
+        return True
+
+    def apply(self, fock, orbitals):
+        if orbitals is None or fock.shape != (self.n, self.n) or fock.dtype != np.float64:
+            return fock
+        o, v, gap = orbitals
+        if (o.dtype != np.float64 or v.dtype != np.float64 or gap.dtype != np.float64
+                or o.shape[0] != self.n or v.shape[0] != self.n
+                or gap.shape != (o.shape[1], v.shape[1])):
+            return fock
+        delta = -v @ ((v.T @ (fock @ o)) / gap.T)
+        change = cp.ascontiguousarray(delta @ o.T)
+        base = cp.ascontiguousarray(fock)
+        out = cp.empty(fock.shape, dtype=np.float64)
+        args = (self.panel, self.address, change, self.inverse, self.scratch, base, out, self.peak)
+        rc = self.kernel(*map(_pointer, args), self.n, *self.panel.shape, ctypes.c_double(0.8))
+        if rc:
+            raise RuntimeError(f'Applying exchange response failed ({rc})')
+        # Reject nonfinite or exceptionally large orbital steps.
+        return out if float(self.peak.get()[0]) < .5 else fock

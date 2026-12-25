@@ -19,8 +19,9 @@ constexpr int span_k = 8;
 constexpr int parts = 32/span_k;
 constexpr int max_rows = 16384;
 constexpr int max_aux = 7168;
-// Maximum absolute contribution of one omitted 8-term inner product.
-// At most ceil(n/8) terms can be skipped per entry, before int16 packing.
+// Absolute allowance per eight-term inner product. The sum of omitted
+// contributions is bounded by ceil(n/8) times this value per entry,
+// before int16 packing. Only terms in the triangular prefix contribute.
 constexpr double threshold = 5.e-9 / parts;
 
 bool layout(int n, int pitch) {
@@ -102,7 +103,7 @@ void gather(sycl::queue &q, const double *raw, const int *ix, const double *wt,
 // max|B| times the maximum absolute column sum of U bounds each entry.
 // All work-items of a subgroup consume the same output word.
 void select_blocks(sycl::queue &q, const double *peak, double *magnitudes,
-                   const double *bound, unsigned *masks, int rows, int n, int pitch) {
+                   const double *bound, unsigned *masks, int rows, int n, int pitch, bool aggregate) {
     int nr = (rows+31)/32, nb = (n+31)/32, stride = pitch/span_k;
     int nk = nb*parts, words = (nk+31)/32;
     q.parallel_for(sycl::nd_range<1>(size_t(nr)*stride*16, 16),
@@ -118,21 +119,71 @@ void select_blocks(sycl::queue &q, const double *peak, double *magnitudes,
             if (!lane) magnitudes[tile] = mx;
         });
 
-    q.parallel_for(sycl::nd_range<1>(((size_t(nr)*nb*words+7)/8)*128, 128),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            int id = it.get_global_linear_id()/16;
-            if (id >= nr*nb*words) return;
-            int b = id/words, j = b%nb, r = b/nb;
-            int lane = it.get_local_linear_id()%16;
-            unsigned flags = 0;
+    if (!aggregate) {
+        q.parallel_for(sycl::nd_range<1>(((size_t(nr)*nb*words+7)/8)*128, 128),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int id = it.get_global_linear_id()/16;
+                if (id >= nr*nb*words) return;
+                int b = id/words, j = b%nb, r = b/nb;
+                int lane = it.get_local_linear_id()%16;
+                unsigned flags = 0;
 #pragma unroll
-            for (int bit = lane; bit < 32; bit += 16) {
-                int k = (id%words)*32 + bit;
-                if (k/parts <= j && !(magnitudes[r*stride+k]*bound[j*nk+k] <= threshold))
-                    flags |= 1u << bit;
+                for (int bit = lane; bit < 32; bit += 16) {
+                    int k = (id%words)*32 + bit;
+                    if (k/parts <= j && !(magnitudes[r*stride+k]*bound[j*nk+k] <= threshold))
+                        flags |= 1u << bit;
+                }
+                auto active = sycl::reduce_over_group(it.get_sub_group(), flags, sycl::bit_or<unsigned>());
+                if (!lane) masks[id] = active;
+            });
+        return;
+    }
+
+    // Reduce the bounds for one output tile over the triangular prefix.
+    // Try three cutoffs, accepting only a set of omitted slices whose sum
+    // fits the original allowance. Mask generation and multiplication
+    // use the same FP64 operands as the individual test above.
+    constexpr int threads = 64;
+    constexpr int groups = threads/16;
+    constexpr int steps = (max_aux/span_k + 2*threads - 1)/(2*threads);
+    q.parallel_for(sycl::nd_range<1>(size_t(nr)*nb*threads, threads),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int b = it.get_group_linear_id(), j = b % nb, r = b / nb;
+            int id = it.get_local_linear_id(), lane = id % 16;
+            int used = sycl::min((n+span_k-1)/span_k, (j+1)*parts);
+            double pairs[2*steps], low = 0., mid = 0., high = 0.;
+#pragma unroll
+            for (int w = 0; w < steps; ++w) {
+                int base = (w*groups+id/16)*32+lane;
+#pragma unroll
+                for (int x = 0; x < 2; ++x) {
+                    int k = base+16*x;
+                    double z = 0.;
+                    if (k < used) z = magnitudes[r*stride+k] * bound[j*nk+k];
+                    pairs[2*w+x] = z;
+                    if (z <= threshold*8.) low += z;
+                    if (z <= threshold*48.) mid += z;
+                    if (z <= threshold*192.) high += z;
+                }
             }
-            auto active = sycl::reduce_over_group(it.get_sub_group(), flags, sycl::bit_or<unsigned>());
-            if (!lane) masks[id] = active;
+            // A column block can only receive inner products from its
+            // triangular prefix. The new allowance never exceeds the sum
+            // of the individual allowances in that prefix, including tails.
+            double budget = (1.-1.e-10) * used * threshold;
+            low = sycl::reduce_over_group(it.get_group(), low, sycl::plus<double>());
+            mid = sycl::reduce_over_group(it.get_group(), mid, sycl::plus<double>());
+            high = sycl::reduce_over_group(it.get_group(), high, sycl::plus<double>());
+            double limit = threshold * (high <= budget ? 192. : mid <= budget ? 48. :
+                                        low <= budget ? 8. : 1.);
+#pragma unroll
+            for (int w = 0; w < steps; ++w) {
+                int word = w*groups+id/16;
+                unsigned bits = (pairs[2*w] <= limit ? 0 : 1u << lane)
+                              | (pairs[2*w+1] <= limit ? 0 : 1u << (lane+16));
+                unsigned mask = sycl::reduce_over_group(it.get_sub_group(), bits,
+                                                        sycl::bit_or<unsigned>());
+                if (!lane && word < words) masks[b*words+word] = mask;
+            }
         });
 }
 
@@ -231,11 +282,11 @@ extern "C" int exchange_pack_inverse(const double *u, double *packed, double *bo
     }
 }
 
-extern "C" int exchange_project(const double *raw, const int *ix, const double *wt,
-                                const int *perm, const double *inverse, const double *bound,
-                                double *packed, double *peak, double *magnitudes,
-                                unsigned *masks, double *out, int width, int cart,
-                                int rows, int n, int pitch) {
+static int project(const double *raw, const int *ix, const double *wt,
+                   const int *perm, const double *inverse, const double *bound,
+                   double *packed, double *peak, double *magnitudes,
+                   unsigned *masks, double *out, int width, int cart,
+                   int rows, int n, int pitch, bool aggregate) {
     if (!raw || !ix || !wt || !perm || !inverse || !bound || !packed || !peak ||
         !magnitudes || !masks || !out || !aligned(packed) || !aligned(inverse) ||
         !aligned(out) || !layout(n, pitch) || width <= 0 || width > 128 || cart <= 0 ||
@@ -244,11 +295,29 @@ extern "C" int exchange_project(const double *raw, const int *ix, const double *
         auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
         if (!q || !q->is_in_order()) return 2;
         gather(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
-        select_blocks(*q, peak, magnitudes, bound, masks, rows, n, pitch);
+        select_blocks(*q, peak, magnitudes, bound, masks, rows, n, pitch, aggregate);
         multiply(*q, masks, inverse, packed, out, rows, n, pitch);
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "Projecting three-center exchange integrals failed: %s\n", e.what());
         return 3;
     }
+}
+
+extern "C" int exchange_project(const double *raw, const int *ix, const double *wt,
+                                const int *perm, const double *inverse, const double *bound,
+                                double *packed, double *peak, double *magnitudes,
+                                unsigned *masks, double *out, int width, int cart,
+                                int rows, int n, int pitch) {
+    return project(raw, ix, wt, perm, inverse, bound, packed, peak, magnitudes,
+                   masks, out, width, cart, rows, n, pitch, false);
+}
+
+extern "C" int exchange_project_bounded(const double *raw, const int *ix, const double *wt,
+                                        const int *perm, const double *inverse, const double *bound,
+                                        double *packed, double *peak, double *magnitudes,
+                                        unsigned *masks, double *out, int width, int cart,
+                                        int rows, int n, int pitch) {
+    return project(raw, ix, wt, perm, inverse, bound, packed, peak, magnitudes,
+                   masks, out, width, cart, rows, n, pitch, true);
 }

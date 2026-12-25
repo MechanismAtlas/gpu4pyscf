@@ -159,7 +159,7 @@ class ChargeResponse:
     """
 
     @staticmethod
-    def _orbitals(source, energy):
+    def _orbitals(source, energy, *, shift=.1, minimum=.065):
         occ = getattr(source, '_closed_shell', 0)
         if not occ or energy is None or energy.ndim != 1:
             return None
@@ -167,7 +167,7 @@ class ChargeResponse:
         if c.dtype != np.float64 or c.shape[1] != energy.size or occ >= energy.size:
             return None
         # A positive shift limits the response of nearly degenerate pairs.
-        gap = cp.maximum(energy[None, occ:] - energy[:occ, None] + .1, .065)
+        gap = cp.maximum(energy[None, occ:] - energy[:occ, None] + shift, minimum)
         return c[:, :occ], c[:, occ:], gap
 
     @classmethod
@@ -1017,8 +1017,8 @@ class CoarseExchange:
             if (respond and prediction.updated == step and self.tail_density is not None
                     and self.root is not None):
                 # Estimate only the omitted part of the exchange response.
-                # The third partial update has a larger explicit prefix.
-                scale = 0.18 if step < 3 else 0.09
+                # Reduce the tail weight when the explicit prefix grows.
+                scale = 0.18 if step < getattr(prediction, 'expand', 3) else 0.09
                 r = self.root
                 delta = r @ (dm - self.tail_density) @ r
                 k += scale * (r @ (self.weight * delta) @ r)

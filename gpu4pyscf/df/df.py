@@ -150,6 +150,7 @@ class DF(lib.StreamObject):
             if omega and getattr(self, '_local_exchange_metric', False):
                 from gpu4pyscf.df._exchange_metric import ExchangeMetric
                 local = ExchangeMetric()
+                local.request_response = getattr(self, '_request_exchange_response', False)
             res = _cholesky_eri(
                 intopt, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
                 use_gpu_memory=self.use_gpu_memory, cderi_dtype=self.cderi_dtype,
@@ -158,6 +159,13 @@ class DF(lib.StreamObject):
                 return_aux_coef=True, local=local)
             self._rotated_metric = local is not None and local.active
             self._cderi, self._cderi_idx, coef, self._aux_sorting, self._cderi_scales = res
+            if self._rotated_metric and local.response is not None:
+                try:
+                    if local.response.bind(self._cderi_idx[0], mol.nao):
+                        self._exchange_response = local.response
+                except cp.cuda.memory.OutOfMemoryError:
+                    # The exchange fit is complete. Only skip the preconditioner.
+                    self._exchange_response = None
             if isinstance(coef, cp.ndarray):
                 self._aux_coef_device, self._aux_coef_host = coef, None
             else:
@@ -549,6 +557,7 @@ class DF(lib.StreamObject):
         self._unpack_indices = None
         self._cderi_fp16_scale_by_dev = None
         self._occupied_fit = None
+        self._exchange_response = None
         self._aux_coef_device = None
 
     def reset(self, mol=None):

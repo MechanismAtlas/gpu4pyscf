@@ -1861,6 +1861,61 @@ class DeviceKernels(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.project(raw[:, :-1], out)
 
+    def test_exchange_response(self):
+        """Compare sparse preconditioning with the dense linearized density."""
+        from gpu4pyscf.df._exchange_metric import ExchangeResponse, _library
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        if not _supported() or not hasattr(_library(), 'exchange_response'):
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(4267)
+        n, nocc, cart = 29, 9, 37
+        coeff = np.linalg.qr(rng.normal(size=(n, n)))[0]
+        o, v = coeff[:, :nocc], coeff[:, nocc:]
+        fock = rng.normal(size=(n, n)) * .002
+        fock += fock.T
+        gap = rng.uniform(.2, 3., size=(nocc, n-nocc))
+        orbitals = tuple(cp.asarray(a) for a in (o, v, gap))
+        # Unordered duplicates span the panel boundary. The later raw rows
+        # have different values so counting or overwriting them is detectable.
+        i, j = np.tril_indices(n)
+        first = rng.choice(len(i), size=131, replace=False)
+        i, j = i[first], j[first]
+        address = np.r_[i*n+j, j[:9]*n+i[:9], i[:5]*n+j[:5]].astype(np.int32)
+        addr = cp.asarray(address)
+        for m in (1, 17, 31):
+            with self.subTest(probes=m):
+                col = rng.permutation(cart)[:m].astype(np.int32)
+                wt = rng.normal(size=m)
+                x = rng.normal(size=(m, m))
+                inverse = np.linalg.inv(np.eye(m) + x @ x.T)
+                raw = .01 * rng.normal(size=(len(address), cart))
+                model = ExchangeResponse(_library(), cart, len(address), col, wt, inverse)
+                data = cp.asarray(raw)
+                model.gather(data[:73])
+                self.assertFalse(model.bind(addr, n))
+                model.gather(data[73:])
+                self.assertTrue(model.bind(addr, n))
+                np.testing.assert_array_equal(addr.get(), address)
+                panel = (raw[:, col]*wt).astype(np.float32)
+                np.testing.assert_array_equal(model.panel.get(), panel)
+                b = np.zeros((n, n, m))
+                b[i, j] = b[j, i] = panel[:len(i)]
+                dx = -v @ ((v.T @ fock @ o)/gap.T)
+                dd = 2 * (dx @ o.T + o @ dx.T)
+                dq = np.einsum('ijk,ij->k', b, dd)
+                correction = b @ (inverse @ dq)
+                self.assertLess(np.abs(correction).max(), .5)
+                f = cp.asarray(fock)
+                updated = model.apply(f, orbitals)
+                np.testing.assert_allclose(updated.get(), fock + .8*correction, atol=2.e-13, rtol=1.e-12)
+                np.testing.assert_array_equal(f.get(), fock)
+                self.assertIs(model.apply(f, None), f)
+                large = f * (1./np.abs(correction).max())
+                self.assertIs(model.apply(large, orbitals), large)
+                with self.assertRaises(ValueError):
+                    model.gather(data[:1])
+
     def test_local_exchange_screening(self):
         """Verify partial tiles, bit order and the per-slice bound independently."""
         from gpu4pyscf.df._exchange_metric import ExchangeMetric, _library, _pointer
@@ -1908,6 +1963,28 @@ class DeviceKernels(unittest.TestCase):
                 self.assertFalse(bits[:, :, nk:].any())
                 np.testing.assert_array_equal(out[-1].get(), 17.)
                 np.testing.assert_allclose(y, x @ u, atol=((n+7)//8)*1.25e-9, rtol=1.e-12)
+
+                # Exercise the second entry point independently. The original
+                # kernel still obeys the per-slice mask checked above.
+                metric.kernel = _library().exchange_project_bounded
+                value = metric.project(cp.asarray(x), out).get()
+                bits = np.unpackbits(metric.mask.get().view(np.uint8), axis=2, bitorder='little')
+                used = np.minimum(4*(np.arange(nb)+1), (n+7)//8)
+                products = top[:, None, :] * norm.T[None, :, :]
+                budget = 1.25e-9 * used[None, :]
+                expected = on.copy()
+                for ratio in (8., 48., 192.):
+                    tiny = products <= ratio*1.25e-9
+                    total = np.where(tiny, products, 0.).sum(axis=2)
+                    accept = total <= budget * (1.-1.e-10)
+                    expected[accept] = ~tiny[accept]
+                actual = bits[:, :, :nk].astype(bool)
+                np.testing.assert_array_equal(actual, expected)
+                self.assertFalse(bits[:, :, nk:].any())
+                omitted = np.where(actual, 0., products).sum(axis=2)
+                self.assertTrue((omitted <= budget * (1.+1.e-12)).all())
+                np.testing.assert_allclose(value, x @ u, atol=((n+7)//8)*1.25e-9, rtol=1.e-12)
+                np.testing.assert_array_equal(out[-1].get(), 17.)
 
     def test_auxiliary_transform(self):
         from pyscf import gto
