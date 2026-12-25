@@ -106,6 +106,7 @@ __device__ __forceinline__ void store(double *out, const double *cart, int strid
     }
 }
 struct Work {
+    static constexpr int segment = 0; // Integral fills use the full rectangular grid.
     double *out;
     const uint32_t *indices;
     const int *pairs, *ksh, *loc;

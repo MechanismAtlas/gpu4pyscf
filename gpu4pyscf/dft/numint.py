@@ -263,8 +263,12 @@ def _eval_rho2(ao, cpos, xctype, with_lapl=False, buf=None, rho=None):
 def eval_rho2(mol, ao, mo_coeff, mo_occ, non0tab=None, xctype='LDA',
               with_lapl=False, verbose=None, buf=None, out=None):
     xctype = xctype.upper()
-    cpos = mo_coeff[:,mo_occ>0]
-    cpos *= mo_occ[mo_occ>0]**.5
+    if getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
+        from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+        cpos = _occupied_factors(mo_coeff, mo_occ)
+    else:
+        cpos = mo_coeff[:,mo_occ>0]
+        cpos *= mo_occ[mo_occ>0]**.5
     return _eval_rho2(ao, cpos, xctype, with_lapl, buf=buf, rho=out)
 
 def eval_rho3(mol, ao, c0, mo1, non0tab=None, xctype='LDA',
@@ -671,7 +675,7 @@ def _mgga_occupied_weights(orbitals, wv, out):
 
 
 def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
-                 coeff_work, orbital_work, xc_work, action, matrix):
+                 coeff_work, orbital_work, xc_work, action, matrix, gradient=None):
     """Submit the fixed-grid FP64 density and restricted potential as one loop.
 
     The working arrays belong to this integration. The AO values and projections
@@ -679,8 +683,13 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
     scattered on the same in-order queue. All indices use the sorted AO basis.
     """
     mol = opt._sorted_mol
-    kernel = getattr(libgdft, 'GDFT_rks_panels', None)
-    if (kernel is None or num_devices != 1 or mol.cart or not density.size
+    kernel = getattr(libgdft, 'GDFT_rks_integrate', None)
+    extended = kernel is not None
+    if not extended:
+        if gradient is not None:
+            return False
+        kernel = getattr(libgdft, 'GDFT_rks_panels', None)
+    if (kernel is None or num_devices != 1 or mol.cart or not density.size or block_size <= 0
             or coeff.size >= 2**31 - 256 or coeff.dtype != np.float64
             or not coeff.flags.c_contiguous or potential.dtype != np.float64
             or not potential.flags.c_contiguous or not grids.weights.flags.c_contiguous
@@ -729,19 +738,46 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
         desc[i] = (points, len(idx), idx.data.ptr, sh.data.ptr, loc.data.ptr,
                    offsets.ctypes.data)
         largest = max(largest, points * len(idx))
-    if largest * 4 >= 2**31 or 4 * nocc * block_size >= 2**31:
+    planes = 4
+    if gradient is not None:
+        # Match the three caller-owned workspaces of the projected
+        # derivative in the block loop. The weighted orbitals may use
+        # the action buffer, which is overwritten after the force sum.
+        width = max(len(x[1]) for x in rows)
+        required = (4 * nocc * block_size, 4 * width * block_size, 3 * n)
+        if len(gradient) != 3 or any(
+                a.dtype != np.float64 or not a.flags.c_contiguous or a.size < count
+                for a, count in zip(gradient, required)):
+            return False
+        planes = 10
+    if largest * planes >= 2**31 or 4 * nocc * block_size >= 2**31:
         return False
-    ao = cupy.empty(4 * largest, dtype=np.float64)
+    ao = cupy.empty(planes * largest, dtype=np.float64)
     rho = cupy.empty((5, block_size), dtype=np.float64)
     buffers = (grids.coords, grids.weights, coeff, potential, density, energy, ao,
                coeff_work, orbital_work, xc_work, rho, action, *matrix)
     pointers = np.asarray([v.data.ptr if v is not None else 0 for v in buffers], dtype=np.uintp)
     stride, axis = (int(s) // 8 for s in grids.coords.strides)
     ptr = ctypes.c_void_p
+    extra = ()
+    if extended:
+        weights = 0 if action is None else action.size
+        fields = [a.data.ptr for a in gradient] if gradient is not None else [0, 0, 0]
+        if gradient is not None:
+            # All workspaces must be disjoint, except for the alias above.
+            arrays = [x for x in buffers if x is not None]
+            arrays.extend(a for a in gradient if a is not action)
+            if gradient[1] is action or gradient[2] is action:
+                return False
+            spans = sorted((a.data.ptr, a.data.ptr + a.nbytes) for a in arrays)
+            if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+                return False
+        projection = np.asarray([*fields, orbital_work.size, weights], dtype=np.uintp)
+        extra = (ptr(projection.ctypes.data),)
     err = kernel(ptr(cupy.cuda.get_current_stream().ptr), ctypes.byref(opt.envs_cache),
                  ptr(mol._bas.ctypes.data), ptr(opt.l_ctr_offsets.ctypes.data),
                  runs, n, nocc, len(rows), ptr(desc.ctypes.data), ptr(pointers.ctypes.data),
-                 stride, axis)
+                 stride, axis, *extra)
     if err:
         raise RuntimeError('SYCL restricted grid integration failed')
     return True
@@ -784,6 +820,9 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         else:
             if num_devices == 1 and shell_occ == mo_occ.size:
                 mo_coeff = mo_coeff * np.sqrt(2.)
+            elif getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
+                from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+                mo_coeff = _occupied_factors(mo_coeff, mo_occ)
             else:
                 mo_coeff = cupy.asarray(mo_coeff[:,mo_occ>0], order='C')
                 mo_coeff *= mo_occ[mo_occ>0]**.5
@@ -828,7 +867,9 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             _exact_rho = True
             _mkl_vxc = cupy.cuda.cublas._onemkl()
             vx = cupy.zeros((nao, nocc), dtype=np.float64)
-            weight_buf = cupy.empty(4 * nocc * block_size, dtype=np.float64)
+            # The PVC projection packs the weights in groups of 16.
+            padded = (nocc + 15) // 16 * 16 if nocc <= 160 else nocc
+            weight_buf = cupy.empty(4 * padded * block_size, dtype=np.float64)
         else:
             vtmp_buf = cupy.empty(nao*nao)
             vmat = cupy.zeros((nao, nao))
@@ -894,15 +935,15 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
 
         # Single-pass fused block loop: evaluate AO once per block instead of twice.
         submitted = False
-        if (not gradient and rows_kernel is not None and _exact_rho and
+        if (rows_kernel is not None and _exact_rho and
                 (action or (_use_vxc_sbf16 and _fused_weights is not None))):
-            # With gradients the Hessian and original four-plane layout
-            # are required by the projected derivative below.
+            # Share the panel integration with the projected derivative.
             matrix = ((None,) * 5 if action else
                       (a_hi_buf, a_lo_buf, b_hi_buf, b_lo_buf, vtmp_f32_buf))
             submitted = _mgga_panels(
                 opt, grids, block_size, mo_coeff, vx if action else vmat, density,
-                energy, mo_buf, buf, xc_work, weight_buf if action else None, matrix)
+                energy, mo_buf, buf, xc_work, weight_buf if action else None, matrix,
+                (grad_work, projected, grad_ao) if gradient else None)
             if submitted:
                 pos = ngrids_local
         panels = () if submitted else ni.block_loop(
@@ -1728,10 +1769,15 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             buf = cupy.empty(MIN_BLK_SIZE * nao)
             dm_mask_buf = cupy.empty(nao*nao)
         else:
-            mo_coeff_alpha = cupy.asarray(mo_coeff[0][:, mo_occ[0]>0], order='C')
-            mo_coeff_beta = cupy.asarray(mo_coeff[1][:, mo_occ[1]>0], order='C')
-            mo_coeff_alpha *= mo_occ[0, mo_occ[0]>0]**.5
-            mo_coeff_beta *= mo_occ[1, mo_occ[1]>0]**.5
+            if getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
+                from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+                mo_coeff_alpha = _occupied_factors(mo_coeff[0], mo_occ[0])
+                mo_coeff_beta = _occupied_factors(mo_coeff[1], mo_occ[1])
+            else:
+                mo_coeff_alpha = cupy.asarray(mo_coeff[0][:, mo_occ[0]>0], order='C')
+                mo_coeff_beta = cupy.asarray(mo_coeff[1][:, mo_occ[1]>0], order='C')
+                mo_coeff_alpha *= mo_occ[0, mo_occ[0]>0]**.5
+                mo_coeff_beta *= mo_occ[1, mo_occ[1]>0]**.5
             nocc_alpha = mo_coeff_alpha.shape[1]
             nocc_beta = mo_coeff_beta.shape[1]
             mo_buf = cupy.empty(nao*max(nocc_alpha, nocc_beta))
@@ -2592,8 +2638,8 @@ def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False):
     rows = getattr(libdpnp_helper, 'sycl_occupied_rows', None)
     if rows is None:
         return None
-    mask = occ > 0
-    c = cupy.ascontiguousarray(coeff[:, mask] * cupy.sqrt(occ[mask]))
+    from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+    c = _occupied_factors(coeff, occ)
     n, o = c.shape
     if not o or n*o >= 2**31 - 256:
         return None

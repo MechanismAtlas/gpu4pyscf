@@ -112,6 +112,15 @@ All four lower solutions still fail the energy tolerance. Only the
 tungsten case meets the force tolerance. Repeated convergence establishes
 neither a ground state nor the state used for a published calculation.
 
+An independent [CPU stability check](stability.py) on the 29-atom
+tungsten structure used PySCF 2.14.0 and Libxc 7.0.0. The atomic start
+converged in 44 cycles with ⟨S²⟩ below 10⁻⁹. The internal UKS stability
+test found an instability. Restarting along that direction converged
+in 32 cycles to an internally stable solution with ⟨S²⟩ of 0.47053.
+Its energy and forces agreed with all three lower FP64 GPU solutions
+within 0.000120 meV/atom and 0.0121 meV/Å. This verifies the lower
+solution across implementations. It still misses the published energy.
+
 ## Comparison across six panels
 
 The [first four panels](RESULTS.md#compatibility-of-the-two-sets-of-tolerances)

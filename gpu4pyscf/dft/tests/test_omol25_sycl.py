@@ -13,6 +13,30 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_sycl_occupied_factors(self):
+        from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+
+        rng = np.random.default_rng(723)
+        for weights in (np.r_[np.full(36, 2.), np.zeros(392)],
+                        np.array([1., 0., .25, 0., 1.5]), np.zeros(6),
+                        np.array([[1., 0., .5, 0.], [0., 0., 1., 1.]]),
+                        np.array([[[1., 0., 0.]], [[0., .75, 0.]]])):
+            rows = 428 if weights.size == 428 else 13
+            data = rng.normal(size=weights.shape[:-1] + (rows, 2*weights.shape[-1]))
+            coeff = cp.asarray(data)[..., ::2]
+            occ = cp.asarray(weights)
+            active = (weights > 0).reshape(-1, weights.shape[-1]).any(axis=0)
+            want = data[..., ::2][..., active] * np.sqrt(weights[..., None, active])
+            got = _occupied_factors(coeff, occ)
+            self.assertEqual(got.shape, want.shape)
+            if got.size:
+                self.assertTrue(got.flags.c_contiguous)
+                np.testing.assert_allclose(got.get(), want, rtol=2e-15, atol=0)
+            np.testing.assert_array_equal(coeff.get(), data[..., ::2])
+            np.testing.assert_array_equal(occ.get(), weights)
+        with self.assertRaises(ValueError):
+            _occupied_factors(cp.ones((2, 3)), cp.ones(2))
+
     def test_exchange_tail_requires_partial_build(self):
         from gpu4pyscf.dft._omol25_scf import CoarseExchange
 
@@ -812,6 +836,13 @@ class DeviceKernels(unittest.TestCase):
 
     def test_rks_panels(self):
         """Include a partial panel, both coordinate strides and signed weights."""
+        self._check_rks_panels(7, False)
+
+    def test_rks_panel_gradient(self):
+        """Use a partial orbital tile, packed action and the full matrix."""
+        self._check_rks_panels(19, True)
+
+    def _check_rks_panels(self, occ, gradient):
         from pyscf import gto
         from gpu4pyscf.dft import gen_grid
         if numint.num_devices != 1:
@@ -819,7 +850,7 @@ class DeviceKernels(unittest.TestCase):
         mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0', basis='def2-tzvpd', verbose=0)
         ni = numint.NumInt()
         rng = np.random.default_rng(945)
-        block, occ = 4096, 7
+        block = 4096
         count = block + 125
         xyz = rng.normal(size=(count, 3))
         weights = rng.uniform(-.1, .7, count) / count
@@ -837,9 +868,12 @@ class DeviceKernels(unittest.TestCase):
             rho = np.zeros(count)
             energy = np.zeros(count)
             matrix = np.zeros((n, n))
+            grad = np.zeros((n, 3))
             pos = 0
-            for vals, idx, wt, _ in ni.block_loop(opt._sorted_mol, grid, n, 1):
-                ao = vals.get()
+            order_ao = 2 if gradient else 1
+            for vals, idx, wt, _ in ni.block_loop(opt._sorted_mol, grid, n, order_ao):
+                values = vals.get()
+                ao = values[:4]
                 index = idx.get()
                 stop = pos + len(wt)
                 projected = coeff[index].T @ ao
@@ -856,6 +890,16 @@ class DeviceKernels(unittest.TestCase):
                 rho[pos:stop] = den.get()
                 energy[pos:stop] = exc.get()
                 w = wv.get()
+                if gradient:
+                    # Compare with a direct dense contraction in the
+                    # original, component-major AO layout.
+                    weighted = np.empty_like(projected)
+                    weighted[0] = 2 * w[0] * v + np.einsum('kog,kg->og', projected[1:], w[1:4])
+                    weighted[1:] = v[None] * w[1:4, None] + projected[1:] * w[4]
+                    back = coeff[index] @ weighted
+                    components = ([1, 4, 5, 6], [2, 5, 7, 8], [3, 6, 8, 9])
+                    for axis, ids in enumerate(components):
+                        grad[index, axis] += np.einsum('kng,kng->n', values[ids], back)
                 half = ao[0] @ np.einsum('kig,kg->ig', ao, w[:4]).T
                 for d in ao[1:]:
                     half += .5 * ((d * w[4]) @ d.T)
@@ -866,16 +910,29 @@ class DeviceKernels(unittest.TestCase):
                 out = cp.zeros((n, occ if occupied else n))
                 den, exc = cp.empty(count), cp.empty(count)
                 orbitals = cp.empty((4, occ, block))
-                action = cp.empty_like(orbitals) if occupied else None
+                width = 32 if gradient else occ
+                action = cp.empty((4, width, block)) if occupied else None
                 if occupied:
                     work = (None,) * 5
                 else:
                     hi = cp.empty(4 * n * block, dtype=np.uint16)
                     work = (hi, cp.empty_like(hi), cp.empty_like(hi), cp.empty_like(hi),
                             cp.empty((n, n), dtype=np.float32))
+                force = None
+                if gradient:
+                    first = action if occupied else cp.empty_like(orbitals)
+                    second = cp.empty((4, n, block))
+                    result = cp.zeros((n, 3))
+                    force = (first, second, result)
+                    for invalid in ((first, second[:3], result), (first, second, first)):
+                        self.assertFalse(numint._mgga_panels(
+                            opt, grid, block, device, out, den, exc, cp.empty_like(device),
+                            orbitals, cp.empty(5 * block), action, work, invalid))
                 self.assertTrue(numint._mgga_panels(
                     opt, grid, block, device, out, den, exc, cp.empty_like(device),
-                    orbitals, cp.empty(5 * block), action, work))
+                    orbitals, cp.empty(5 * block), action, work, force))
+                if gradient:
+                    np.testing.assert_allclose(result.get(), grad, atol=2.e-12, rtol=2.e-10)
                 np.testing.assert_allclose(den.get(), rho, atol=2.e-13, rtol=2.e-11)
                 np.testing.assert_allclose(exc.get(), energy, atol=2.e-13, rtol=2.e-11)
                 if occupied:
@@ -885,8 +942,10 @@ class DeviceKernels(unittest.TestCase):
                     scale = np.max(np.abs(matrix))
                     self.assertLess(np.max(np.abs(a + a.T - matrix)), 8.e-5 * scale)
             # Reject layouts incompatible with the native orbital gathers.
+            strided = cp.empty((n, 2 * occ))[:, ::2]
+            self.assertFalse(strided.flags.c_contiguous)
             self.assertFalse(numint._mgga_panels(
-                opt, grid, block, device[:, ::2], out, den, exc, cp.empty_like(device),
+                opt, grid, block, strided, out, den, exc, cp.empty_like(device),
                 orbitals, cp.empty(5 * block), action, work))
 
     def test_nlc_orbital_samples(self):
@@ -1365,6 +1424,46 @@ class DeviceKernels(unittest.TestCase):
                 for i in range(len(pairs) - 1):
                     ref = np.hstack([pieces(i, j).get() for j in range(len(bounds) - 1)])
                     np.testing.assert_allclose(full(i).get(), ref, rtol=2e-11, atol=1e-12)
+
+    def test_exchange_gradient_plan(self):
+        """Each admissible shell triple occurs once, including ragged tails."""
+        from gpu4pyscf.df._sparse_exchange import _supported
+        from gpu4pyscf.df.grad.rhf import _exchange_gradient_plan
+
+        if not _supported():
+            self.skipTest('PVC only')
+        groups = np.array([(i, j, 19 + i + j) for i in range(4) for j in range(i+1)]
+                          + [(2, 0, 0), (0, 0, 5)], dtype=np.int32)
+        widths = np.array([33, 65, 131, 17, 257, 1])
+        angular = np.array([0, 1, 2, 3, 4, 0])
+        offsets = np.r_[0, widths.cumsum()] + 27
+        keys = np.repeat(groups[:, 0] * 100 + groups[:, 1] * 10, groups[:, 2])
+        for nao in (600, 3600):
+            plan, device = _exchange_gradient_plan(nao, groups, angular, offsets)
+            jobs = device.get()
+            cover = np.zeros((len(keys), widths.sum()), dtype=np.int32)
+            cursor = 0
+            for g, (start, count, threads, segment) in enumerate(plan):
+                self.assertEqual(start, cursor)
+                self.assertGreater(count, 0)
+                cursor += count
+                for lo, hi, code, shift in jobs[start:cursor]:
+                    j = code & 65535
+                    self.assertTrue(0 <= lo < hi <= len(keys))
+                    self.assertTrue(0 <= shift < widths[j])
+                    self.assertTrue(np.all(keys[lo:hi] + angular[j] == code >> 16))
+                    if g == len(plan)-1:
+                        self.assertEqual(shift, 0)
+                    else:
+                        self.assertEqual(threads % 16, 0)
+                    end = min(shift + segment, widths[j]) if segment else widths[j]
+                    base = offsets[j] - offsets[0]
+                    cover[lo:hi, base+shift:base+end] += 1
+            self.assertEqual(cursor, len(jobs))
+            np.testing.assert_array_equal(cover, 1)
+        for bad in ((4, 0, 1), (0, 0, 2**28)):
+            self.assertIsNone(_exchange_gradient_plan(
+                600, np.array([bad], dtype=np.int32), angular, offsets))
 
     def test_mixed_rys_forces(self):
         """Compare striped direct derivatives to the general FP64 quadrature."""

@@ -340,6 +340,31 @@ def _exchange_gradient_stripes(nao, rys, dm_tol):
     return 1
 
 
+def _exchange_gradient_plan(nao, groups, angular, offsets):
+    """Partition packed shell pairs without changing auxiliary row strides."""
+    # Six direct launches plus the remaining general classes. Each row
+    # specifies the job offset, job count, threads and auxiliary tile size.
+    groups = np.ascontiguousarray(groups, dtype=np.int32)
+    if groups.ndim != 2 or groups.shape[1] != 3 or len(offsets) != len(angular) + 1:
+        return None
+    plan = np.empty((7, 4), dtype=np.int32)
+    aux = np.ascontiguousarray(np.column_stack((angular, np.diff(offsets))), dtype=np.int32)
+    if aux.shape != (len(angular), 2):
+        return None
+    ptr = ctypes.c_void_p
+    params = (int(nao), len(groups), ptr(groups.ctypes.data), len(aux),
+              ptr(aux.ctypes.data), ptr(plan.ctypes.data))
+    stream = ptr(cp.cuda.get_current_stream().ptr)
+    build = libvhf_rys.plan_ejk_int3c2e_ip1
+    count = build(*params, 0, None, stream)
+    if count <= 0:
+        return None
+    jobs = np.empty((count, 4), dtype=np.int32)
+    if build(*params, count, ptr(jobs.ctypes.data), stream) != count:
+        raise RuntimeError('Inconsistent exchange gradient block count')
+    return plan, cp.asarray(jobs)
+
+
 def _auxiliary_gram(dm_oo, alpha):
     """FP64 exchange contribution to the auxiliary metric derivative."""
     from gpu4pyscf.lib.cupy_helper import hermi_triu
@@ -882,10 +907,19 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             mkl_k = None
         stripes = _exchange_gradient_stripes(nao, rys, dm_tol)
         shape = (mol.natm, 3)
+        groups = None
         if stripes > 1:
-            kern = partial(libvhf_rys.sum_ejk_int3c2e_ip1_striped,
-                           ctypes.c_int(stripes), ctypes.c_double(dm_tol))
+            striped_args = (ctypes.c_int(stripes), ctypes.c_double(dm_tol))
+            kern = partial(libvhf_rys.sum_ejk_int3c2e_ip1_striped, *striped_args)
             shape = (stripes, mol.natm, 3)
+            if (lmax <= 3 and laux <= 4 and len(bas_ij_idx) < 2**31
+                    and hasattr(libvhf_rys, 'plan_ejk_int3c2e_ip1')
+                    and hasattr(libvhf_rys, 'sum_ejk_int3c2e_ip1_scheduled')):
+                # Same insertion order as aggregate_shl_pairs and ao_pair_loc.
+                ls = mol.uniq_l_ctr[:, 0].tolist()
+                groups = np.array([(ls[i], ls[j], len(pairs))
+                                   for (i, j), pairs in int3c2e_opt.bas_ij_cache.items()],
+                                  dtype=np.int32)
         ejk = cp.zeros(shape)
         ejk_aux = cp.zeros(shape)
         pair_addr_i32 = cp.asarray(pair_addresses, dtype=np.int32)
@@ -984,7 +1018,16 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                     dm_tensor1[:] += dm_tensor
                     cp.take(dm_tensor1.reshape(-1,dk), pair_addresses, axis=0,
                             out=compressed[:,k0:k1])
-            err = kern(
+            invoke = kern
+            if groups is not None:
+                schedule = _exchange_gradient_plan(
+                    nao, groups, uniq_l_ctr_aux[kbatch:kend, 0], ksh_offsets_cpu[kbatch:kend+1])
+                if schedule is not None:
+                    plan, jobs = schedule
+                    invoke = partial(libvhf_rys.sum_ejk_int3c2e_ip1_scheduled,
+                                     ctypes.c_void_p(plan.ctypes.data),
+                                     ctypes.c_void_p(jobs.data.ptr), *striped_args)
+            err = invoke(
                 ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
                 ctypes.cast(ejk_aux.data.ptr, ctypes.c_void_p),
                 ctypes.cast(compressed.data.ptr, ctypes.c_void_p),

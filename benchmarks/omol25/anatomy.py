@@ -150,6 +150,7 @@ class Profile(ExitStack):
             (dfgrad.libvhf_rys, 'sum_ejk_int3c2e_ip1', 'grad.rys.general'),
             (dfgrad.libvhf_rys, 'sum_ejk_int3c2e_ip1_with_tol', 'grad.rys.exchange'),
             (dfgrad.libvhf_rys, 'sum_ejk_int3c2e_ip1_striped', 'grad.rys.striped'),
+            (dfgrad.libvhf_rys, 'sum_ejk_int3c2e_ip1_scheduled', 'grad.rys.scheduled'),
         )
         for target, name, label in sites:
             self.time_call(target, name, label)

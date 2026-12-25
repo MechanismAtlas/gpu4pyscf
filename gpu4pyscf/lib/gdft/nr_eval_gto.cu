@@ -108,7 +108,6 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
         // the product rule. Preserve libcint's normalization and order.
         // The occupied-action path concatenates the four value/gradient
         // planes for one orbital before moving to the next orbital.
-        static_assert(!packed || !hessian);
         size_t row = packed ? 4 * ng : ng;
         auto dst = block.data + size_t(block.ao_loc[shell]) * row + g;
         size_t stride = packed ? ng : size_t(block.nao) * ng;
@@ -123,12 +122,16 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
             ptr[3 * stride] = amp * dz + grad * z;
             if constexpr (hessian) {
                 double u = slope * factor, v = curvature * factor * p;
-                ptr[4 * stride] = amp * dxx + u * (2*x*dx+p) + v * xx;
-                ptr[5 * stride] = amp * dxy + u * (x*dy+y*dx) + v * x*y;
-                ptr[6 * stride] = amp * dxz + u * (x*dz+z*dx) + v * x*z;
-                ptr[7 * stride] = amp * dyy + u * (2*y*dy+p) + v * yy;
-                ptr[8 * stride] = amp * dyz + u * (y*dz+z*dy) + v * y*z;
-                ptr[9 * stride] = amp * dzz + u * (2*z*dz+p) + v * zz;
+                // Keep the first four packed columns together for DGEMM.
+                // Store Hessians in six additional component-major planes.
+                size_t plane = size_t(block.nao) * ng;
+                auto h = block.data + 4 * plane + size_t(block.ao_loc[shell] + k) * ng + g;
+                h[0] = amp * dxx + u * (2*x*dx+p) + v * xx;
+                h[1 * plane] = amp * dxy + u * (x*dy+y*dx) + v * x*y;
+                h[2 * plane] = amp * dxz + u * (x*dz+z*dx) + v * x*z;
+                h[3 * plane] = amp * dyy + u * (2*y*dy+p) + v * yy;
+                h[4 * plane] = amp * dyz + u * (y*dz+z*dy) + v * y*z;
+                h[5 * plane] = amp * dzz + u * (2*z*dz+p) + v * zz;
             }
         };
         if (l == 0) {

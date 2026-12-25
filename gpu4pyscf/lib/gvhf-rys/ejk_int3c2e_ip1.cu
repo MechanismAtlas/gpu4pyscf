@@ -39,7 +39,7 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
                             int *shl_pair_offsets, uint32_t *bas_ij_idx,
                             int *ksh_offsets, int *gout_stride_lookup,
                             int *ao_pair_loc, int aux_offset, int naux,
-                            double dm_tol, bool direct)
+                            double dm_tol, bool direct, bool planned)
 {
     setup_context();
     DECLARE_SHARED(int, shl_pair0);
@@ -71,6 +71,14 @@ void sum_ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
     int *bas = envs.bas;
     double *env = envs.env;
     if (thread_id == 0) {
+#ifdef USE_SYCL
+        if (planned) {
+            // Only the unhandled classes reach this kernel. Each job
+            // spans one complete auxiliary group and one shell pair.
+            sp_block_id = 4 * blockIdx_x;
+            ksh_block_id = shl_pair_offsets[sp_block_id+2] & 65535;
+        }
+#endif
         shl_pair0 = shl_pair_offsets[sp_block_id];
         shl_pair1 = shl_pair_offsets[sp_block_id+1];
         uint32_t bas_ij0 = bas_ij_idx[shl_pair0];
@@ -790,10 +798,26 @@ void ejk_int3c2e_ip1_kernel(double *ejk, double *ejk_aux,
 }
 
 extern "C" {
+#ifdef USE_SYCL
+// Size the job array first (jobs == NULL), then populate the caller's
+// host workspace. Zero selects the rectangular kernel on any unsupported
+// input, or if the schedule would need excessive device storage.
+int plan_ejk_int3c2e_ip1(int nao, int np, const int *pairs, int nk, const int *aux,
+                        int *plan, int capacity, int *jobs, cudaStream_t stream)
+{
+    if (!stream.get_device().ext_oneapi_architecture_is(
+            sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc)) {
+        return 0;
+    }
+    return direct_ip1::make_plan(nao, np, pairs, nk, aux, plan, capacity, jobs);
+}
+#endif
+
 // For exchange energy (density_auxvec==NULL), n_dm must be 1.
 // Each output has shape [stripes, natm, 3]. General kernels accumulate
 // into stripe zero. The caller reduces stripes after the final batch.
-int sum_ejk_int3c2e_ip1_striped(int stripes, double dm_tol, double *ejk, double *ejk_aux,
+int sum_ejk_int3c2e_ip1_scheduled(const int *plan, int *jobs,
+                    int stripes, double dm_tol, double *ejk, double *ejk_aux,
                     double *dm, double *density_auxvec, int n_dm,
                     RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
                     int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
@@ -804,7 +828,7 @@ int sum_ejk_int3c2e_ip1_striped(int stripes, double dm_tol, double *ejk, double 
     if (stripes < 1 || (stripes & (stripes - 1))) {
         return 1;
     }
-    bool direct = false;
+    bool direct = false, planned = false;
 #ifdef USE_SYCL
     // Keep the original entry point and ordinary Coulomb work on the
     // general kernel. The caller chooses stripes based on the problem size.
@@ -825,14 +849,26 @@ int sum_ejk_int3c2e_ip1_striped(int stripes, double dm_tol, double *ejk, double 
         direct_ip1::Work w = {ejk, ejk_aux, dm, bas_ij_idx, shl_pair_offsets,
                               ksh_offsets, ao_pair_loc, aux_offset, naux, dm_tol,
                               stripes - 1, 3 * natm};
-        // Compact contractions benefit from processing twice as many shell
-        // pairs in a workgroup. Keep the same auxiliary lanes and atomics.
-        int threads = 256;
-        if (nao <= 1600 && stream.get_device().ext_oneapi_architecture_is(
-                               sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc)) {
-            threads = 512;
+        if (plan && jobs) {
+            direct_ip1::Kernels::launch_plan(*envs, *rys, w, plan, jobs, stream);
+            const int *rest = plan + 4 * direct_ip1::Kernels::group_count;
+            nbatches_shl_pair = rest[1];
+            if (!nbatches_shl_pair)
+                return cudaGetLastError() != cudaSuccess;
+            nbatches_ksh = 1;
+            shl_pair_offsets = jobs + 4 * rest[0];
+            planned = true;
+            direct = false; // Host dispatch has removed all specialized classes.
+        } else {
+            // Compact contractions benefit from processing twice as many shell
+            // pairs in a workgroup. Keep the same auxiliary lanes and atomics.
+            int threads = 256;
+            if (nao <= 1600 && stream.get_device().ext_oneapi_architecture_is(
+                                   sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc)) {
+                threads = 512;
+            }
+            direct_ip1::Kernels::launch(*envs, *rys, w, nbatches_shl_pair, nbatches_ksh, threads, stream);
         }
-        direct_ip1::Kernels::launch(*envs, *rys, w, nbatches_shl_pair, nbatches_ksh, threads, stream);
     }
 #endif
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
@@ -841,13 +877,27 @@ int sum_ejk_int3c2e_ip1_striped(int stripes, double dm_tol, double *ejk, double 
     LAUNCH_KERNEL( sum_ejk_int3c2e_ip1_kernel, blocks, threads, shm_size, stream,
         ejk, ejk_aux, dm, density_auxvec, n_dm, *envs, *rys,
         shl_pair_offsets, bas_ij_idx, ksh_offsets, gout_stride_lookup,
-        ao_pair_loc, aux_offset, naux, dm_tol, direct);
+        ao_pair_loc, aux_offset, naux, dm_tol, direct, planned);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in ejk_int3c2e_ip1: %s\n", cudaGetErrorString(err));
         return 1;
     }
     return 0;
+}
+
+int sum_ejk_int3c2e_ip1_striped(int stripes, double dm_tol, double *ejk, double *ejk_aux,
+                    double *dm, double *density_auxvec, int n_dm,
+                    RysIntEnvVars *envs, const RysDesc *rys, int shm_size, int nbatches_shl_pair,
+                    int nbatches_ksh, int *shl_pair_offsets, uint32_t *bas_ij_idx,
+                    int *ksh_offsets, int *gout_stride_lookup,
+                    int *ao_pair_loc, int aux_offset,
+                    int nao, int npairs, int naux, int natm, cudaStream_t stream)
+{
+    return sum_ejk_int3c2e_ip1_scheduled(NULL, NULL, stripes, dm_tol, ejk, ejk_aux, dm,
+            density_auxvec, n_dm, envs, rys, shm_size, nbatches_shl_pair, nbatches_ksh,
+            shl_pair_offsets, bas_ij_idx, ksh_offsets, gout_stride_lookup, ao_pair_loc,
+            aux_offset, nao, npairs, naux, natm, stream);
 }
 
 int sum_ejk_int3c2e_ip1_with_tol(double dm_tol, double *ejk, double *ejk_aux,

@@ -56,6 +56,32 @@ libdpnp_helper = load_library('libcupy_helper')
 # Upstream modules import the library handle under its cupy_helper name.
 libcupy_helper = libdpnp_helper
 
+def _occupied_factors(coeff, occ):
+    """Weight occupied columns by sqrt(occupation) on the current SYCL tile.
+
+    Use one index set for both operands. Two device boolean selections can
+    report different lengths under load, even for the same mask. Only the
+    small occupation vector crosses to the host. Batched factors use the
+    union of occupied columns, with zero weights for absent orbitals.
+    """
+    values = cupy.asnumpy(occ) if isinstance(occ, dpnp.ndarray) else np.asarray(occ)
+    if (values.ndim < 1 or coeff.ndim != values.ndim + 1
+            or coeff.shape[:-2] != values.shape[:-1] or coeff.shape[-1] != values.shape[-1]):
+        raise ValueError('Incompatible orbital and occupation shapes')
+    active = (values > 0).any(axis=tuple(range(values.ndim - 1)))
+    idx = np.flatnonzero(active)
+    if not idx.size:
+        return cupy.empty(coeff.shape[:-1] + (0,), dtype=coeff.dtype)
+    if idx[-1] + 1 == idx.size:
+        selected = coeff[..., :idx.size]
+        weights = values[..., :idx.size]
+    else:
+        selected = cupy.take(coeff, cupy.asarray(idx), axis=coeff.ndim-1)
+        weights = values[..., idx]
+    scale = cupy.sqrt(cupy.asarray(weights))
+    return cupy.ascontiguousarray(selected * scale[..., None, :])
+
+
 def pin_memory(array):
     mem = dpctl.memory.MemoryUSMHost(array.nbytes)
     ret = np.frombuffer(mem, array.dtype, array.size).reshape(array.shape)

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "wb97mv_rks.cuh"
+#ifdef GPU4PYSCF_PVC_RKS
+#include "rks_project.cuh"
+#endif
 
 // Restricted single-tile MGGA integration. All memory remains owned by the
 // caller. Panel boundaries and the order of AO accumulation match block_loop.
@@ -33,6 +36,54 @@ extern "C" int mgga_bf16_pair(uint16_t *, uint16_t *, uint16_t *, uint16_t *,
 extern "C" int sycl_wb97mv(double *, double *, double *, const double *, const double *, int,
                             cudaStream_t);
 
+// The original interface supplies only the panel buffers. The extended
+// interface also reports their capacities and optional force workspaces.
+struct Projection {
+    double *weighted, *projected, *gradient;
+    size_t orbital_size, weight_size;
+};
+
+static_assert(sizeof(Projection) == 5 * sizeof(void *));
+
+// Contract the projected weights with the first and second AO derivatives.
+// Value and first derivatives can be interleaved by orbital. Hessians are
+// always six contiguous planes (xx, xy, xz, yy, yz, zz). Only one work
+// group writes each AO within a panel. Panels run on the in-order queue.
+template<bool packed>
+static void add_gradient(sycl::queue &q, const Work &w, const Panel &p, const Projection &f)
+{
+    constexpr int threads = 512;
+    int n = p.rows, g = p.points;
+    size_t plane = size_t(n) * g;
+    size_t row = packed ? 4 * g : g;
+    size_t step = packed ? g : plane;
+    q.parallel_for(sycl::nd_range<1>(size_t(n) * threads, threads),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int i = it.get_group_linear_id(), lane = it.get_local_linear_id();
+            auto deriv = w.ao + i * row;
+            auto hess = w.ao + 4 * plane + size_t(i) * g;
+            auto weight = f.projected + i * row;
+            double x = 0., y = 0., z = 0.;
+            for (int t = lane; t < g; t += threads) {
+                auto a = deriv + t, h = hess + t;
+                double v = weight[t], vx = weight[t + step];
+                double vy = weight[t + 2 * step], vz = weight[t + 3 * step];
+                double xy = h[plane], xz = h[2 * plane], yz = h[4 * plane];
+                x += a[step] * v + h[0] * vx + xy * vy + xz * vz;
+                y += a[2 * step] * v + xy * vx + h[3 * plane] * vy + yz * vz;
+                z += a[3 * step] * v + xz * vx + yz * vy + h[5 * plane] * vz;
+            }
+            x = sycl::reduce_over_group(it.get_group(), x, sycl::plus<double>());
+            y = sycl::reduce_over_group(it.get_group(), y, sycl::plus<double>());
+            z = sycl::reduce_over_group(it.get_group(), z, sycl::plus<double>());
+            if (lane == 0) {
+                auto dst = f.gradient + size_t(3) * p.idx[i];
+                dst[0] += x;
+                dst[1] += y;
+                dst[2] += z;
+            }
+        });
+}
 
 // Use the same FP64 reduction tree as GDFTcontract_rho_mgga. For the
 // occupied action the four derivative planes form a single large DGEMM.
@@ -109,20 +160,23 @@ static void density(sycl::queue &q, const Work &w, int ng, int nocc, int offset)
     });
 }
 
-static void occupied_weights(sycl::queue &q, const Work &w, int ng, int nocc)
+template<bool packed>
+static void occupied_weights(sycl::queue &q, const Work &w, int ng, int nocc, double *out)
 {
     q.parallel_for(sycl::range<1>(size_t(ng) * nocc), [=](sycl::id<1> id) {
-        int i = id[0], g = i % ng, base = (i / ng) * (4 * ng) + g;
+        int i = id[0], g = i % ng;
+        int base = packed ? (i / ng) * (4 * ng) + g : i;
+        int step = packed ? ng : nocc * ng;
         double value = w.orbitals[base];
         double sum = 2. * value * w.wv[g];
 #pragma unroll
         for (int k = 1; k < 4; ++k) {
             double v = w.wv[k * ng + g];
-            double d = w.orbitals[base + k * ng];
+            double d = w.orbitals[base + k * step];
             sum += v * d;
-            w.action[base + k * ng] = value * v + d * w.wv[4 * ng + g];
+            out[base + k * step] = value * v + d * w.wv[4 * ng + g];
         }
-        w.action[base] = sum;
+        out[base] = sum;
     });
 }
 
@@ -155,7 +209,8 @@ static int potential(sycl::queue &queue, const Work &w, const Panel &panel, int 
 template<bool action>
 static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *bas,
                      const int *global, int runs, int nao, int occ, int count,
-                     const Panel *panels, const Work &w, int grid_step, int axis_step)
+                     const Panel *panels, const Work &w, int grid_step, int axis_step,
+                     const Projection &f)
 {
     int pos = 0;
     for (int i = 0; i < count; ++i) {
@@ -170,8 +225,8 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
         data.bas_indices = p.shell;
         data.nao = n;
         data.data = w.ao;
-        if (!spherical_ao<false, action>(queue, data, env, global, p.offsets, runs, bas,
-                                         grid_step, axis_step))
+        auto eval = f.gradient ? spherical_ao<true, action> : spherical_ao<false, action>;
+        if (!eval(queue, data, env, global, p.offsets, runs, bas, grid_step, axis_step))
             return 1;
         if (sycl_occupied_rows(w.coeff_block, w.coeff, p.idx, n, occ, 0, queue))
             return 1;
@@ -181,15 +236,35 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
                          occ, 0., w.orbitals + size_t(k) * g * occ, ld);
         }
         density<action>(queue, w, g, occ, pos);
-        if constexpr (action) {
-            occupied_weights(queue, w, g, occ);
-            onemkl_dgemm(1, 0, occ, n, ld, 1., w.action, ld, w.ao, ld, 0., w.coeff_block, occ);
-            if (sycl_occupied_rows(w.potential, w.coeff_block, p.idx, n, occ, 1, queue))
-                return 1;
-        } else {
+        if constexpr (!action) {
             if (sycl_wb97mv(w.wv, w.energy + pos, w.density + pos, w.rho, w.weights + pos,
-                            g, queue) || potential(queue, w, p, nao))
+                            g, queue))
                 return 1;
+        }
+        if (f.gradient) {
+            occupied_weights<action>(queue, w, g, occ, f.weighted);
+            for (int k = 0; k < (action ? 1 : 4); ++k) {
+                onemkl_dgemm(0, 0, ld, n, occ, 1., f.weighted + size_t(k) * g * occ, ld,
+                             w.coeff_block, occ, 0., f.projected + size_t(k) * g * n, ld);
+            }
+            add_gradient<action>(queue, w, p, f);
+        }
+        if constexpr (action) {
+            bool done = false;
+#ifdef GPU4PYSCF_PVC_RKS
+            done = pvc::try_project(queue, w.ao, w.orbitals, w.action, w.wv, w.potential,
+                                    p.idx, n, occ, g, f.orbital_size, f.weight_size);
+#endif
+            if (!done) {
+                if (!f.gradient)
+                    occupied_weights<true>(queue, w, g, occ, w.action);
+                auto weights = f.gradient ? f.weighted : w.action;
+                onemkl_dgemm(1, 0, occ, n, ld, 1., weights, ld, w.ao, ld, 0., w.coeff_block, occ);
+                if (sycl_occupied_rows(w.potential, w.coeff_block, p.idx, n, occ, 1, queue))
+                    return 1;
+            }
+        } else if (potential(queue, w, p, nao)) {
+            return 1;
         }
         pos += g;
     }
@@ -197,20 +272,32 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
 }
 } // namespace rks_grid
 
-extern "C" int GDFT_rks_panels(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
+extern "C" int GDFT_rks_integrate(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
                                const int *global, int runs, int nao, int occ, int count,
                                const rks_grid::Panel *panels, const rks_grid::Work *work,
-                               int grid_step, int axis_step)
+                               int grid_step, int axis_step, const rks_grid::Projection *extra)
 {
     if (!queue.is_in_order() || runs < 1 || runs > SphericalRuns::capacity ||
         occ < 1 || count < 1 || grid_step <= 0 || axis_step <= 0)
         return 1;
     try {
+        if (!extra || (extra->gradient && (!extra->weighted || !extra->projected)))
+            return 1;
         auto run = work->action ? rks_grid::integrate<true> : rks_grid::integrate<false>;
         return run(queue, *env, bas, global, runs, nao, occ, count, panels, *work,
-                   grid_step, axis_step);
+                   grid_step, axis_step, *extra);
     } catch (const std::exception &e) {
-        fprintf(stderr, "SYCL error in GDFT_rks_panels: %s\n", e.what());
+        fprintf(stderr, "SYCL error in GDFT_rks_integrate: %s\n", e.what());
         return 1;
     }
+}
+
+extern "C" int GDFT_rks_panels(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
+                               const int *global, int runs, int nao, int occ, int count,
+                               const rks_grid::Panel *panels, const rks_grid::Work *work,
+                               int grid_step, int axis_step)
+{
+    const rks_grid::Projection extra{};
+    return GDFT_rks_integrate(queue, env, bas, global, runs, nao, occ, count, panels, work,
+                              grid_step, axis_step, &extra);
 }

@@ -1567,10 +1567,13 @@ def factorize_dm(dm, hermi=0):
             mo_coeff = cp.asarray(dm.mo_coeff)
             mo_occ = cp.asarray(dm.mo_occ)
             assert mo_coeff.ndim == mo_occ.ndim + 1
+            nocc = getattr(dm, '_closed_shell', None)
+            if mo_coeff.ndim == 2 and nocc is not None:
+                return cp.ascontiguousarray(mo_coeff[:, :nocc] * numpy.sqrt(2.)), None
+            if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+                from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+                return _occupied_factors(mo_coeff, mo_occ), None
             if mo_coeff.ndim == 2:
-                nocc = getattr(dm, '_closed_shell', None)
-                if nocc is not None:
-                    return cp.ascontiguousarray(mo_coeff[:, :nocc] * numpy.sqrt(2.)), None
                 mask = mo_occ > 0
                 dm_factor = mo_coeff[:,mask]
                 dm_factor *= cp.sqrt(mo_occ[mask])

@@ -138,6 +138,7 @@ struct Work {
     int offset, count;
     double tol;
     int stripe_mask, pitch;
+    int segment = 0;
     template <int LI, int LJ, int LK>
     __device__ inline void apply(const RysIntEnvVars &envs, const RysDesc &rys, int lo, int hi,
                                  int start, int end) const;
@@ -159,6 +160,9 @@ __device__ inline void Work::apply(const RysIntEnvVars &envs, const RysDesc &rys
     const int *bas = envs.bas;
     const double *env = envs.env;
     const int nksh = end - start;
+    // Splitting a workgroup never changes the packed Cartesian row pitch.
+    const int shift = segment ? pairs[4 * blockIdx_x + 3] : 0;
+    const int stop = segment ? min(nksh, shift + segment) : nksh;
     const int ao0 = envs.ao_loc[start] - envs.ao_loc[nbas] - offset;
     for (int p = lo + threadIdx_x / lanes; p < hi; p += step) {
         int ij = indices[p], ish = ij / nbas, jsh = ij - nbas * ish;
@@ -173,7 +177,7 @@ __device__ inline void Work::apply(const RysIntEnvVars &envs, const RysDesc &rys
         Grad sum = {};
         bool used = false;
         const int first = threadIdx_x % lanes;
-        for (int k = first; k < nksh; k += lanes) {
+        for (int k = first + shift; k < stop; k += lanes) {
             double dm[nf], max_abs = 0.;
 #pragma unroll
             for (int n = 0; n < nf; ++n) {
@@ -235,4 +239,75 @@ using Kernels = direct_rys::Dispatch<
     direct_rys::Classes<Work, 114, 212, 221, 303, 304, 330>,
     direct_rys::Classes<Work, 213, 222, 312, 321>, direct_rys::Classes<Work, 214, 313, 331>,
     direct_rys::Classes<Work, 223, 322>>;
+
+// Each column of blocks covers one contiguous (li, lj) contraction group
+// and one auxiliary shell group. The last launch handles the classes
+// without a specialized contraction. Keep its auxiliary rows intact.
+struct Tile {
+    int threads, shells;
+};
+
+inline int make_plan(int nao, int np, const int *pairs, int nk, const int *aux, int *plan,
+                     int capacity, int *jobs) {
+    constexpr int groups = Kernels::group_count;
+    constexpr int limit = 1 << 21; // At most 32 MiB of device scratch.
+    static_assert(groups == 6, "Specify a tile for each exchange gradient kernel");
+    // Smaller workgroups spread the register-heavy classes across more
+    // Xe cores. Large, low-angular-momentum groups amortize longer rows.
+    const bool large = nao > 1600;
+    const Tile tiles[] = {
+        {64, 128}, {64, large ? 64 : 16}, {64, 16}, {large ? 256 : 64, 16}, {64, 16}, {64, 16},
+        {0, 0}};
+    if (np <= 0 || nk <= 0 || nk > 65535) {
+        return 0;
+    }
+    int total = 0;
+    for (int g = 0; g <= groups; ++g) {
+        Tile t = tiles[g];
+        int pairs_per_job = t.threads ? t.threads / 16 : 1;
+        int first = total, lo = 0;
+        for (int i = 0; i < np; ++i) {
+            int li = pairs[3 * i], lj = pairs[3 * i + 1], count = pairs[3 * i + 2];
+            if (li < 0 || li > 3 || lj < 0 || lj > li || count < 0 || count > (1 << 29) - lo) {
+                return 0;
+            }
+            int hi = lo + count;
+            for (int j = 0; j < nk; ++j) {
+                int lk = aux[2 * j], width = aux[2 * j + 1];
+                if (lk < 0 || lk > 4 || width <= 0 || width > (1 << 29)) {
+                    return 0;
+                }
+                int key = 100 * li + 10 * lj + lk;
+                if (Kernels::group_index(key) != g) {
+                    continue;
+                }
+                int step = t.shells ? t.shells : width;
+                int rows = (count + pairs_per_job - 1) / pairs_per_job;
+                int cols = (width + step - 1) / step;
+                if (int64_t(total) + int64_t(rows) * cols > (jobs ? capacity : limit)) {
+                    return 0;
+                }
+                if (!jobs) {
+                    total += rows * cols;
+                    continue;
+                }
+                for (int p = lo; p < hi; p += pairs_per_job) {
+                    for (int k = 0; k < width; k += step) {
+                        int *job = jobs + 4 * total++;
+                        job[0] = p;
+                        job[1] = p + pairs_per_job < hi ? p + pairs_per_job : hi;
+                        job[2] = (key << 16) | j;
+                        job[3] = k;
+                    }
+                }
+            }
+            lo = hi;
+        }
+        plan[4 * g] = first;
+        plan[4 * g + 1] = total - first;
+        plan[4 * g + 2] = t.threads;
+        plan[4 * g + 3] = t.shells;
+    }
+    return total;
+}
 } // namespace direct_ip1

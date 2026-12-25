@@ -228,7 +228,14 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         nao = mol.nao
         opt = ni.gdftopt
         _sorted_mol = opt._sorted_mol
-        nocc = int(cupy.count_nonzero(mo_occ>0))
+        projected = (xctype in ('GGA', 'MGGA')
+                     and getattr(cupy, '__gpu4pyscf_cupy_facade__', False))
+        if projected:
+            from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+            cpos_d = _occupied_factors(mo_coeff, mo_occ)
+            nocc = cpos_d.shape[1]
+        else:
+            nocc = int(cupy.count_nonzero(mo_occ>0))
 
         ngrids_glob = grids.coords.shape[0]
         grid_start, grid_end = numint.gen_grid_range(ngrids_glob, device_id)
@@ -253,12 +260,10 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 vtmp = _d1_dot_(ao_mask[1:4], aow.T, out=vtmp_buf)
                 dm_mask = take_last2d(dm, idx, out=dm_mask_buf)
                 exc1_ao[idx] += cupy.einsum('nij,ij->ni', vtmp, dm_mask).T
-        elif xctype in ('GGA', 'MGGA') and getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
+        elif projected:
             # Exact low-rank MO-factored XC gradient on 1 tile: O(nao_sub * nocc * ng)
             # via direct oneMKL DGEMMs (~5x fewer FLOPs than O(nao_sub^2 * ng)).
             ao_deriv = 2
-            _occ_m = mo_occ > 0
-            cpos_d = cupy.ascontiguousarray(mo_coeff[:, _occ_m] * cupy.sqrt(mo_occ[_occ_m]))
             cpos_buf = cupy.empty((nao, nocc), dtype=numpy.float64)
             c_mo_buf = cupy.empty((4, nocc, block_size), dtype=numpy.float64)
             w_mo_buf = cupy.empty((4, nocc, block_size), dtype=numpy.float64)
@@ -643,9 +648,8 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                and getattr(cupy, '__gpu4pyscf_cupy_facade__', False)
                and isinstance(xc_code, str) and xc_code.lower() == 'wb97m-v')
     if combine:
-        select = mo_occ.reshape(-1) > 0
-        mo_coeff = cupy.concatenate((mo_coeff_0, mo_coeff_1), axis=1)[:, select]
-        mo_occ = mo_occ.reshape(-1)[select]
+        mo_coeff = cupy.concatenate((mo_coeff_0, mo_coeff_1), axis=1)
+        mo_occ = mo_occ.reshape(-1)
         nset = 1
 
     nlc_coefs = ni.nlc_coeff(xc_code)
@@ -756,8 +760,8 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             grids._weights_host_ref = grids.weights
         vv_vxc_h = vv_vxc.get() if num_devices > 1 else None
         if ready is None:
-            _occ_m0 = mo_occ > 0
-            cpos_0 = cupy.ascontiguousarray(mo_coeff[:, _occ_m0] * cupy.sqrt(mo_occ[_occ_m0]))
+            from gpu4pyscf.lib.dpnp_helper import _occupied_factors
+            cpos_0 = _occupied_factors(mo_coeff, mo_occ)
         else:
             cpos_0 = ready
         nocc_nlc = int(cpos_0.shape[1])

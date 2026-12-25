@@ -94,6 +94,7 @@ set_target_properties(gdft PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR})
 gpu4pyscf_configure_gpu_target(gdft)
 if (USE_SYCL AND SYCL_ARCHITECTURES STREQUAL "pvc")
+  target_compile_definitions(gdft PRIVATE GPU4PYSCF_PVC_RKS=1)
   # Intel PVC XVEs are natively SIMD16; SYCL gdft kernels have no warp-32
   # shuffle dependencies (vv10_emulated.cu is CUDA-only).
   target_compile_options(gdft PRIVATE

@@ -247,22 +247,63 @@ template <class T, int... Keys> struct Classes {
 template <class Group>
 __global__ static void direct_kernel(RysIntEnvVars envs, RysDesc rys, typename Group::Work w) {
     setup_context();
-    int x = gridDim_x - blockIdx_x - 1, y = gridDim_y - blockIdx_y - 1;
-    int p0 = w.pairs[x], p1 = w.pairs[x + 1];
-    int k0 = w.ksh[y], k1 = w.ksh[y + 1];
-    if (p0 >= p1 || k0 >= k1) {
-        return;
+    int key, p0, p1, k0, k1;
+    if (w.segment) {
+        // Classified on the host. The original auxiliary bounds determine
+        // the Cartesian row pitch even when this block uses just a slice.
+        const int *job = w.pairs + 4 * blockIdx_x;
+        int j = job[2] & 65535;
+        key = job[2] >> 16;
+        p0 = job[0];
+        p1 = job[1];
+        k0 = w.ksh[j];
+        k1 = w.ksh[j + 1];
+    } else {
+        int x = gridDim_x - blockIdx_x - 1, y = gridDim_y - blockIdx_y - 1;
+        p0 = w.pairs[x];
+        p1 = w.pairs[x + 1];
+        k0 = w.ksh[y];
+        k1 = w.ksh[y + 1];
+        if (p0 >= p1 || k0 >= k1) {
+            return;
+        }
+        int ij = w.indices[p0];
+        int li = envs.bas[(ij / envs.nbas) * BAS_SLOTS + ANG_OF];
+        int lj = envs.bas[(ij % envs.nbas) * BAS_SLOTS + ANG_OF];
+        int lk = envs.bas[k0 * BAS_SLOTS + ANG_OF];
+        if (lk >= 10 || lj >= 10) {
+            return;
+        }
+        key = li * 100 + lj * 10 + lk;
     }
-    int ij = w.indices[p0];
-    int li = envs.bas[(ij / envs.nbas) * BAS_SLOTS + ANG_OF];
-    int lj = envs.bas[(ij % envs.nbas) * BAS_SLOTS + ANG_OF];
-    int lk = envs.bas[k0 * BAS_SLOTS + ANG_OF];
-    if (lk < 10 && lj < 10) {
-        Group::dispatch(li * 100 + lj * 10 + lk, envs, rys, w, p0, p1, k0, k1);
-    }
+    Group::dispatch(key, envs, rys, w, p0, p1, k0, k1);
 }
 
 template <class... Groups> struct Dispatch {
+    static constexpr int group_count = sizeof...(Groups);
+    static int group_index(int key) {
+        bool matches[] = {Groups::contains(key)...};
+        for (int i = 0; i < group_count; ++i) {
+            if (matches[i])
+                return i;
+        }
+        return group_count;
+    }
+    template <class Work>
+    static void launch_plan(RysIntEnvVars &envs, const RysDesc &rys, Work w, const int *plan,
+                            const int *jobs, cudaStream_t stream) {
+        // One launch per register footprint. The fold consumes the same
+        // class order used by group_index on the host.
+        auto next = [&](auto group) {
+            if (plan[1]) {
+                w.pairs = jobs + 4 * plan[0];
+                w.segment = plan[3];
+                launch_one<decltype(group)>(envs, rys, w, plan[1], 1, plan[2], stream);
+            }
+            plan += 4;
+        };
+        (next(Groups{}), ...);
+    }
     __device__ static bool handles(int li, int lj, int lk) {
         int key = 100 * li + 10 * lj + lk;
         return lk < 10 && lj < 10 && (Groups::contains(key) || ...);

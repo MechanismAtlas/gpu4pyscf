@@ -262,9 +262,9 @@ def _occupied_gradient(ni, mol, grids, xc_code, dms, *, moving=False):
     occ = cupy.asarray(dms.mo_occ)
     coeff = opt.sort_orbitals(cupy.asarray(dms.mo_coeff), axis=[1])
     channels = []
+    from gpu4pyscf.lib.dpnp_helper import _occupied_factors
     for s in (0, 1):
-        positive = occ[s] > 0
-        c = cupy.ascontiguousarray(coeff[s][:, positive] * cupy.sqrt(occ[s][positive]))
+        c = _occupied_factors(coeff[s], occ[s])
         k = c.shape[1]
         if not k or c.dtype != cupy.float64:
             return
