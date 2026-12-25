@@ -167,6 +167,69 @@ Resolving the instability still leaves this record outside both
 published-label limits. These additional starts do not replace any
 predictions in the panel scores.
 
+## Relaxing the density changes the force comparison
+
+We followed the frozen-density test on the same 16 inputs with a
+self-consistent CPU calculation. We used def2-universal-jfit for J
+and direct full-range and long-range exchange. This changes the
+specified fit and does not implement COSX. It is a diagnostic only.
+The orbital basis, functional, charge, multiplicity, ECPs and grid
+levels stayed the same. Each row reports agreement with the stored
+labels using the ASE 2014 unit conversion.
+
+| Self-consistent calculation | Energy passes | Joint passes, fixed grid | Joint passes, grid response | Median absolute energy difference, meV/atom | Median peak force difference with grid response, meV/Å |
+|---|---:|---:|---:|---:|---:|
+| Required JK fit, after independent state checks | 0/16 | 0/16 | 0/16 | 0.42086 | 4.994 |
+| J fit and direct K, first attempt | 15/16 | 12/16 | 13/16 | 0.01653 | 2.135 |
+| J fit and direct K, after one additional start | 16/16 | 13/16 | 14/16 | 0.01498 | 1.901 |
+
+All three rows use a self-consistent energy and its corresponding
+analytical gradient including the auxiliary-basis response. A joint
+pass requires both strict limits on the same calculation. The two
+gradient columns use different conventions for the quadrature. For
+the first direct-exchange attempt, the input on line 138 of the
+148-geometry panel reached a higher stationary point. Its absolute
+energy and peak force differences were 14.85 meV/atom and 2,518 meV/Å.
+Starting from the independently optimized UKS solution lowered the
+energy from −303.703035369 to −303.711226295 hartree. The two errors
+fell to 0.00711 meV/atom and 1.704 meV/Å with grid response. We retained
+both attempts. No stored label entered the SCF or the state selection.
+
+After that restart the worst energy error was 0.13512 meV/atom.
+The two remaining grid-response force failures were 5.272 and
+14.579 meV/Å. These results motivate a separate validation of the
+reference recipe. They give no basis for substituting a new fit in
+the accelerated evaluator or combining the two sets of labels.
+
+## Checking effective core potentials in the CPU grid derivative
+
+On two mercury-containing structures the default CPU PySCF 2.14.0
+Becke derivative and the energy quadrature indexed the atomic radius
+table differently. The derivative used the ionic charge of 20, while
+the energy used the atomic number of 80. At fixed density, the
+uncanceled net force came from the nonlocal grid response. We used
+the element radii on private copies of the CPU derivative grids. The
+force comparisons above include this correction. The SYCL response
+and energy paths already use the same element radii. Fixed-grid
+derivatives do not use the response code.
+
+The following table compares the required JK fit on CPU with the
+sixth PVC checkpoint with grid response enabled. Each finite difference
+used the energy evaluated on the corresponding platform. The CPU used
+a normalized direction and central differences at ±0.0002 bohr.
+The PVC test used two independent center solves and the two step
+sizes from `gate0.py` along a geometry-derived direction.
+
+| Line in the 148-input file | CPU–PVC max force difference before, meV/Å | After, meV/Å | CPU derivative error, Ha/bohr | PVC derivative error, Ha/bohr |
+|---:|---:|---:|---:|---:|
+| 63 | 5.054 | 0.02890 | 1.11e−9 | 3.02e−7 |
+| 64 | 4.336 | 0.01160 | 6.14e−9 | 4.55e−8 |
+
+The largest absolute difference between the energy and response grid
+weights dropped from 62.52 to below 7e−13 across both levels and
+both geometries. The PVC records are in
+`022mja9z00fj1d807lk638qeo0_Hg` on PBS 9258104.
+
 ## Reproduction and limits
 
 See the [geometry and scoring instructions](README.md#agreement-with-published-omol25-labels)

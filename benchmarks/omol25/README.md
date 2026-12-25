@@ -349,6 +349,32 @@ It cannot check forces or certify an alternative Hamiltonian. The
 diagnostic output has a separate method name and no gradient, so it
 cannot serve as an FP64 control or a label file.
 
+For a self-consistent comparison, add `--relax` to the CPU diagnostic.
+Use a fresh file for this mode. It is considerably more expensive.
+
+```bash
+python fit_diagnostic.py run inputs.jsonl relaxation.jsonl --relax
+python fit_diagnostic.py report targets.jsonl relaxation.jsonl
+```
+
+This repeats the frozen-density test, then checks the energy of the
+new solver at those same orbitals. It uses def2-universal-jfit for J
+and four-center exchange for both K terms. It reoptimizes the orbitals
+at fixed geometry and computes analytical gradients for both fits,
+with and without grid response. On atoms with effective core potentials
+the CPU response calculation uses the same element radii as the energy
+quadrature. Only private copies of the response grids see that change.
+
+The report shows energy and joint energy/force counts separately for
+each fit and force convention. Unconverged calculations remain in the
+total. The report fails if any requested comparison misses either
+strict limit. A successful diagnostic would still require a separate
+check against the actual reference implementation. The alternate fit
+is isolated from production. These records use a dedicated method name
+and keep gradients in the nested `relaxation` field. See the
+[16-structure comparison](COMPATIBILITY.md#relaxing-the-density-changes-the-force-comparison)
+for the effect of changing the starting density on one difficult case.
+
 ### Relative energies and derivative consistency
 
 The additional audit in `gate0.py` tests relative energies, Cartesian

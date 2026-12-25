@@ -40,6 +40,29 @@ class EnergyReport(unittest.TestCase):
         self.assertEqual((data['total'], data['converged']), (1, 0))
         self.assertIsNone(data['frozen_energy']['jkfit']['median_abs_meV_atom'])
 
+    def test_relaxed_results_are_separate(self):
+        target = dict(self.target, forces_eV_A=np.zeros((2, 3)).tolist())
+        grads = dict(fixed=[[0.] * 3] * 2, response=[[.01] * 3] * 2)
+        detail = dict(converged=True, energy_Ha=0., jkfit_gradients_Ha_Bohr=grads,
+                      alternate_gradients_Ha_Bohr=grads)
+        row = dict(self.row, method='relaxed-fit-diagnostic', relaxation=detail)
+        results = fit_diagnostic.summarize([target], [row])['self_consistent']
+        self.assertEqual(results['jkfit_fixed']['passed'], 0)
+        self.assertEqual(results['alternate_fixed']['passed'], 1)
+        self.assertEqual(results['alternate_response']['passed'], 0)
+        self.assertNotIn('energy_Ha', row)
+        self.assertNotIn('gradient_Ha_Bohr', row)
+        detail['converged'] = False
+        results = fit_diagnostic.summarize([target], [row])['self_consistent']
+        self.assertEqual(results['jkfit_fixed']['converged'], 1)
+        self.assertEqual(results['alternate_fixed']['converged'], 0)
+        self.assertIsNone(results['alternate_response']['max_force_meV_A'])
+        detail['converged'] = 1
+        with self.assertRaises(ValueError):
+            fit_diagnostic.summarize([target], [row])
+        with self.assertRaises(ValueError):
+            fit_diagnostic.summarize([target], [row, dict(self.row, id='n')])
+
 
 class InitialGuess(unittest.TestCase):
     def test_first_beta_pair_only(self):
@@ -101,3 +124,52 @@ class FrozenDensity(unittest.TestCase):
                                            base.e_tot + k + parts['change_j_basis_Ha'], places=8)
                     self.assertAlmostEqual(build().energy_tot(dm=dm),
                                            base.e_tot + k + parts['change_to_direct_j_Ha'], places=8)
+
+    def test_element_radii_for_ecp_response(self):
+        from pyscf import dft, gto, lib
+        from pyscf.grad import rks
+
+        with lib.with_omp_threads(1):
+            mol = gto.M(atom='Hg 0 0 0; H 0 0 1.6', basis='def2-svp',
+                        ecp={'Hg': 'def2-svp'}, spin=1, verbose=0)
+            charges = mol.atom_charges().copy()
+            self.assertEqual(charges.tolist(), [20, 1])
+            grid = dft.gen_grid.Grids(mol)
+            grid.level = 0
+            grid.build()
+            response = fit_diagnostic._response_grid(grid)
+            self.assertIsNot(response.mol, mol)
+            self.assertEqual(response.mol.atom_charges().tolist(), [80, 1])
+            energy = list(rks.grids_noresponse_cc(grid))
+            moved = list(rks.grids_response_cc(response))
+            self.assertEqual(len(energy), len(moved))
+            for (x, w), (y, v, _) in zip(energy, moved):
+                np.testing.assert_allclose(x, y, atol=1.e-12, rtol=0.)
+                np.testing.assert_allclose(w, v, atol=2.e-11, rtol=1.e-12)
+            np.testing.assert_array_equal(mol.atom_charges(), charges)
+            self.assertIs(grid.mol, mol)
+
+    def test_relaxation_and_derivative_conventions(self):
+        from pyscf import dft, gto, lib
+
+        with lib.with_omp_threads(1):
+            mol = gto.M(atom='H 0 0 0; H 0 0 0.82', basis='sto-3g', verbose=0)
+            mf = dft.RKS(mol, xc='wb97m-v').density_fit(auxbasis='def2-universal-jkfit')
+            mf.grids.level = mf.nlcgrids.level = 0
+            mf.small_rho_cutoff = 0.
+            mf.chkfile = None
+            mf.kernel()
+            dm = np.asarray(mf.make_rdm1())
+            parts = fit_diagnostic.components(mf, dm)
+            with self.assertRaisesRegex(ValueError, 'frozen-density'):
+                fit_diagnostic.relaxed_diagnostic(mf, dm, dict(parts, fitted_Ha=0.))
+            r = fit_diagnostic.relaxed_diagnostic(mf, dm, parts)
+            self.assertTrue(r['converged'])
+            for key in ('jkfit', 'alternate'):
+                result = r[key + '_gradients_Ha_Bohr']
+                self.assertEqual(set(result), {'fixed', 'response'})
+                self.assertEqual(np.shape(result['fixed']), (2, 3))
+                np.testing.assert_allclose(np.sum(result['response'], axis=0), 0.,
+                                           atol=1.e-9)
+            self.assertTrue(np.allclose(dm, mf.make_rdm1()))
+            self.assertEqual(mf.with_df.auxbasis, 'def2-universal-jkfit')
