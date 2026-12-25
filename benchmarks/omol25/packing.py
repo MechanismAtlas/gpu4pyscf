@@ -32,7 +32,7 @@ import time
 # Tile groups in Aurora's flat Level Zero hierarchy. Leave spare CPU cores
 # for the OS and runtime. Reuse the same affinity for workers sharing a tile.
 FIRST_CORE = (1, 9, 17, 25, 33, 41, 53, 61, 69, 77, 85, 93)
-MAX_WORKERS = {21: 6, 42: 4, 63: 2, 136: 1}
+MAX_WORKERS = {21: 6, 42: 4, 63: 3, 136: 1}
 HARTREE_MEV = 27211.386245988
 BOHR_ANGSTROM = 0.529177210903
 

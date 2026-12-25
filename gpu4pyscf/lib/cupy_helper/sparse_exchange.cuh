@@ -568,3 +568,73 @@ extern "C" int sycl_spgrad(const sparse_w::BF *ah, const sparse_w::BF *al, const
     }
     return 0;
 }
+
+// Compute the row weights used to rank auxiliary functions in the coarse
+// exchange predictor. A stored scale of one marks an all-zero block.
+// Reduce in FP64 without materializing the full squared scale tensor.
+extern "C" int spk_row_weights(const float *scales, double *weights, int rows, int pitch,
+                               cudaStream_t stream) {
+    if (!scales || !weights || rows < 1 || pitch < 1) return 1;
+    try {
+        constexpr int threads = 256;
+        sycl::nd_range<1> range{sycl::range<1>(size_t(rows) * threads), sycl::range<1>(threads)};
+        stream.parallel_for(range, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int row = it.get_group(0), lane = it.get_local_linear_id();
+            const float *s = scales + size_t(row) * pitch;
+            double sum = 0.;
+            for (size_t j = lane; j < size_t(pitch); j += threads) {
+                double v = s[j];
+                if (v != 1.) sum = sycl::fma(v, v, sum);
+            }
+            double total = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<double>());
+            if (!lane) weights[row] = total;
+        });
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in exchange row weights: %s\n", e.what());
+        return 2;
+    }
+    return 0;
+}
+
+// A panel of the occupied projection has shape (nao, naux, nocc).
+// The matrix units produce the correction in (nao, nocc, 64) order.
+// Transpose in local memory and add to the FP64 reference in one pass.
+// Only the last panel can have fewer than 64 auxiliary functions.
+extern "C" int spk_add_projection(const double *reference, const float *delta, double *out,
+                                  int nao, int nocc, int naux, cudaStream_t stream) {
+    if (!reference || !delta || !out || nao < 1 || nocc < 1 || nocc > nao || naux < 1 ||
+        naux > 64 || size_t(nao) * nocc > 0x7fffffff / 64)
+        return 1;
+    try {
+        constexpr int tile = 32, threads = 256;
+        int chunks = (nocc + tile - 1) / tile;
+        sycl::nd_range<1> range{sycl::range<1>(size_t(nao) * chunks * threads),
+                                sycl::range<1>(threads)};
+        stream.submit([&](sycl::handler &h) {
+            sycl::local_accessor<float, 1> buffer(64 * (tile + 1), h);
+            h.parallel_for(range, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int i = it.get_group(0) / chunks, j = it.get_group(0) % chunks * tile;
+                int lane = it.get_local_linear_id();
+#pragma unroll
+                for (int k = 0; k < tile * 64; k += threads) {
+                    int o = (lane + k) / 64, l = (lane + k) % 64;
+                    buffer[l * (tile + 1) + o] =
+                        j + o < nocc ? delta[(i * nocc + j + o) * 64 + l] : 0.f;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                for (int k = 0; k < tile * 64; k += threads) {
+                    int l = (lane + k) / tile, o = (lane + k) % tile;
+                    if (j + o < nocc && l < naux) {
+                        int p = (i * naux + l) * nocc + j + o;
+                        out[p] = reference[p] + double(buffer[l * (tile + 1) + o]);
+                    }
+                }
+            });
+        });
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in occupied projection update: %s\n", e.what());
+        return 2;
+    }
+    return 0;
+}

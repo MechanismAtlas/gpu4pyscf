@@ -747,6 +747,18 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             blksize = min(dfobj.get_blksize(mem_fraction=0.30 if (_use_u16_pair or _use_split_tf32) else 0.35), _max_blk)
         if sparse is not None:
             blksize = sparse.block
+        reference = update = None
+        if (_use_occ_ri_k and getattr(action, 'incremental', False) and n_dm == 1
+                and cderi_dt == numpy.float64 and _raw_dt == numpy.float32
+                and getattr(dfobj, '_fixed_geometry', False) and blksize >= 64):
+            from gpu4pyscf.df._sparse_exchange import ProjectionReference
+            if action.projection is not None:
+                update = action.projection.update(dfobj, factor_l[0, 0])
+            elif not getattr(dfobj, '_capture_occupied_fit', False):
+                reference = ProjectionReference.plan(
+                    dfobj, factor_l[0, 0], get_avail_mem(exclude_memory_pool=True))
+            if reference is not None or update is not None:
+                blksize = 64
         if with_k:
             if cderi_dt == numpy.float32 and factor_l.dtype != numpy.float32:
                 factor_l = factor_l.astype(numpy.float32)
@@ -877,7 +889,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
         selected = offsets = partial_gram = None
         coarse = False
-        if sparse is None:
+        if update is not None:
+            blocks = update.blocks(dfobj)
+        elif sparse is None:
             blocks = dfobj.loop(blksize=blksize, unpack=with_k,
                                 unpack_tf32_pair=_use_split_tf32,
                                 unpack_fp16_pair=_use_split_fp16,
@@ -1022,9 +1036,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             mkl.onemkl_sgemm(1, 0, nao, nao, k_dim, 1.0, r_lo_p, k_dim, r_p, k_dim, 1.0, vkc_p, nao, 1)
                     rhok = None
                     continue
-                nL = len(cderi)
+                nL = len(cderi_tril) if update is not None else len(cderi)
                 from gpu4pyscf.lib import cutensor as _ct_mod
-                use_phys_dgemm = (
+                use_phys_dgemm = update is not None or (
                     _ct_mod.cutensor is None and
                     not cderi.flags.c_contiguous and
                     cderi.transpose(1, 2, 0).flags.c_contiguous
@@ -1033,7 +1047,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     # cderi was yielded as work[:, :, :nL].transpose(2, 0, 1) and is
                     # symmetric in (i, j); contracting in physical (nao, nao, nL) order
                     # avoids a 3D transpose+copy and maps both steps to direct BLAS GEMM/SYRK.
-                    cderi_jiL = cderi.transpose(1, 2, 0)
+                    if update is None:
+                        cderi_jiL = cderi.transpose(1, 2, 0)
                     _use_syrk = (
                         not _use_occ_ri_k and
                         dm_factor_mode == 0 and
@@ -1044,7 +1059,12 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                         if dm_factor_mode == 0:
                             for i0 in range(n_dm):
                                 rhok = ndarray((nao, nL, nocc), dtype=cderi_dt, buffer=buf)
-                                contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
+                                if update is None:
+                                    contract('jiL,jk->iLk', cderi_jiL, factor_l[s, i0], out=rhok)
+                                    if reference is not None:
+                                        reference.capture(ib, rhok)
+                                else:
+                                    update.project(ib, rhok)
                                 if occupied_fit is not None and not _use_occ_ri_k:
                                     contract('iLk,il->Lkl', rhok, factor_l[s, i0],
                                              out=occupied_fit[occ_start:occ_start+nL])
@@ -1081,7 +1101,10 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     if occupied_fit is not None:
                                         # The second contraction already formed
                                         # the L, occupied, occupied block.
-                                        occupied_fit[occ_start:occ_start+nL] = m_mat.reshape(nL, nocc, nocc)
+                                        fit = m_mat.reshape(nL, nocc, nocc)
+                                        if update is not None:
+                                            fit = cp.matmul(update.rotation, fit)
+                                        occupied_fit[occ_start:occ_start+nL] = fit
                                         occ_start += nL
                                 elif _use_syrk:
                                     k_dim = nL * nocc
@@ -1169,6 +1192,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 for s in range(nspin):
                     for i0 in range(n_dm):
                         hermi_triu(vk[s, i0], hermi=1, inplace=True)
+        if reference is not None and reference.count == len(reference.source):
+            action.projection = reference
         if selected is not None:
             prediction.complete(vk)
         if occupied_fit is not None and occ_start == naux:

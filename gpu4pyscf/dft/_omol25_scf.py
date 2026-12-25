@@ -294,10 +294,12 @@ class OccupiedPotential:
     The same completion works for XC and for exact exchange.
     """
 
-    def __init__(self, overlap):
+    def __init__(self, overlap, *, incremental=False):
         self.overlap = overlap
         self.reference = None
         self.enabled = False
+        self.incremental = incremental
+        self.projection = None
 
     def half_matrix(self, x, vx, spin=None):
         """Return half of the reference plus an unsymmetrized update."""

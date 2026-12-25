@@ -54,8 +54,11 @@ python "$bench/packing.py" 63 "$refs/ref63.npz" --tiles 12 --workers 2 --frames 
 
 Launch one parent per node. It spawns a process per worker and binds each
 process to one PVC tile and the corresponding CPU cores. The packing limits
-apply to these fixtures. Molecules with more basis functions, a different
-spin or tighter memory constraints may require fewer workers.
+apply to these fixtures. On the 63-atom fixture, three workers per tile
+also passed 180 evaluations, including warmup. The timed rate rose
+from 490.8 to 494.8 frames per tile-hour. Two workers leave more
+memory free for inputs of varying sizes. Molecules with more basis
+functions or a different spin may require fewer workers.
 
 The default is one checked warmup per worker. Each evaluation reconstructs
 the molecule and solves it from scratch. After a barrier, the measured wall

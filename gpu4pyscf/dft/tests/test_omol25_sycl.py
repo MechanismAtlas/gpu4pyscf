@@ -1873,6 +1873,65 @@ class DeviceKernels(unittest.TestCase):
             x = dense(host, np.int16)
             np.testing.assert_allclose(x, ref, rtol=0, atol=ref.max()/65534 + 1e-8)
 
+    def test_exchange_row_weights(self):
+        from gpu4pyscf.df._sparse_exchange import _row_weights, _supported
+        if not _supported():
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(381)
+        for pitch in (1, 17, 256, 777, 9539):
+            s = rng.uniform(0., 2.e-5, size=(9, pitch)).astype(np.float32)
+            s[::3, 2::5] = 1.
+            s[-1] = 1.
+            got = _row_weights(cp.asarray(s)).get()
+            expected = np.sum(np.where(s == 1., 0., s.astype(float)**2), axis=1)
+            np.testing.assert_allclose(got, expected, rtol=1e-13, atol=0.)
+
+    def test_occupied_projection_update(self):
+        from gpu4pyscf.df._sparse_exchange import ProjectionReference, _supported
+        if not _supported():
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(386)
+        n, o, nl = 141, 43, 73
+        i, j = np.tril_indices(n)
+        keep = (rng.random(len(i)) < .32) | (i == j)
+        i, j = i[keep], j[keep]
+        raw = rng.normal(0., .03, (nl, len(i))).astype(np.float32)
+        b = np.zeros((nl, n, n))
+        b[:, i, j] = b[:, j, i] = raw
+        df = SimpleNamespace(_cderi=[cp.asarray(raw)], _cderi_idx=[cp.asarray(i*n+j, dtype=np.int32)])
+        c0 = np.linalg.qr(rng.normal(size=(n, o)))[0]
+        base = cp.asarray(c0)
+        self.assertIsNone(ProjectionReference.plan(df, base, 1 << 20))
+        ref = ProjectionReference.plan(df, base, 8 << 30)
+        self.assertIsNotNone(ref)
+        panels = (b @ c0).transpose(1, 0, 2)
+        ref.capture(0, cp.asarray(panels[:, :64], order='C'))
+        self.assertIsNone(ref.update(df, base))
+        ref.capture(1, cp.asarray(panels[:, 64:], order='C'))
+        for noise in (0., .001, .005):
+            # Include an arbitrary rotation of every occupied column.
+            u = np.linalg.qr(rng.normal(size=(o, o)))[0]
+            c = np.linalg.qr(c0 + noise*rng.normal(size=c0.shape))[0] @ u
+            update = ref.update(df, cp.asarray(c))
+            self.assertIsNotNone(update)
+            pieces = []
+            for index, (_, rows) in enumerate(update.blocks(df)):
+                out = cp.empty((n, len(rows), o), dtype=np.float64)
+                update.project(index, out)
+                pieces.append(out.get().transpose(1, 0, 2))
+            y = np.concatenate(pieces)
+            expected = b @ c
+            middle = y.transpose(0, 2, 1) @ c
+            np.testing.assert_allclose(y, expected @ update.rotation.get(), atol=1.e-7, rtol=0.)
+            np.testing.assert_allclose(update.rotation.get() @ middle, c.T @ expected,
+                                       atol=1.e-7, rtol=0.)
+            np.testing.assert_allclose((y @ middle).sum(axis=0),
+                                       (expected @ (c.T @ expected)).sum(axis=0),
+                                       atol=1.e-7, rtol=1.e-6)
+        self.assertIsNone(ref.update(df, base * 10.))
+        df._cderi[0] = df._cderi[0].copy()
+        self.assertIsNone(ref.update(df, base))
+
     def test_exchange_gram(self):
         from gpu4pyscf.df._sparse_exchange import Exchange, _supported
         from gpu4pyscf.lib.cupy_helper import hermi_triu

@@ -825,7 +825,14 @@ int sum_ejk_int3c2e_ip1_striped(int stripes, double dm_tol, double *ejk, double 
         direct_ip1::Work w = {ejk, ejk_aux, dm, bas_ij_idx, shl_pair_offsets,
                               ksh_offsets, ao_pair_loc, aux_offset, naux, dm_tol,
                               stripes - 1, 3 * natm};
-        direct_ip1::Kernels::launch(*envs, *rys, w, nbatches_shl_pair, nbatches_ksh, 256, stream);
+        // Compact contractions benefit from processing twice as many shell
+        // pairs in a workgroup. Keep the same auxiliary lanes and atomics.
+        int threads = 256;
+        if (nao <= 1600 && stream.get_device().ext_oneapi_architecture_is(
+                               sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc)) {
+            threads = 512;
+        }
+        direct_ip1::Kernels::launch(*envs, *rys, w, nbatches_shl_pair, nbatches_ksh, threads, stream);
     }
 #endif
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);

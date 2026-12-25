@@ -30,6 +30,23 @@ def _supported():
     return check is not None and check(_stream()) == 1
 
 
+def _row_weights(scales):
+    """Sum squared block maxima, excluding the empty-block sentinel."""
+    rank = getattr(libdpnp_helper, 'spk_row_weights', None)
+    if (rank is not None and scales.dtype == np.float32 and scales.flags.c_contiguous
+            and scales.size and _supported()):
+        weight = cp.empty(len(scales), dtype=np.float64)
+        if rank(_ptr(scales), _ptr(weight), *map(int, scales.shape), _stream()):
+            raise RuntimeError('SYCL exchange row reduction failed')
+        return weight
+    weight = cp.empty(len(scales), dtype=np.float32)
+    chunk = max(1, (1 << 25) // scales.shape[1])
+    for i in range(0, len(scales), chunk):
+        s = scales[i:i+chunk]
+        weight[i:i+len(s)] = cp.sum(cp.where(s == 1., 0., s*s), axis=1)
+    return weight
+
+
 class ExchangePrediction:
     """Update the dominant auxiliary rows between complete exchange builds.
 
@@ -58,13 +75,7 @@ class ExchangePrediction:
                 or not hasattr(libdpnp_helper, 'spk_decode_selected')):
             return None
         scales = df._cderi_scales[0]
-        weight = cp.empty(len(q), dtype=np.float32)
-        # A zero block is stored with unit scale. Limit temporary memory
-        # independently of the number of auxiliary functions.
-        chunk = max(1, (1 << 25) // scales.shape[1])
-        for i in range(0, len(q), chunk):
-            s = scales[i:i+chunk]
-            weight[i:i+len(s)] = cp.sum(cp.where(s == 1., 0., s*s), axis=1)
+        weight = _row_weights(scales)
         indices = np.argsort(-weight.get(), kind='stable')
         self.source = q
         self.cuts = tuple(block * max(1, round(f * len(q) / block)) for f in (.15, .25))
@@ -413,3 +424,94 @@ class ExchangeGradient:
             64, out.strides[0] // 8, ctypes.c_float(alpha), _stream())
         if err:
             raise RuntimeError('SYCL sparse exchange gradient contraction failed')
+
+
+class ProjectionReference:
+    """Reuse one FP64 occupied projection within a restricted SCF solve.
+
+    For each auxiliary function B, save Y0 = B C0. Align the new occupied
+    columns with an orthogonal matrix U. Then Y = B C U = Y0 + B (C U - C0).
+    Only the second term uses the scaled split product. The action Y (Y.T C)
+    is invariant to U. Undo U.T on Y.T C before using it for a gradient.
+    Each update starts at Y0 so rounding errors do not accumulate over steps.
+    """
+
+    def __init__(self, df, coeff, exchange):
+        self.source = df._cderi[0]
+        self.exchange = exchange
+        self.coeff = cp.ascontiguousarray(coeff).copy()
+        self.count = 0
+        n = len(self.source)
+        block = exchange.block
+        self.data = cp.empty(((n + block - 1) // block, block * coeff.size),
+                             dtype=np.float64)
+
+    @classmethod
+    def plan(cls, df, coeff, available):
+        nao, nocc = coeff.shape
+        source = df._cderi[0]
+        block = Exchange.block
+        size = 8 * ((len(source) + block - 1) // block) * block * coeff.size
+        if (not isinstance(source, cp.ndarray) or source.dtype != np.float32
+                or not source.flags.c_contiguous or coeff.dtype != np.float64
+                or size > 6.4e9 or 3 * size + 6.e9 >= available
+                or not hasattr(libdpnp_helper, 'spk_add_projection')):
+            return None
+        exchange = Exchange.plan(df, nao, nocc, available - size)
+        if exchange is None or not exchange.direct:
+            return None
+        return cls(df, coeff, exchange)
+
+    def capture(self, index, panel):
+        # The last panel uses its true width as the leading dimension.
+        self.data[index, :panel.size] = panel.reshape(-1)
+        self.count += panel.shape[1]
+
+    def update(self, df, coeff):
+        if (self.source is not df._cderi[0] or self.exchange.source is not df._cderi_idx[0]
+                or self.count != len(self.source) or coeff.shape != self.coeff.shape
+                or coeff.dtype != np.float64):
+            return None
+        from gpu4pyscf.lib.dpnp_helper import (
+            cderi_fp16_scale, fp16_pow2_scale, split_to_fp16_pair)
+
+        # Orthogonal Procrustes alignment in the AO coefficient norm.
+        overlap = cp.ascontiguousarray(coeff).T @ self.coeff
+        try:
+            left, _, right = np.linalg.svd(overlap.get())
+        except np.linalg.LinAlgError:
+            return None
+        rotation = cp.asarray(left @ right)
+        delta = cp.ascontiguousarray(coeff @ rotation - self.coeff, dtype=np.float32)
+        magnitude = float(cp.max(cp.abs(delta)))
+        # An occupation change or unusually large displacement is better
+        # handled by the existing dense FP64 contraction.
+        if not np.isfinite(magnitude) or magnitude > .5:
+            return None
+        scale = fp16_pow2_scale(magnitude)
+        high = cp.empty(delta.shape, dtype=np.uint16)
+        low = cp.empty_like(high)
+        split_to_fp16_pair(delta, high, low, pre_scale=scale)
+        return _ProjectionUpdate(self, rotation, (high, low), scale, cderi_fp16_scale(df, 0))
+
+
+class _ProjectionUpdate:
+    def __init__(self, reference, rotation, split, coeff_scale, fit_scale):
+        self.reference = reference
+        self.rotation = rotation
+        self.split = split
+        self.fit_scale = fit_scale
+        self.alpha = 1. / (coeff_scale * fit_scale)
+        self.temp = cp.empty((*reference.coeff.shape, reference.exchange.block),
+                             dtype=np.float32)
+
+    def blocks(self, df):
+        return self.reference.exchange.blocks(df, self.split, self.fit_scale)
+
+    def project(self, index, out):
+        self.reference.exchange.contract(self.temp, self.alpha)
+        nao, naux, nocc = out.shape
+        err = libdpnp_helper.spk_add_projection(
+            _ptr(self.reference.data[index]), _ptr(self.temp), _ptr(out), nao, nocc, naux, _stream())
+        if err:
+            raise RuntimeError('SYCL occupied projection update failed')

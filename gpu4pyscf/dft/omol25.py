@@ -722,7 +722,11 @@ def evaluate_omol25(
                 and not warm and dm0 is None and st['fine_steps'] >= 2):
             from gpu4pyscf.dft._omol25_scf import OccupiedPotential
             if 'occupied_k' not in st:
-                st['occupied_k'] = OccupiedPotential(overlap)
+                # A single reference panel set can amortize several
+                # occupied-only builds in the medium-size FP32 storage path.
+                incremental = (1024 <= mol.nao <= 1600 and cderi_dtype == 'auto'
+                               and not grid_response and _workspace is None)
+                st['occupied_k'] = OccupiedPotential(overlap, incremental=incremental)
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj._occupied_k = st['occupied_k']
         if (large or precise or compact) and compute_forces:
