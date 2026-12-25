@@ -257,7 +257,36 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
     return b_mo_full
 
 
-def _dm_oo_from_b_mo(dfobj, b_mo_full, aux_sorting_grad, verbose=None):
+def _gradient_transform(dfobj):
+    device = getattr(dfobj, '_aux_coef_device', None)
+    return device if device is not None else getattr(dfobj, '_aux_coef_host', None)
+
+
+def _symmetric_exchange_fit(transform, fit, alpha):
+    """Transform each distinct occupied pair once in FP64.
+
+    For identical left and right factors the two occupied indices are
+    interchangeable. Average the two contraction orders before packing.
+    The three-center derivative needs the full matrix. The auxiliary
+    derivative needs only its Gram matrix, with two copies of each
+    off-diagonal entry accounted for by a factor of sqrt(2).
+    """
+    from gpu4pyscf.lib.dpnp_helper import pack_tril, unpack_tril
+
+    nocc = fit.shape[1]
+    pairs = pack_tril(.5 * (fit + fit.transpose(0, 2, 1)))
+    packed = cp.empty((len(transform), pairs.shape[1]), dtype=np.float64)
+    transform.dot(pairs, out=packed)
+    pairs = None
+    full = unpack_tril(packed)
+    weights = np.full(packed.shape[1], np.sqrt(2.))
+    i = np.arange(nocc)
+    weights[i * (i + 3) // 2] = 1.
+    packed *= cp.asarray(weights)
+    return full, _auxiliary_gram(packed, alpha)
+
+
+def _dm_oo_from_b_mo(dfobj, b_mo_full, aux_sorting_grad, verbose=None, *, gram_alpha=None):
     log = logger.new_logger(dfobj.mol, verbose)
     t0 = log.init_timer()
     nocc = b_mo_full.shape[1]
@@ -265,16 +294,24 @@ def _dm_oo_from_b_mo(dfobj, b_mo_full, aux_sorting_grad, verbose=None):
 
     # Map dfobj._aux_coef_host from df_aux_sorting -> unsorted auxmol -> aux_sorting_grad
     df_sort = dfobj._aux_sorting
-    aux_coef_df = dfobj._aux_coef_host
+    aux_coef_df = _gradient_transform(dfobj)
     if isinstance(df_sort, slice):
         aux_coef_unsorted = aux_coef_df
     else:
         aux_coef_unsorted = aux_coef_df[df_sort]
     naux_sorted = aux_coef_unsorted.shape[0]
-    aux_coef_grad = np.empty_like(aux_coef_unsorted)
-    aux_coef_grad[aux_sorting_grad] = aux_coef_unsorted
-
-    aux_coef_gpu = cp.asarray(aux_coef_grad, order='C')
+    if isinstance(aux_coef_unsorted, cp.ndarray):
+        # Invert the small permutation once on the host. A general-purpose
+        # device sort is much more expensive than this indexed assignment.
+        indices = np.empty(naux_sorted, dtype=np.int32)
+        indices[cp.asnumpy(aux_sorting_grad)] = np.arange(naux_sorted, dtype=np.int32)
+        aux_coef_gpu = cp.ascontiguousarray(aux_coef_unsorted[cp.asarray(indices)])
+    else:
+        aux_coef_grad = np.empty_like(aux_coef_unsorted)
+        aux_coef_grad[aux_sorting_grad] = aux_coef_unsorted
+        aux_coef_gpu = cp.asarray(aux_coef_grad, order='C')
+    if gram_alpha is not None:
+        return _symmetric_exchange_fit(aux_coef_gpu, b_mo_full, gram_alpha)
     dm_oo = cp.empty((naux_sorted, nocc * nocc), dtype=np.float64)
     aux_coef_gpu.dot(b_mo_2d, out=dm_oo)
     dm_oo = dm_oo.reshape(naux_sorted, nocc, nocc)
@@ -310,8 +347,8 @@ def _auxiliary_gram(dm_oo, alpha):
     # Each row holds the flattened occupied pair matrix for one auxiliary
     # function. SYRK sees the transpose in column-major order. Its upper
     # triangle is the lower triangle of the C-contiguous output.
-    n, i, j = dm_oo.shape
-    k = i * j
+    n = len(dm_oo)
+    k = dm_oo.size // n
     result = cp.empty((n, n), dtype=np.float64)
     cp.cuda.cublas._onemkl().onemkl_dsyrk(
         0, 1, n, k, alpha, int(dm_oo.data.ptr), k, 0., int(result.data.ptr), n)
@@ -357,9 +394,10 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     can_reuse_cderi = (
         dfobj_cache is not None and
         getattr(dfobj_cache, '_cderi', None) is not None and
-        getattr(dfobj_cache, '_aux_coef_host', None) is not None and
-        dfobj_cache._aux_coef_host.shape[0] == naux
+        _gradient_transform(dfobj_cache) is not None and
+        _gradient_transform(dfobj_cache).shape[0] == naux
     )
+    exchange_gram = None
     if can_reuse_cderi:
         b_mo_full = _b_mo_from_cderi(dfobj_cache, dm, hermi, verbose=log)
         # A fixed-geometry batch can keep the integral tensor for the next
@@ -381,13 +419,30 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         mem_free = get_avail_mem(exclude_memory_pool=True)
         mem_avail = mem_free - naux*nocc**2*8 - nao**2*8
         batch_size = max(1, min(naux, int(mem_avail*.5/(nao_pair*8))))
+        # Workers sharing a PVC tile can all observe the same free memory.
+        # Limit the packed-pair buffer and dense expansion independently.
+        shared = (getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                  and getattr(dfobj_cache, '_fixed_geometry', False)
+                  and multi_gpu.num_devices == 1 and hermi == 1 and nao < 2048)
+        if shared:
+            batch_size = min(batch_size, 384)
         l_ctr_aux_offsets_pre = np.append(0, np.cumsum(auxmol.l_ctr_counts))
         l_ctr_aux_offsets_pre, uniq_l_ctr_aux_pre = _split_l_ctr_pattern(
             l_ctr_aux_offsets_pre, auxmol.uniq_l_ctr, batch_size)
         aux_sorting = argsort_aux(l_ctr_aux_offsets_pre, uniq_l_ctr_aux_pre)
-        dm_oo = _dm_oo_from_b_mo(dfobj_cache, b_mo_full, aux_sorting, verbose=log)
+        if (auxbasis_response and j_factor == 0 and dm_factor_l is dm_factor_r
+                and getattr(dfobj_cache, '_aux_coef_device', None) is not None
+                and multi_gpu.num_devices == 1 and isinstance(b_mo_full, cp.ndarray)
+                and b_mo_full.dtype == np.float64 and nocc >= 200
+                and naux * nocc**2 < 2**31 and mem_free > naux * nocc**2 * 32 + 5.e9):
+            dm_oo, exchange_gram = _dm_oo_from_b_mo(
+                dfobj_cache, b_mo_full, aux_sorting, verbose=log, gram_alpha=-.5 * k_factor)
+        else:
+            dm_oo = _dm_oo_from_b_mo(dfobj_cache, b_mo_full, aux_sorting, verbose=log)
         b_mo_full = None
         blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
+        if shared:
+            blksize = min(blksize, 64)
         if j_factor != 0:
             auxvec = dm_oo.trace(axis1=1, axis2=2)
     else:
@@ -958,7 +1013,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             dm_aux = None
         else:
             dm_aux = auxvec[:,None] * auxvec
-        if (j_factor == 0 and dm_factor_l is dm_factor_r and n_devs == 1
+        if exchange_gram is not None:
+            dm_aux = exchange_gram
+        elif (j_factor == 0 and dm_factor_l is dm_factor_r and n_devs == 1
                 and getattr(dfobj_cache, '_fixed_geometry', False) and naux >= 2048
                 and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
                 and dm_oo.dtype == np.float64 and dm_oo.flags.c_contiguous):

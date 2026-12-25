@@ -279,6 +279,28 @@ class DeviceKernels(unittest.TestCase):
             np.testing.assert_allclose(out.get(), ref, atol=2.e-13, rtol=0.)
         self.assertIsNone(projected_pulay(f, x, cp.asarray(np.r_[0., 2., 2.])))
 
+    def test_projector_residual(self):
+        from gpu4pyscf.dft._omol25_scf import _closed_shell_error
+        from gpu4pyscf.lib.cupy_helper import asarray, tag_array
+
+        rng = np.random.default_rng(53001)
+        for n, m, k in [(21, 21, 6), (63, 54, 12)]:
+            c = cp.asarray(rng.normal(size=(n, m)))
+            s = cp.asarray(rng.normal(size=(n, n)))
+            s = s + s.T
+            f = cp.asarray(rng.normal(size=(n, n)))
+            x = c[:, :k]
+            ref = tag_array((x * 2.) @ x.T, occ_coeff=x, _closed_shell=k)
+            d = asarray(ref)
+            u = c.T @ (s @ d @ f) @ c
+            got = _closed_shell_error(s, d, f, c, ref)
+            np.testing.assert_allclose(got.get(), (u - u.T).ravel().get(),
+                                       rtol=3.e-12, atol=3.e-10)
+            for other in (d.T, d.copy(), d.astype(np.float32)):
+                self.assertIsNone(_closed_shell_error(s, other, f, c, ref))
+            self.assertIsNone(_closed_shell_error(s, d, f, None, ref))
+            self.assertIsNone(_closed_shell_error(s, d, f, c, None))
+
     def test_closed_shell(self):
         from gpu4pyscf.dft._omol25_scf import ClosedShell
         from gpu4pyscf.df.df_jk import factorize_dm
@@ -804,6 +826,39 @@ class DeviceKernels(unittest.TestCase):
             expected[order] += data[order]
             np.testing.assert_array_equal(full.get(), expected)
 
+    def test_symmetric_exchange_fit(self):
+        from types import SimpleNamespace
+        from gpu4pyscf.df.grad.rhf import _dm_oo_from_b_mo, _gradient_transform
+
+        rng = np.random.default_rng(3257)
+        for n, m, k in ((1, 1, 1), (41, 25, 11), (127, 96, 32), (257, 191, 17)):
+            transform = rng.normal(size=(n, m)) / np.sqrt(m)
+            order = rng.permutation(n)
+            raw = rng.normal(size=(m, k, k))
+            sym = .5 * (raw + raw.transpose(0, 2, 1))
+            fit = sym + (raw - sym) * 1.e-6
+            aux = SimpleNamespace(mol=SimpleNamespace(stdout=None, verbose=0),
+                                  _aux_sorting=slice(None), _aux_coef_host=None,
+                                  _aux_coef_device=cp.asarray(transform))
+            actual, gram = _dm_oo_from_b_mo(
+                aux, cp.asarray(fit), cp.asarray(order), gram_alpha=-.125)
+            full = np.empty((n, k * k))
+            full[order] = transform @ sym.reshape(m, -1)
+            np.testing.assert_allclose(actual.get().reshape(n, -1), full, atol=3.e-12)
+            np.testing.assert_allclose(gram.get(), -.125 * (full @ full.T),
+                                       atol=3.e-11, rtol=2.e-12)
+            # The unrestricted or low-memory path retains both orders.
+            expected = np.empty_like(full)
+            expected[order] = transform @ fit.reshape(m, -1)
+            for device in (True, False):
+                if not device:
+                    aux._aux_coef_device = None
+                    aux._aux_coef_host = transform
+                    self.assertIs(_gradient_transform(aux), transform)
+                full_order = _dm_oo_from_b_mo(aux, cp.asarray(fit), cp.asarray(order))
+                np.testing.assert_allclose(full_order.get().reshape(n, -1), expected,
+                                           atol=3.e-12, rtol=2.e-12)
+
     def test_auxiliary_gram(self):
         from gpu4pyscf.df.grad.rhf import _auxiliary_gram
 
@@ -1046,6 +1101,31 @@ class DeviceKernels(unittest.TestCase):
                 cp.asarray(ao), cp.asarray(phi), cp.asarray(wv), cp.empty(phi.shape),
                 cp.empty(ref.shape), cp.cuda.cublas._onemkl())
             np.testing.assert_allclose(out.get(), ref, atol=2e-12, rtol=2e-13)
+
+    def test_occupied_gradient_reuse(self):
+        from types import SimpleNamespace
+        from gpu4pyscf.grad.rks import _take_occupied_gradient as take
+
+        ni, plan = SimpleNamespace(), object()
+        grid = SimpleNamespace(coords=object(), weights=object())
+        x = cp.asarray(np.eye(4))
+        occ = cp.asarray(np.array([2., 0., 2., 0.]))
+        grad = cp.zeros((4, 3))
+        saved = (plan, grid.coords, grid.weights, 'w', x[:, ::2] * np.sqrt(2.), grad)
+        ni._occupied_gradient = saved
+        self.assertIs(take(ni, plan, grid, 'w', x, occ), grad)
+        self.assertIsNone(take(ni, plan, grid, 'w', x, occ))
+        for mismatch in (
+                (object(), grid, 'w', x, occ),
+                (plan, SimpleNamespace(coords=object(), weights=grid.weights), 'w', x, occ),
+                (plan, SimpleNamespace(coords=grid.coords, weights=object()), 'w', x, occ),
+                (plan, grid, 'other', x, occ),
+                (plan, grid, 'w', x * (1. + 1.e-12), occ),
+                (plan, grid, 'w', x, occ * .5),
+                (plan, grid, 'w', x, x[0])):
+            ni._occupied_gradient = saved
+            self.assertIsNone(take(ni, *mismatch))
+            self.assertNotIn('_occupied_gradient', vars(ni))
 
     def test_projected_xc_gradient(self):
         from gpu4pyscf.grad.rks import _projected_xc_gradient
@@ -1491,6 +1571,33 @@ class DeviceKernels(unittest.TestCase):
         self.assertEqual(state['predicted_step'], 2)
         state['fine_steps'] = 4
         self.assertIsNone(plan.select(df, 64, 3, 2**31))
+
+    def test_exchange_across_grids(self):
+        from gpu4pyscf.df._sparse_exchange import ExchangePrediction, _supported
+        if not _supported():
+            self.skipTest('PVC only')
+        state = dict(fine_steps=0, predicted_step=0)
+        df = SimpleNamespace(_cderi=[cp.zeros((1280, 1), dtype=np.int16)],
+                             _cderi_scales=[cp.ones((1280, 1), dtype=np.float32)])
+        plan = ExchangePrediction(state, coarse=True)
+        self.assertEqual(len(plan.select(df, 64, 2, 2**31)), 1280)
+        x = cp.ones((1, 1, 2, 2), dtype=np.float32)
+        for n in (192, 320):
+            plan.capture(n * x, .5 * x, lower=False)
+        plan.complete(1281 * x.astype(np.float64))
+        for step, n in ((1, 192), (2, 192), (3, 320)):
+            state['fine_steps'] = step
+            self.assertEqual(len(plan.select(df, 64, 2, 2**31)), n)
+            out = 2 * n * x.astype(np.float64)
+            plan.complete(out)
+            np.testing.assert_array_equal(out.get(), 1280 + n)
+            self.assertEqual(state['predicted_step'], step)
+        state['fine_steps'] = 4
+        self.assertIsNone(plan.select(df, 64, 2, 2**31))
+        # Rebuilt ERIs, even of the same shape, invalidate both tails.
+        state['fine_steps'] = 1
+        df._cderi[0] = cp.zeros_like(df._cderi[0])
+        self.assertIsNone(plan.select(df, 64, 2, 2**31))
 
     def test_sparse_exchange(self):
         for groups in (1, 4, 16):

@@ -340,6 +340,8 @@ def evaluate_omol25(
         capture_threshold = 4.5e-4 if precise else 1.6e-3
     else:
         capture_threshold = 6.e-3 if warm else 2.6e-3
+    if large and compute_forces:
+        mf.with_df._keep_auxiliary_transform = True
     if large and automatic_cutoff and cderi_dtype == 'auto':
         mf.with_df._exchange_cutoff = 5e-07
     mf._numint._fp64_mgga_density = rks
@@ -432,6 +434,16 @@ def evaluate_omol25(
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             live_diis[0] = self
+
+        def _sdf_err_vec(self, s, d, f):
+            source = st.pop('shell_input', None)
+            if source is not None:
+                from gpu4pyscf.dft._omol25_scf import _closed_shell_error
+                result = _closed_shell_error(s, d, f, self.Corth, source)
+                if result is not None:
+                    return result
+            return super()._sdf_err_vec(s, d, f)
+
     mf.DIIS = _TrackDIIS
 
     # A short comparison of two initial spin densities helps distinguish
@@ -512,6 +524,8 @@ def evaluate_omol25(
 
     def _adapt_veff(mol_=None, dm_=None, dm_last=0, vhf_last=0, hermi=1, **kwargs):
         st['cyc'] += 1
+        if large:
+            st['shell_input'] = dm_ if getattr(dm_, '_closed_shell', None) else None
         ddm_max = 1e9
         if st['dm_prev'] is not None:
             ddm_max = float(cp.max(cp.abs(dm_ - st['dm_prev'])))
@@ -601,14 +615,23 @@ def evaluate_omol25(
             coarse = not st['fine'] and st['cyc'] == 2
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj._coarse_exchange = coarse
-        if predictor is not None and 1 <= st['fine_steps'] <= 4:
-            if st['fine_steps'] == 1:
+            step = st['fine_steps']
+            # Step 5 of the default coarse schedule is a complete exchange
+            # contraction. Only carry its integral rows across the grid
+            # change. The grid potential and DIIS history are reset above.
+            save = step == 0 and st['cyc'] == 5 and switch_cycle == 7
+            if save or 1 <= step <= 4:
                 from gpu4pyscf.df._sparse_exchange import ExchangePrediction
-                st['exchange'] = ExchangePrediction(st)
-            elif st['fine_steps'] == 4 or st['last_gradient'] < .004:
-                st.pop('exchange', None)
-            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
-                obj._exchange_prediction = st.get('exchange')
+                previous = st.get('exchange')
+                if save:
+                    st['exchange'] = ExchangePrediction(st, coarse=True)
+                elif step == 1:
+                    if previous is None or not previous.tails:
+                        st['exchange'] = ExchangePrediction(st)
+                elif step == 4 or st['last_gradient'] < .004:
+                    st.pop('exchange', None)
+                for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                    obj._exchange_prediction = st.get('exchange')
         # Keep the last full K as a reference. Later FP64 contractions
         # need only its action on the current occupied subspace.
         if (precise and mol.nao >= 768 and not warm and dm0 is None
@@ -622,6 +645,11 @@ def evaluate_omol25(
             # Save the occupied projection only near convergence, when it
             # is likely to match the factors used for the gradient.
             capture = st['fine'] and st['last_gradient'] < capture_threshold
+            # The fixed-grid semilocal force can reuse this SCF integration.
+            # Discard it on every subsequent density, including a failed check.
+            if not grid_response and not warm:
+                mf._numint._capture_xc_gradient = grids_fine if capture and hermi == 1 else None
+                vars(mf._numint).pop('_occupied_gradient', None)
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj._occupied_fit = None
                 obj._capture_occupied_fit = capture and (large or obj.cderi_compute_dtype == np.float64)
@@ -927,7 +955,9 @@ def evaluate_omol25(
             vars(obj).pop('_exchange_prediction', None)
             vars(obj).pop('_occupied_k', None)
         st.pop('occupied_k', None)
+        st.pop('shell_input', None)
         st.pop('exchange', None)
+        vars(mf._numint).pop('_capture_xc_gradient', None)
         mf._numint._prefer_sbf16_vxc = False
         if rks and getattr(mf.with_df, '_j_table', None) is not None:
             # The restricted tabulated J is already a full-density fit.

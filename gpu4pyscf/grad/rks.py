@@ -387,6 +387,30 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         log.timer_debug1('gradient of vxc', *t0)
     return exc1_ao
 
+def _take_occupied_gradient(ni, opt, grids, xc, coeff, occ):
+    """Consume the gradient once, for the identical grid and occupied orbitals."""
+    saved = vars(ni).pop('_occupied_gradient', None)
+    if saved is None:
+        return None
+    plan, coords, weights, code, orbitals, grad = saved
+    if (plan is not opt or coords is not grids.coords or weights is not grids.weights
+            or code != xc):
+        return None
+    # Use a single index list for the columns and their occupations.
+    values = cupy.asnumpy(occ)
+    selected = numpy.flatnonzero(values > 0)
+    if len(selected) != orbitals.shape[1] or coeff.shape[0] != len(orbitals):
+        return None
+    if len(selected) and selected[-1] == len(selected) - 1:
+        x = coeff[:, :len(selected)]
+    else:
+        x = cupy.take(coeff, cupy.asarray(selected), axis=1)
+    x = x * cupy.asarray(numpy.sqrt(values[selected]))
+    if bool(cupy.all(x == orbitals)):
+        return grad
+    return None
+
+
 def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             max_memory=2000, verbose=None, motion=None):
     log = logger.new_logger(mol, verbose)
@@ -404,6 +428,11 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     assert nset == 1
     dms = opt.sort_orbitals(dms, axis=[1,2])
     mo_coeff = opt.sort_orbitals(mo_coeff, axis=[0])
+
+    if num_devices == 1 and hermi == 1 and motion is None:
+        saved = _take_occupied_gradient(ni, opt, grids, xc_code, mo_coeff, mo_occ)
+        if saved is not None:
+            return None, -_reduce_to_atom(opt._sorted_mol, saved)
 
     cupy.cuda.get_current_stream().synchronize()
     if getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and num_devices > 1:

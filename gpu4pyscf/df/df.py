@@ -149,8 +149,13 @@ class DF(lib.StreamObject):
                 intopt, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
                 use_gpu_memory=self.use_gpu_memory, cderi_dtype=self.cderi_dtype,
                 sparse_aux=getattr(self, '_fixed_geometry', False),
+                device_transform=getattr(self, '_keep_auxiliary_transform', False),
                 return_aux_coef=True)
-            self._cderi, self._cderi_idx, self._aux_coef_host, self._aux_sorting, self._cderi_scales = res
+            self._cderi, self._cderi_idx, coef, self._aux_sorting, self._cderi_scales = res
+            if isinstance(coef, cp.ndarray):
+                self._aux_coef_device, self._aux_coef_host = coef, None
+            else:
+                self._aux_coef_device, self._aux_coef_host = None, coef
             log.timer_debug1('cholesky_eri', *t0)
         return self
 
@@ -543,6 +548,7 @@ class DF(lib.StreamObject):
         self._unpack_indices = None
         self._cderi_fp16_scale_by_dev = None
         self._occupied_fit = None
+        self._aux_coef_device = None
 
     def reset(self, mol=None):
         '''Reset mol and clean up relevant attributes for scanner mode'''
@@ -850,7 +856,7 @@ def _pack_auxiliary_block(out, scales, boundary, values, first):
 
 def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                   use_gpu_memory=None, cderi_dtype=np.float64,
-                  return_aux_coef=False, sparse_aux=False):
+                  return_aux_coef=False, sparse_aux=False, device_transform=False):
     assert isinstance(intopt, int3c2e_bdiv.Int3c2eOpt)
     if intopt._int3c2e_envs is None:
         intopt.build()
@@ -953,7 +959,12 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     log.debug1('mem_avail=%.3f MB on_gpu=%s, dtype=%s, nao_pairs=%d, naux_per_device=%d, batch_size=%d, num_batches=%d',
                mem_avail, on_gpu, cderi_dtype.name, cderi_npairs, naux_per_device, batch_size, num_batches)
 
-    aux_coef_host_ret = aux_coef.get() if return_aux_coef else None
+    # The fixed-geometry RKS gradient uses the same transformation. Retain
+    # its existing device allocation only when the packed fit fits easily.
+    retain = (device_transform and return_aux_coef and _is_sycl_build and on_gpu
+              and num_devices == 1 and is_i16 and isinstance(aux_sorting, slice)
+              and cderi_bytes + 4 * aux_coef.nbytes + 2.e9 < word_avail * 8)
+    aux_coef_host_ret = aux_coef.get() if return_aux_coef and not retain else None
 
     if not on_gpu:
         host_scales = None
@@ -1450,7 +1461,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
             if is_i16:
                 cderi_scales = scale_list
     if return_aux_coef:
-        return cderi, cderi_idx, aux_coef_host_ret, aux_sorting, cderi_scales
+        return cderi, cderi_idx, (aux_coef if retain else aux_coef_host_ret), aux_sorting, cderi_scales
     return cderi, cderi_idx
 
 def _auxiliary_columns(auxmol):

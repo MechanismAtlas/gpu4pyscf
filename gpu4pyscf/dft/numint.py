@@ -790,6 +790,29 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
             rows_kernel = getattr(libdpnp_helper, 'sycl_occupied_rows', None)
 
+        # On a likely final build both the semilocal potential and its
+        # derivative need the same four FP64 orbital arrays and XC weights.
+        # Evaluate the six second derivatives of the AOs in this pass too.
+        gradient = (getattr(ni, '_capture_xc_gradient', None) is grids
+                    and _exact_rho and wb97mv is not None and rows_kernel is not None
+                    and not with_lapl and xctype == 'MGGA'
+                    and num_devices == 1 and hermi == 1 and nocc > 0
+                    and hasattr(libdpnp_helper, 'sycl_projected_xc_gradient')
+                    and hasattr(libdpnp_helper, 'mgga_occupied_weights'))
+        if gradient:
+            from gpu4pyscf.lib.cupy_helper import get_avail_mem
+            width = max(len(x[1]) for x in grids.get_non0ao_idx(opt))
+            needed = (14 * width + 4 * nocc) * MIN_BLK_SIZE * 8 + mo_coeff.nbytes
+            gradient = width > 0 and needed < get_avail_mem(exclude_memory_pool=True) // 4
+        if gradient:
+            from gpu4pyscf.grad.rks import _projected_xc_gradient
+            ao_deriv = 2
+            grad_work = (weight_buf if action else
+                         cupy.empty((4, nocc, MIN_BLK_SIZE), dtype=np.float64))
+            projected = cupy.empty((4, width, MIN_BLK_SIZE), dtype=np.float64)
+            grad_block = cupy.empty((width, 3), dtype=np.float64)
+            grad_ao = cupy.zeros((nao, 3), dtype=np.float64)
+
         # Single-pass fused block loop: evaluate AO once per block instead of twice.
         for ao_mask, idx, weight, _ in ni.block_loop(
                 _sorted_mol, grids, nao, ao_deriv, max_memory=None,
@@ -797,6 +820,11 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             nao_sub = len(idx)
             if nao_sub == 0:
                 continue
+            if ao_deriv == 2:
+                full_ao = ao_mask
+                ao_mask = full_ao[:4]
+                if not full_ao.flags.c_contiguous:
+                    gradient = False
             _blk_ao_split = False
             _blk_s_ao = 1.0
             if mo_coeff is None:
@@ -888,11 +916,15 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                     wv[0] *= .5
                     wv[4] *= .5
 
+            if gradient:
+                grad_ao[idx] += _projected_xc_gradient(
+                    full_ao, cpos, rbuf64, wv, grad_work, projected, grad_block, _mkl_vxc)
             if action:
                 # Four smaller products share the occupied values already
                 # computed for rho. cpos is scratch once rho is available.
                 weights = ndarray((4, nocc, ng_b), dtype=np.float64, buffer=weight_buf)
-                _mgga_occupied_weights(rbuf64, wv, weights)
+                if not gradient:
+                    _mgga_occupied_weights(rbuf64, wv, weights)
                 for k in range(4):
                     _mkl_vxc.onemkl_dgemm(
                         1, 0, nocc, nao_sub, ng_b, 1.,
@@ -991,6 +1023,9 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             else:
                 raise NotImplementedError(f'numint.nr_rks for functional {xc_code}')
         if wb97mv is not None:
+            if gradient:
+                ni._occupied_gradient = (opt, grids.coords, grids.weights, xc_code,
+                                         mo_coeff.copy(), grad_ao)
             nelec = density[:pos].sum()
             excsum = energy[:pos].sum()
         if action:

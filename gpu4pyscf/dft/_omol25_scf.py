@@ -44,6 +44,26 @@ def projected_pulay(fock, coeff, occ):
     return make_rdm1e
 
 
+def _closed_shell_error(s, d, f, q, source):
+    """Return Qᵀ (SDF − FDS) Q using the exact projector from ClosedShell.
+
+    The SCF driver removes array tags after building the potential. Only
+    reuse the factors when the untagged view still has the original data
+    pointer and layout. The source object keeps that allocation alive.
+    """
+    if (source is None or q is None or q.ndim != 2 or d.ndim != 2 or
+            s.ndim != 2 or f.ndim != 2 or not getattr(source, '_closed_shell', None) or
+            source.shape != d.shape or source.strides != d.strides or
+            source.data.ptr != d.data.ptr or any(
+                a.dtype != np.float64 for a in (source, s, d, f, q))):
+        return None
+    occupied = source.occ_coeff
+    left = q.T @ (s @ occupied)
+    right = q.T @ (f.T @ occupied)
+    product = left @ right.T
+    return (2. * (product - product.T)).ravel()
+
+
 class ClosedShell:
     """Reuse the occupied prefix during a single closed-shell SCF.
 

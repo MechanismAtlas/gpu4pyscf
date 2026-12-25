@@ -35,22 +35,25 @@ class ExchangePrediction:
 
     K is a sum of independent Gram matrices over auxiliary rows. Rank them
     by the squared block maxima already available in the quantization
-    scales. Store the tails of the first fine build. Recompute the most
-    important 15%, then 25%, as the density settles. Always revert to
-    complete builds in the original order for convergence and gradients.
+    scales. The last complete coarse exchange uses the same integrals
+    as the first fine-grid build. When available, save its two tails and
+    update the dominant 15% of rows on the first fine step as well as
+    the second. Update 25% on the third step. Always revert to complete
+    builds in the original order for convergence and gradients.
     """
 
-    def __init__(self, state):
+    def __init__(self, state, *, coarse=False):
         self.state = state
+        self.first = 0 if coarse else 1
         self.source = self.rows = None
         self.tails = {}
 
     def select(self, df, block, nao, available):
         step = self.state['fine_steps']
         q = df._cderi[0]
-        if step in (2, 3) and q is self.source and self.tails:
-            return self.rows[:self.cuts[step-2]]
-        if (step != 1 or self.source is not None or len(q) < 4 * block
+        if self.first < step <= 3 and q is self.source and self.tails:
+            return self.rows[:self.cuts[int(step == 3)]]
+        if (step != self.first or self.source is not None or len(q) < 4 * block
                 or available < 64 * nao**2 + 1.e9
                 or not hasattr(libdpnp_helper, 'spk_decode_selected')):
             return None
@@ -83,11 +86,11 @@ class ExchangePrediction:
 
     def complete(self, vk):
         step = self.state['fine_steps']
-        if step == 1:
+        if step == self.first:
             self.tails = {n: vk - v for n, v in self.prefixes.items()}
             self.prefixes.clear()
         else:
-            vk += self.tails[self.cuts[step-2]]
+            vk += self.tails[self.cuts[int(step == 3)]]
             self.state['predicted_step'] = step
 
 
