@@ -740,7 +740,7 @@ class Grids(lib.StreamObject):
         nbas = len(ao_loc) - 1
         ngrids = self.size
         cutoff = numint.AO_THRESHOLD
-        block_size = numint.MIN_BLK_SIZE
+        block_size = getattr(self, '_rks_block_size', numint.MIN_BLK_SIZE)
         nblocks = (ngrids + block_size - 1) // block_size
         non0shl_mask = cp.zeros((nblocks, nbas), dtype=np.int8)
         coords = cp.asarray(self.coords, order='F')

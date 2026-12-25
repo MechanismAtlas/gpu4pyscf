@@ -46,6 +46,100 @@ static void _nabla1(double *fx1, double *fy1, double *fz1,
 }
 
 #ifdef USE_SYCL
+// Each shell uses a fixed angular momentum and primitive count over a
+// whole group. Carry the small table of contraction runs by value so the
+// device needs no copy or allocation between successive grid blocks.
+struct SphericalRuns {
+    static constexpr int capacity = 32;
+    int end[capacity], angular[capacity], nprim[capacity];
+};
+
+static bool spherical_deriv1(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
+                              const int *global, const int *local, int runs, const int *bas)
+{
+    if (runs < 1 || runs > SphericalRuns::capacity || local[0] ||
+        block.ngrids <= 0 || block.nbas <= 0)
+        return false;
+    SphericalRuns shells{};
+    for (int i = 0; i < runs; ++i) {
+        int off = global[i] * BAS_SLOTS;
+        int l = bas[off + ANG_OF];
+        if (l < 0 || l > 3)
+            return false;
+        shells.end[i] = local[i + 1];
+        shells.angular[i] = l;
+        shells.nprim[i] = bas[off + NPRIM_OF];
+    }
+    constexpr int width = NG_PER_BLOCK;
+    size_t tiles = (size_t(block.ngrids) + width - 1) / width;
+    sycl::nd_range<1> range{sycl::range<1>(block.nbas * tiles * width), sycl::range<1>(width)};
+    queue.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        size_t group = item.get_group_linear_id();
+        int shell = group / tiles;
+        size_t g = group % tiles * width + item.get_local_linear_id();
+        size_t ng = block.ngrids;
+        if (g >= ng) return;
+        int run = 0;
+        while (run < runs - 1 && shell >= shells.end[run]) ++run;
+        int l = shells.angular[run];
+        int b = block.bas_indices[shell];
+        auto origin = env.atom_coordx + env.bas_atom[b];
+        double x = block.gridx[g] - origin[0];
+        double y = block.gridx[ng + g] - origin[env.natm];
+        double z = block.gridx[2 * ng + g] - origin[2 * env.natm];
+        auto a = env.env + env.bas_exp[b];
+        auto c = env.env + env.bas_coeff[b];
+        double xx = x*x, yy = y*y, zz = z*z, rr = xx + yy + zz;
+        double radial = 0., slope = 0.;
+        for (int ip = 0; ip < shells.nprim[run]; ++ip) {
+            double term = c[ip] * sycl::exp(-a[ip] * rr);
+            radial += term;
+            slope += term * a[ip];
+        }
+        slope *= -2.;
+
+        // For the real solid harmonic P, differentiate R(r^2) P by
+        // the product rule. Preserve libcint's normalization and order.
+        auto dst = block.data + size_t(block.ao_loc[shell]) * ng + g;
+        size_t stride = size_t(block.nao) * ng;
+        auto put = [=](int k, double factor, double p, double dx, double dy, double dz) {
+            auto ptr = dst + size_t(k) * ng;
+            double amp = radial * factor, grad = slope * factor * p;
+            ptr[0] = amp * p;
+            ptr[stride] = amp * dx + grad * x;
+            ptr[2 * stride] = amp * dy + grad * y;
+            ptr[3 * stride] = amp * dz + grad * z;
+        };
+        if (l == 0) {
+            put(0, 0.282094791773878143, 1., 0., 0., 0.);
+        } else if (l == 1) {
+            constexpr double p = 0.488602511902919921;
+            put(0, p, x, 1., 0., 0.);
+            put(1, p, y, 0., 1., 0.);
+            put(2, p, z, 0., 0., 1.);
+        } else if (l == 2) {
+            constexpr double d = 1.092548430592079070;
+            put(0, d, x*y, y, x, 0.);
+            put(1, d, y*z, 0., z, y);
+            put(2, 0.315391565252520002, 2*zz-xx-yy, -2*x, -2*y, 4*z);
+            put(3, d, x*z, z, 0., x);
+            put(4, .5*d, xx-yy, 2*x, -2*y, 0.);
+        } else {
+            constexpr double f = .590043589926643510, u = 2.890611442640554055;
+            constexpr double v = .457045799464465739, w = .373176332590115391;
+            double h = 4*zz-xx-yy, xy = x*y, xz = x*z, yz = y*z;
+            put(0, f, y*(3*xx-yy), 6*xy, 3*(xx-yy), 0.);
+            put(1, u, x*y*z, yz, xz, xy);
+            put(2, v, y*h, -2*xy, h-2*yy, 8*yz);
+            put(3, w, z*(2*zz-3*(xx+yy)), -6*xz, -6*yz, 3*(2*zz-xx-yy));
+            put(4, v, x*h, h-2*xx, -2*xy, 8*xz);
+            put(5, .5*u, z*(xx-yy), 2*xz, -2*yz, xx-yy);
+            put(6, f, x*(xx-3*yy), 3*(xx-yy), -6*xy, 0.);
+        }
+    });
+    return true;
+}
+
 // Use one work-group per (grid block, shell). A thread per shell leaves
 // small grids with only a handful of groups, each scanning many thousands
 // of points. Here adjacent lanes read adjacent coordinates. A group can
@@ -1856,7 +1950,7 @@ int GDFTeval_gto(double *ao, int deriv, int cart,
                  int *local_ctr_offsets,
                  int *bas, GTOValEnvVars *gto_envs, cudaStream_t stream)
 {
-    BasOffsets offsets;
+    BasOffsets offsets{};
     //DEVICE_INIT(double, d_grids, grids, ngrids * 3);
     offsets.gridx = grids;//d_grids;
     offsets.ngrids = ngrids;
@@ -1865,6 +1959,18 @@ int GDFTeval_gto(double *ao, int deriv, int cart,
     offsets.bas_indices = bas_indices;
     offsets.nbas = local_ctr_offsets[nctr];
     offsets.nao = nao;
+#ifdef USE_SYCL
+    if (deriv == 1 && !cart) {
+        try {
+            if (spherical_deriv1(stream, offsets, *gto_envs, ctr_offsets,
+                                  local_ctr_offsets, nctr, bas))
+                return 0;
+        } catch (const sycl::exception &e) {
+            fprintf(stderr, "SYCL error in GDFTeval_gto: %s\n", e.what());
+            return 1;
+        }
+    }
+#endif
     auto threads = make_block(NG_PER_BLOCK, 1);
     auto blocks  = make_grid((ngrids+NG_PER_BLOCK-1)/NG_PER_BLOCK, 1);
 

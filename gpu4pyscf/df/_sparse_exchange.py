@@ -131,24 +131,34 @@ class Exchange:
     """Compute R[i,o,L] = sum_j B[L,i,j] C[j,o] in scaled split FP16."""
 
     block = 64
+    direct = False
 
     @classmethod
     def plan(cls, df, nao, nocc, available):
         nao, nocc = int(nao), int(nocc)
         source = df._cderi_idx[0]
+        direct = df._cderi[0].dtype == np.float32
         cached = getattr(df, '_sparse_exchange', None)
-        if (cached is not None and cached.source is source
+        if (cached is not None and cached.source is source and cached.direct == direct
                 and (nao, nocc) == (cached.nao, cached.nocc)):
             return cached
-        if (nao > 6144 or len(source) * 4 > nao**2 or not _supported()
-                or not hasattr(libdpnp_helper, 'spk_decode_group')
-                or not df._cderi_scales):
+        if nao > 6144 or not _supported():
             return None
-        blocks = (len(source) + 63) // 64
-        pitch = df._cderi_scales[0].shape[1]
-        shift = {blocks: 6, 4 * blocks: 4, 16 * blocks: 2}.get(pitch)
-        if shift is None:
-            return None
+        if direct:
+            if (len(source) * 3 > nao**2 or available < 2.e9
+                    or not hasattr(libdpnp_helper, 'spk_pack_f32')):
+                return None
+            pitch = shift = None
+        else:
+            if (df._cderi[0].dtype != np.int16 or len(source) * 4 > nao**2
+                    or not hasattr(libdpnp_helper, 'spk_decode_group')
+                    or not df._cderi_scales):
+                return None
+            blocks = (len(source) + 63) // 64
+            pitch = df._cderi_scales[0].shape[1]
+            shift = {blocks: 6, 4 * blocks: 4, 16 * blocks: 2}.get(pitch)
+            if shift is None:
+                return None
         gather, loc, meta, size = _exchange_rows(cp.asnumpy(source), nao)
         padded = _align(nocc, 16)
         # C pairs, B pairs, the projected R and its two split components.
@@ -159,6 +169,7 @@ class Exchange:
             return None
         obj = cls()
         obj.nao, obj.nocc, obj.source = nao, nocc, source
+        obj.direct = direct
         obj.pitch, obj.shift = pitch, shift
         obj.can_split = hasattr(libdpnp_helper, 'spk_split_gemm')
         obj.gather = cp.asarray(gather)
@@ -175,6 +186,8 @@ class Exchange:
         # Preserve the first block for choosing the split-product scale.
         # Start subsequent sums with the tail of the triangular transform.
         offsets = range(0, naux, self.block)
+        if self.direct:
+            return list(offsets)
         return [*offsets[:1], *offsets[:0:-1]]
 
     def blocks(self, df, coeff, scale, rows=None, *, offsets=None):
@@ -184,7 +197,8 @@ class Exchange:
             len(self.gather), self.nocc, _stream())
         if err:
             raise RuntimeError('SYCL exchange coefficient gather failed')
-        q, scales = df._cderi[0], df._cderi_scales[0]
+        q = df._cderi[0]
+        scales = None if self.direct else df._cderi_scales[0]
         # Only exchange-only builds may request a subset. Decode the chosen
         # rows directly rather than gathering a second large integral tensor.
         source = q if rows is None else rows
@@ -193,13 +207,18 @@ class Exchange:
         for p in offsets:
             sub = source[p:p+self.block]
             args = (_ptr(self.loc), _ptr(self.bh), _ptr(self.bl), q.shape[1],
-                    self.block, len(sub), self.pitch, self.shift, ctypes.c_float(scale))
-            if rows is None:
+                    self.block, len(sub))
+            factor = ctypes.c_float(scale)
+            if self.direct:
+                err = libdpnp_helper.spk_pack_f32(
+                    _ptr(sub if rows is None else q), *args, factor,
+                    None if rows is None else _ptr(sub), _stream())
+            elif rows is None:
                 err = libdpnp_helper.spk_decode_group(
-                    _ptr(sub), _ptr(scales[p:]), *args, _stream())
+                    _ptr(sub), _ptr(scales[p:]), *args, self.pitch, self.shift, factor, _stream())
             else:
                 err = libdpnp_helper.spk_decode_selected(
-                    _ptr(q), _ptr(scales), *args, _ptr(sub), _stream())
+                    _ptr(q), _ptr(scales), *args, self.pitch, self.shift, factor, _ptr(sub), _stream())
             if err:
                 raise RuntimeError('SYCL exchange unpack failed')
             yield (self.bh, self.bl), sub

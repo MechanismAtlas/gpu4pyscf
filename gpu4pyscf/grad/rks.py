@@ -215,6 +215,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                   verbose=None, with_lapl=False, device_id=0, motion=None):
     ''' Calculate the gradient of vxc on given device
     '''
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     with cupy.cuda.Device(device_id):
         if dms is not None: dms = cupy.asarray(dms)
         if mo_coeff is not None: mo_coeff = cupy.asarray(mo_coeff)
@@ -240,7 +241,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         dm_mask_buf = cupy.empty(nao*nao)
         if xctype == 'LDA':
             ao_deriv = 1
-            aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao, 1*nocc))
+            aow_buf = cupy.empty(block_size * max(nao, 1*nocc))
             for ao_mask, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
                                                          grid_range=(grid_start, grid_end)):
                 mo_coeff_mask = cupy.take(mo_coeff, idx, axis=0, out=mo_buf[:len(idx)])
@@ -259,10 +260,10 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             _occ_m = mo_occ > 0
             cpos_d = cupy.ascontiguousarray(mo_coeff[:, _occ_m] * cupy.sqrt(mo_occ[_occ_m]))
             cpos_buf = cupy.empty((nao, nocc), dtype=numpy.float64)
-            c_mo_buf = cupy.empty((4, nocc, MIN_BLK_SIZE), dtype=numpy.float64)
-            w_mo_buf = cupy.empty((4, nocc, MIN_BLK_SIZE), dtype=numpy.float64)
+            c_mo_buf = cupy.empty((4, nocc, block_size), dtype=numpy.float64)
+            w_mo_buf = cupy.empty((4, nocc, block_size), dtype=numpy.float64)
             g_mo_buf = cupy.empty((3, nao, nocc), dtype=numpy.float64)
-            rho_buf = cupy.empty((5 if xctype == 'MGGA' else 4, MIN_BLK_SIZE), dtype=numpy.float64)
+            rho_buf = cupy.empty((5 if xctype == 'MGGA' else 4, block_size), dtype=numpy.float64)
             mkl = cupy.cuda.cublas._onemkl()
             use_occupied = xctype == 'MGGA' and getattr(ni, '_device_wb97mv', False)
             project = False
@@ -275,7 +276,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 raise RuntimeError('Moving grids require the projected MGGA gradient')
             start = grid_start
             components = 4 if project else 3
-            aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * components, 4 * nocc, 5))
+            aow_buf = cupy.empty(block_size * max(nao * components, 4 * nocc, 5))
             _tau_map = ((4, 5, 6), (5, 7, 8), (6, 8, 9))
             for ao_mask, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
                                                          grid_range=(grid_start, grid_end)):
@@ -351,7 +352,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
         elif xctype == 'GGA':
 
             ao_deriv = 2
-            aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 2*nocc, 4))
+            aow_buf = cupy.empty(block_size * max(nao * 3, 2*nocc, 4))
             for ao_mask, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
                                                          grid_range=(grid_start, grid_end)):
                 mo_coeff_mask = cupy.take(mo_coeff, idx, axis=0, out=mo_buf[:len(idx)])
@@ -369,7 +370,7 @@ def _get_exc_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
 
         elif xctype == 'MGGA':
             ao_deriv = 2
-            aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 2*nocc, 5))
+            aow_buf = cupy.empty(block_size * max(nao * 3, 2*nocc, 5))
             for ao_mask, idx, weight, _ in ni.block_loop(_sorted_mol, grids, nao, ao_deriv, None,
                                                          grid_range=(grid_start, grid_end)):
                 mo_coeff_mask = cupy.take(mo_coeff, idx, axis=0, out=mo_buf[:len(idx)])
@@ -413,6 +414,7 @@ def _take_occupied_gradient(ni, opt, grids, xc, coeff, occ):
 
 def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             max_memory=2000, verbose=None, motion=None):
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     opt = getattr(ni, 'gdftopt', None)
@@ -470,19 +472,19 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                 _occ_m = mo_o_d > 0
                 cpos_d = cupy.ascontiguousarray(mo_c_d[:, _occ_m] * cupy.sqrt(mo_o_d[_occ_m]))
                 cpos_buf = cupy.empty((nao, nocc), dtype=numpy.float64)
-                c_mo_buf = cupy.empty((4, nocc, MIN_BLK_SIZE), dtype=numpy.float64)
-                w_mo_buf = cupy.empty((4, nocc, MIN_BLK_SIZE), dtype=numpy.float64)
+                c_mo_buf = cupy.empty((4, nocc, block_size), dtype=numpy.float64)
+                w_mo_buf = cupy.empty((4, nocc, block_size), dtype=numpy.float64)
                 g_mo_buf = cupy.empty((3, nao, nocc), dtype=numpy.float64)
-                rho_buf = cupy.empty((5 if xctype == 'MGGA' else 4, MIN_BLK_SIZE), dtype=numpy.float64)
+                rho_buf = cupy.empty((5 if xctype == 'MGGA' else 4, block_size), dtype=numpy.float64)
                 vtmp_buf = cupy.empty(3 * nao * nao) if xctype == 'LDA' else None
                 mo_buf = cupy.empty_like(mo_c_d) if xctype == 'LDA' else None
                 dm_mask_buf = cupy.empty(nao * nao) if xctype == 'LDA' else None
                 if xctype == 'LDA':
-                    aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao, nocc))
+                    aow_buf = cupy.empty(block_size * max(nao, nocc))
                 elif xctype == 'GGA':
-                    aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 4 * nocc, 4))
+                    aow_buf = cupy.empty(block_size * max(nao * 3, 4 * nocc, 4))
                 else:
-                    aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 4 * nocc, 5))
+                    aow_buf = cupy.empty(block_size * max(nao * 3, 4 * nocc, 5))
                 blk_iter = iter(ni.block_loop(
                     _sorted_mol, grids, nao, ao_deriv, None,
                     grid_range=(grid_start, grid_end)))
@@ -606,6 +608,7 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 
 def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                 max_memory=2000, verbose=None, motion=None):
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     xctype = "GGA"
@@ -650,7 +653,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     nlc_pars, fac = nlc_coefs[0]
 
     ao_deriv = 1
-    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= MIN_BLK_SIZE * 2:
+    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= block_size * 2:
         ngrids_nlc = grids.coords.shape[0]
         if getattr(grids, '_coords_host_ref', None) is not grids.coords:
             grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else numpy.asarray(grids.coords)
@@ -751,7 +754,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         cpos_0 = cupy.ascontiguousarray(mo_coeff[:, _occ_m0] * cupy.sqrt(mo_occ[_occ_m0]))
         nocc_nlc = int(cpos_0.shape[1])
         cpos_h = cpos_0.get() if num_devices > 1 else None
-        use_multi = (num_devices > 1 and ngrids_nlc >= MIN_BLK_SIZE * 2)
+        use_multi = (num_devices > 1 and ngrids_nlc >= block_size * 2)
         p2_states = []
         for dev_id in range(num_devices if use_multi else 1):
             gs, ge = numint.gen_grid_range(ngrids_nlc, dev_id) if use_multi else (0, ngrids_nlc)
@@ -763,10 +766,10 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                 vv_d = cupy.asarray(vv_vxc_h[:, gs:ge]) if use_multi else vv_vxc
                 cpos_d = cupy.asarray(cpos_h) if use_multi else cpos_0
                 cpos_buf = cupy.empty((nao, nocc_nlc), dtype=numpy.float64)
-                c_mo_buf = cupy.empty((4, nocc_nlc, MIN_BLK_SIZE), dtype=numpy.float64)
-                w0_buf = cupy.empty((nocc_nlc, MIN_BLK_SIZE), dtype=numpy.float64)
+                c_mo_buf = cupy.empty((4, nocc_nlc, block_size), dtype=numpy.float64)
+                w0_buf = cupy.empty((nocc_nlc, block_size), dtype=numpy.float64)
                 g_mo_buf = cupy.empty((3, nao, nocc_nlc), dtype=numpy.float64)
-                aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 4))
+                aow_buf = cupy.empty(block_size * max(nao * 3, 4))
                 it = iter(ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory,
                                         grid_range=(gs, ge) if use_multi else None))
                 p2_states.append({
@@ -839,7 +842,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
             numint.transpose_sum(native_vnlc)
             ni._native_nlc_matrix = opt.unsort_orbitals(native_vnlc, axis=[0, 1])
         p2_states = None
-    elif num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= MIN_BLK_SIZE * 2:
+    elif num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= block_size * 2:
         ngrids_nlc = grids.coords.shape[0]
         vv_vxc_h = vv_vxc.get()
         dm_h = dm.get() if hasattr(dm, 'get') else numpy.asarray(dm)
@@ -855,7 +858,7 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                 dm_d = cupy.asarray(dm_h)
                 dm_mask_buf = cupy.empty(nao * nao)
                 vtmp_buf = cupy.empty(3 * nao * nao)
-                aow_buf = cupy.empty(MIN_BLK_SIZE * max(nao * 3, 4))
+                aow_buf = cupy.empty(block_size * max(nao * 3, 4))
                 it = iter(ni.block_loop(_sorted_mol, grids, nao, ao_deriv, max_memory, grid_range=(gs, ge)))
                 p2_states.append({
                     'dev': dev_id, 'exc1': exc1_d, 'vv': vv_d, 'dm': dm_d,

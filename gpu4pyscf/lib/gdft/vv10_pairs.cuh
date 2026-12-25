@@ -84,9 +84,9 @@ static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) 
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         double x = a[k].x - b.x, y = a[k].y - b.y, z = a[k].z - b.z;
-        rr[k] = x * x + y * y + z * z;
-        g[k] = a[k].omega * rr[k] + a[k].kappa;
-        h[k] = b.omega * rr[k] + b.kappa;
+        rr[k] = sycl::fma(x, x, sycl::fma(y, y, z * z));
+        g[k] = sycl::fma(a[k].omega, rr[k], a[k].kappa);
+        h[k] = sycl::fma(b.omega, rr[k], b.kappa);
         d[k] = g[k] * h[k] * (g[k] + h[k]);
     }
     double d01 = d[0] * d[1], d23 = d[2] * d[3], prod = d01 * d23;
@@ -117,8 +117,12 @@ static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) 
             out[k].add({ui, ui * rr[k], ei, x, y, z});
             result.add({uj, uj * rr[k], ej, -x, -y, -z});
         } else {
-            out[k].add({ui, ui * rr[k], ei});
-            result.add({uj, uj * rr[k], ej});
+            out[k].u += ui;
+            out[k].w = sycl::fma(ui, rr[k], out[k].w);
+            out[k].e += ei;
+            result.u += uj;
+            result.w = sycl::fma(uj, rr[k], result.w);
+            result.e += ej;
         }
     }
     return result;

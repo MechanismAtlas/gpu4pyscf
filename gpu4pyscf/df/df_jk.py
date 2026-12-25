@@ -728,10 +728,15 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         _use_u16_pair = (_use_split_bf16 or _use_split_fp16)
         _max_blk = 64 if (_use_u16_pair or _use_split_tf32) else 128
         sparse = None
-        if _use_split_fp16 and getattr(dfobj, '_fixed_geometry', False) and nao >= 2048:
-            _max_blk = 32
+        if _use_split_fp16 and getattr(dfobj, '_fixed_geometry', False) and nao >= 1024:
+            if nao >= 2048:
+                _max_blk = 32
+            # Packing pays off when enough occupied orbitals share the
+            # screened AO pairs. Leave the smaller dense builds unchanged.
+            direct = _raw_dt == numpy.float32 and nao < 2048 and nocc >= 80
+            quantized = _raw_dt == numpy.int16 and nao >= 2048
             if (multi_gpu.num_devices == 1 and not with_j and hermi == 1
-                    and nspin == n_dm == 1 and _raw_dt == numpy.int16
+                    and nspin == n_dm == 1 and (quantized or direct)
                     and not hasattr(dms, 'symmetrize')):
                 from gpu4pyscf.df._sparse_exchange import Exchange
                 sparse = Exchange.plan(dfobj, nao, nocc, get_avail_mem(exclude_memory_pool=True))
@@ -892,7 +897,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 # The leading block can dominate many of the subsequent
                 # FP32 row products. Accumulate the smaller contributions
                 # separately and add the eight partial Gram matrices in FP64.
-                if (not coarse and
+                if (not sparse.direct and not coarse and
                         32 * nao**2 < get_avail_mem(exclude_memory_pool=True) // 8):
                     partial_gram = cp.zeros((8, nao, nao), dtype=numpy.float32)
             blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, selected, offsets=offsets)
@@ -1229,7 +1234,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     t1 = log.timer_debug1('vj and vk', *t1)
     return vj, vk
 
-def _coulomb_table(opt, nao, max_bytes):
+def _coulomb_table(opt, nao, max_bytes, lower=None):
     """Tabulate the screened, unwhitened three-center integrals in FP64.
 
     Use the compact table only when pair addresses already index the
@@ -1257,18 +1262,36 @@ def _coulomb_table(opt, nao, max_bytes):
     integrals = cp.empty((len(addr), naux), dtype=numpy.float64)
     for batch, (start, end) in enumerate(zip(offsets, offsets[1:])):
         evaluate(batch, out=integrals[start:end])
-    return integrals, addr, weight
+    # Factor out the auxiliary contraction and the triangular solves.
+    # Only the small matrices C L^-T and L^-T persist alongside the table.
+    # Keep the direct solves if these extra arrays do not fit the budget.
+    transform = None
+    if lower is not None:
+        n = len(lower)
+        if 8 * (len(addr) * naux + n * (n + naux)) <= max_bytes:
+            inv_t = solve_triangular(lower, cp.eye(n), lower=True, overwrite_b=True).T
+            inv_t = cp.ascontiguousarray(inv_t)
+            basis = cp.ascontiguousarray(opt.auxmol.apply_C_dot(inv_t, axis=0))
+            transform = (lower, inv_t, basis)
+    return integrals, addr, weight, transform
 
 
 def _table_j(table, dm, aux, lower):
     """Apply A M^-1 A.T to a symmetric density, with M = lower @ lower.T."""
-    integrals, addr, weight = table
+    integrals, addr, weight, transform = table
     d = dm.ravel()[addr] * (2. * weight)
-    rho = aux.apply_CT_dot(integrals.T @ d)
-    fit = solve_triangular(lower, rho, lower=True)
-    fit = solve_triangular(lower.T, fit, lower=False)
+    rho = integrals.T @ d
+    if transform is not None and transform[0] is lower:
+        _, inv_t, basis = transform
+        white = basis.T @ rho
+        fit = inv_t @ white
+        projected = basis @ white
+    else:
+        fit = solve_triangular(lower, aux.apply_CT_dot(rho), lower=True)
+        fit = solve_triangular(lower.T, fit, lower=False)
+        projected = aux.apply_C_dot(fit)
     j = cp.zeros(dm.size, dtype=dm.dtype)
-    j[addr] = weight * (integrals @ aux.apply_C_dot(fit))
+    j[addr] = weight * (integrals @ projected)
     j = j.reshape(dm.shape)
     return j + j.T, fit
 
@@ -1356,7 +1379,10 @@ def get_j(dfobj, dm, hermi=1):
             # Bound this per-process optimization when several workers
             # share a tile. A rejected plan stays on the direct engine.
             budget = min(1 << 30, get_avail_mem(exclude_memory_pool=True) // 16)
-            dfobj._j_table = _coulomb_table(dfobj.intopt, len(dm), budget)
+            lower = None
+            if len(dm) <= 512 and getattr(dfobj, '_fp64_exchange_fit', False):
+                lower = dfobj._cd_j2c[0]
+            dfobj._j_table = _coulomb_table(dfobj.intopt, len(dm), budget, lower)
             dfobj._tabulate_j = dfobj._j_table is not None
         if dfobj._j_table is not None:
             vj, fit = _table_j(dfobj._j_table, dm, dfobj.intopt.auxmol, dfobj._cd_j2c[0])

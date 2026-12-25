@@ -674,6 +674,7 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                  verbose=None, with_lapl=False, device_id=0, hermi=1):
     ''' nr_rks task on given device
     '''
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     with cupy.cuda.Device(device_id):
         shell_occ = getattr(dm, '_closed_shell', None)
         if dm is not None:
@@ -701,7 +702,7 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             return cupy.zeros((nao, nao)), 0, 0
 
         if mo_coeff is None:
-            buf = cupy.empty(MIN_BLK_SIZE * max(nao, 10))
+            buf = cupy.empty(block_size * max(nao, 10))
             dm_mask_buf = cupy.empty(nao*nao)
         else:
             if num_devices == 1 and shell_occ == mo_occ.size:
@@ -711,9 +712,9 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                 mo_coeff *= mo_occ[mo_occ>0]**.5
             nocc = mo_coeff.shape[1]
             mo_buf = cupy.empty(nao*nocc)
-            buf = cupy.empty(MIN_BLK_SIZE * max(4*nocc, nao, 10))
+            buf = cupy.empty(block_size * max(4*nocc, nao, 10))
 
-        xc_work = cupy.empty((10, MIN_BLK_SIZE))
+        xc_work = cupy.empty((10, block_size))
         nelec = cupy.zeros((), dtype=np.float64)
         excsum = cupy.zeros((), dtype=np.float64)
         wb97mv = None if with_lapl else _device_wb97mv(ni, xc_code, ni.omega)
@@ -749,7 +750,7 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             _exact_rho = True
             _mkl_vxc = cupy.cuda.cublas._onemkl()
             vx = cupy.zeros((nao, nocc), dtype=np.float64)
-            weight_buf = cupy.empty(4 * nocc * MIN_BLK_SIZE, dtype=np.float64)
+            weight_buf = cupy.empty(4 * nocc * block_size, dtype=np.float64)
         else:
             vtmp_buf = cupy.empty(nao*nao)
             vmat = cupy.zeros((nao, nao))
@@ -772,15 +773,15 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             _mkl_vxc = cupy.cuda.cublas._onemkl()
             _gemm_u16_vxc = _mkl_vxc.onemkl_bfgemm_f32 if _use_vxc_sbf16 else _mkl_vxc.onemkl_hgemm_f32
             vtmp_f32_buf = cupy.empty(nao * nao, dtype=np.float32)
-            a_hi_buf = cupy.empty(4 * nao * MIN_BLK_SIZE, dtype=np.uint16)
-            a_lo_buf = cupy.empty(4 * nao * MIN_BLK_SIZE, dtype=np.uint16)
-            weight_size = (4 if _fused_weights else 1) * nao * MIN_BLK_SIZE
+            a_hi_buf = cupy.empty(4 * nao * block_size, dtype=np.uint16)
+            a_lo_buf = cupy.empty(4 * nao * block_size, dtype=np.uint16)
+            weight_size = (4 if _fused_weights else 1) * nao * block_size
             b_hi_buf = cupy.empty(weight_size, dtype=np.uint16)
-            b_lo_buf = cupy.empty(nao * MIN_BLK_SIZE, dtype=np.uint16)
+            b_lo_buf = cupy.empty(nao * block_size, dtype=np.uint16)
             if mo_coeff is not None and not _exact_rho:
                 c_hi_buf = cupy.empty(nao * nocc, dtype=np.uint16)
                 c_lo_buf = cupy.empty(nao * nocc, dtype=np.uint16)
-                rho_f32_buf = cupy.empty(4 * nocc * MIN_BLK_SIZE, dtype=np.float32)
+                rho_f32_buf = cupy.empty(4 * nocc * block_size, dtype=np.float32)
             else:
                 c_hi_buf = c_lo_buf = rho_f32_buf = None
 
@@ -802,14 +803,14 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
         if gradient:
             from gpu4pyscf.lib.cupy_helper import get_avail_mem
             width = max(len(x[1]) for x in grids.get_non0ao_idx(opt))
-            needed = (14 * width + 4 * nocc) * MIN_BLK_SIZE * 8 + mo_coeff.nbytes
+            needed = (14 * width + 4 * nocc) * block_size * 8 + mo_coeff.nbytes
             gradient = width > 0 and needed < get_avail_mem(exclude_memory_pool=True) // 4
         if gradient:
             from gpu4pyscf.grad.rks import _projected_xc_gradient
             ao_deriv = 2
             grad_work = (weight_buf if action else
-                         cupy.empty((4, nocc, MIN_BLK_SIZE), dtype=np.float64))
-            projected = cupy.empty((4, width, MIN_BLK_SIZE), dtype=np.float64)
+                         cupy.empty((4, nocc, block_size), dtype=np.float64))
+            projected = cupy.empty((4, width, block_size), dtype=np.float64)
             grad_block = cupy.empty((width, 3), dtype=np.float64)
             grad_ao = cupy.zeros((nao, 3), dtype=np.float64)
 
@@ -1039,6 +1040,7 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
 
 def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
            max_memory=2000, verbose=None):
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
     xctype = ni._xc_type(xc_code)
@@ -1101,14 +1103,14 @@ def nr_rks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                     mo_d = cupy.asarray(mo_pos_h)
                     dm_d = dm_mask_buf = None
                     mo_buf = cupy.empty(nao * nocc)
-                    buf = cupy.empty(MIN_BLK_SIZE * max(4 * nocc, nao, 10))
+                    buf = cupy.empty(block_size * max(4 * nocc, nao, 10))
                 else:
                     mo_d = mo_buf = None
                     dm_d = cupy.asarray(dms_h)
                     dm_mask_buf = cupy.empty(nao * nao)
-                    buf = cupy.empty(MIN_BLK_SIZE * max(nao, 10))
+                    buf = cupy.empty(block_size * max(nao, 10))
                 vtmp_buf = cupy.empty(nao * nao)
-                xc_work = cupy.empty((10, MIN_BLK_SIZE))
+                xc_work = cupy.empty((10, block_size))
                 blk_iter = iter(ni.block_loop(
                     _sorted_mol, grids, nao, ao_deriv, max_memory=None,
                     grid_range=(grid_start, grid_end)))
@@ -2511,6 +2513,7 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         excsum is the XC functional value.  vmat is the XC potential matrix in
         2D array of shape (nao,nao) where nao is the number of AO functions.
     '''
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     if vv10_emulation_mode is None:
         vv10_emulation_mode = VV10EmulationMode.FULL_DOUBLE
         if (ni.mixed_precision and __config__.BACKEND in ('cuda', 'sycl') and
@@ -2542,7 +2545,7 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         mo_coeff = opt.sort_orbitals(mo_coeff, axis=[1])
 
     ao_deriv = 1
-    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= MIN_BLK_SIZE * 2:
+    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= block_size * 2:
         ngrids_nlc = grids.coords.shape[0]
         if getattr(grids, '_coords_host_ref', None) is not grids.coords:
             grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else np.asarray(grids.coords)
@@ -2624,7 +2627,7 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     vv_vxc = xc_deriv.transform_vxc(rho, vxc, 'GGA', spin=0)
     t1 = log.timer_debug1('transform vxc', *t1)
 
-    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= MIN_BLK_SIZE * 2:
+    if num_devices > 1 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False) and grids.coords.shape[0] >= block_size * 2:
         ngrids_nlc = grids.coords.shape[0]
         vv_vxc_h = vv_vxc.get()
         p2_states = []
@@ -2980,17 +2983,18 @@ def _block_loop(ni, mol, grids, nao=None, deriv=0, max_memory=2000,
         non0tab: dummy argument for compatibility with PySCF
         blksize: if not given, it will be estimated with avail GPU memory.
         buf: dummy argument for compatibility with PySCF
-        grid_range: loop [grid_start, grid_end] in grids only. Both values has to be multiple of MIN_BLK_SIZE.
+        grid_range: loop over [grid_start, grid_end), starting at a block boundary.
         strict_grid_order: retained for callers such as Skala; grid order is
             now always preserved, including blocks with no active AOs.
     '''
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     log = logger.new_logger(mol)
     if grids.coords is None:
         grids.build(with_non0tab=False, sort_grids=True)
     if nao is None:
         nao = mol.nao
     if blksize is not None:
-        assert blksize == MIN_BLK_SIZE
+        assert blksize == block_size
 
     ngrids = grids.size
     if grid_range is None:
@@ -3000,9 +3004,9 @@ def _block_loop(ni, mol, grids, nao=None, deriv=0, max_memory=2000,
     if grid_start >= grid_end:
         return
 
-    assert grid_start % MIN_BLK_SIZE == 0
-    block_start = grid_start // MIN_BLK_SIZE
-    block_end = (grid_end + MIN_BLK_SIZE - 1) // MIN_BLK_SIZE
+    assert grid_start % block_size == 0
+    block_start = grid_start // block_size
+    block_end = (grid_end + block_size - 1) // block_size
 
     device_id = cupy.cuda.Device().id
     log.debug1(f'{grid_start} - {grid_end} grids are calculated on Device {device_id}.')
@@ -3024,7 +3028,7 @@ def _block_loop(ni, mol, grids, nao=None, deriv=0, max_memory=2000,
 
     non0ao_idx = grids.get_non0ao_idx(opt)
     nao_max = max(len(x[1]) for x in non0ao_idx[block_start:block_end])
-    buf = cupy.empty((comp, nao_max, MIN_BLK_SIZE), order='C')
+    buf = cupy.empty((comp, nao_max, block_size), order='C')
     coords_src = grids.coords
     weights_src = grids.weights
     if device_id != 0 and getattr(cupy, '__gpu4pyscf_cupy_facade__', False):
@@ -3045,8 +3049,8 @@ def _block_loop(ni, mol, grids, nao=None, deriv=0, max_memory=2000,
         pad, idx, non0shl_idx, ctr_offsets_slice, ao_loc_slice = non0ao_idx[block_id]
         nao_sub = len(idx)
 
-        ip0 = block_id * MIN_BLK_SIZE - grid_start
-        ip1 = min(ip0 + MIN_BLK_SIZE, local_len)
+        ip0 = block_id * block_size - grid_start
+        ip1 = min(ip0 + block_size, local_len)
         coords = coords_local[ip0:ip1]
         weight = weights_local[ip0:ip1]
 

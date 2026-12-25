@@ -2,6 +2,7 @@
 
 // Private PVC specializations. The portable paths use the same screened
 // AO pairs, the same split precision, and dense oneMKL multiplications.
+#include <type_traits>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #if __has_include(<sycl/ext/oneapi/experimental/prefetch.hpp>)
 #include <sycl/ext/oneapi/experimental/prefetch.hpp>
@@ -25,22 +26,29 @@ namespace jm = sycl::ext::oneapi::experimental::matrix;
 namespace jmi = sycl::ext::intel::experimental::matrix;
 using F = sycl::half;
 using SG = sycl::sub_group;
-__global__ static void decode(const int16_t *q, const float *scale, const int *loc, uint16_t *bh,
+template <typename T>
+__global__ static void decode(const T *q, const float *scale, const int *loc, uint16_t *bh,
                               uint16_t *bl, int np, int dL, int valid, int pitch, int shift,
                               float sc, const int *rows) {
     setup_context();
+    // The FP32 tensor has no per-group scales. Transpose 64 pairs per
+    // workgroup for that layout, retaining 32 for the quantized format.
+    constexpr bool direct = std::is_same_v<T, float>;
+    constexpr int width = direct ? 64 : 32;
     int tid = threadIdx_x;
-    int p0 = blockIdx_x * 32;
+    int p0 = blockIdx_x * width;
     int l0 = blockIdx_y * 64;
-    DECLARE_SHARED(uint32_t, buf, [64][33]);
+    DECLARE_SHARED(uint32_t, buf, [64][width + 1]);
 #pragma unroll
-    for (int s = 0; s < 32 * 64; s += 256) {
-        int x = (tid + s) % 32, y = (tid + s) / 32;
+    for (int s = 0; s < width * 64; s += 256) {
+        int x = (tid + s) % width, y = (tid + s) / width;
         int p = p0 + x, l = l0 + y;
         float val = 0.f;
         if (p < np && l < valid) {
             const size_t row = rows ? rows[l] : l;
-            val = scale[row * pitch + (p >> shift)] * float(q[row * np + p]);
+            val = float(q[row * np + p]);
+            if constexpr (!direct)
+                val *= scale[row * pitch + (p >> shift)];
         }
         uint16_t a, b;
         _split_f32_to_fp16_pair_scaled(val, sc, a, b);
@@ -48,7 +56,7 @@ __global__ static void decode(const int16_t *q, const float *scale, const int *l
     }
     __syncthreads();
 #pragma unroll
-    for (int s = 0; s < 32 * 64; s += 256) {
+    for (int s = 0; s < width * 64; s += 256) {
         int x = (tid + s) % 64, y = (tid + s) / 64;
         int p = p0 + y, l = l0 + x;
         if (p < np && l < dL) {
@@ -216,8 +224,19 @@ extern "C" int spk_decode_selected(const int16_t *q, const float *scale, const i
                                    cudaStream_t stream) {
     auto threads = make_block(256);
     auto blocks = make_grid((np + 31) / 32, (dl + 63) / 64);
-    LAUNCH_KERNEL(sp_k::decode, blocks, threads, 0, stream, q, scale, loc, bh, bl, np, dl, valid,
+    LAUNCH_KERNEL(sp_k::decode<int16_t>, blocks, threads, 0, stream, q, scale, loc, bh, bl, np, dl, valid,
                   pitch, shift, sc, rows);
+    return cudaGetLastError() != cudaSuccess;
+}
+extern "C" int spk_pack_f32(const float *q, const int *loc, uint16_t *bh, uint16_t *bl,
+                            int np, int dl, int valid, float sc, const int *rows,
+                            cudaStream_t stream) {
+    if (dl != 64 || valid <= 0 || valid > dl || np <= 0)
+        return 1;
+    auto threads = make_block(256);
+    auto blocks = make_grid((np + 63) / 64, 1);
+    LAUNCH_KERNEL(sp_k::decode<float>, blocks, threads, 0, stream, q, nullptr, loc, bh, bl,
+                  np, dl, valid, 0, 0, sc, rows);
     return cudaGetLastError() != cudaSuccess;
 }
 extern "C" int spk_decode_group(const int16_t *q, const float *scale, const int *loc,

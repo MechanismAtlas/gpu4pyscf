@@ -323,7 +323,8 @@ def evaluate_omol25(
         if conv_tol_grad is None:
             eff_conv_tol_grad = 5.e-6
     if rks and conv_tol_grad is None:
-        if precise:
+        # In ions, even with light elements, the force can lag the energy.
+        if precise or (compact and mol.charge != 0):
             eff_conv_tol_grad = 1e-4
         elif mol.nao < 1200 or compact:
             # With diffuse valence functions a small energy change can
@@ -395,11 +396,20 @@ def evaluate_omol25(
             has_mm = False
             is_pbc = False
 
+    # With a compact basis, submit fewer batches to each PVC tile.
+    # The mask, integration buffers and gradient must use the same
+    # partition. Only change private grids before building their masks.
+    wide_grid = False
+    if small and mol.nao <= 512 and not grid_response and _workspace is None:
+        from gpu4pyscf.dft import numint
+        wide_grid = numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
     if warm:
         grids_fine = _workspace.grids
     else:
         grids_fine = gen_grid.Grids(mol)
         grids_fine.level = fine_grid_level
+        if wide_grid:
+            grids_fine._rks_block_size = 24576
         grids_fine.build()
 
     use_coarse = (not (singlet_start or high_spin) and dm0 is None
@@ -407,6 +417,8 @@ def evaluate_omol25(
     if use_coarse:
         grids_coarse = gen_grid.Grids(mol)
         grids_coarse.level = coarse_grid_level
+        if wide_grid:
+            grids_coarse._rks_block_size = 24576
         grids_coarse.build()
         mf.grids = grids_coarse
         if coarse_j_auxbasis:
@@ -417,6 +429,8 @@ def evaluate_omol25(
     do_nlc = mf.do_nlc()
     if do_nlc and not warm:
         mf.nlcgrids.level = nlc_grid_level
+        if wide_grid:
+            mf.nlcgrids._rks_block_size = 24576
         mf.nlcgrids.build()
 
     orig_nlc = mf._numint.nr_nlc_vxc
@@ -596,6 +610,7 @@ def evaluate_omol25(
                 (precise and (dm0 is not None or st['cyc'] >= 10))):
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj.cderi_compute_dtype = np.float64
+                obj._sparse_exchange = None
                 obj._loop_work_fp16_by_dev = None
                 obj._sfp16_rhok_by_dev = None
         if spin_projection and st['fine'] and hermi == 1 and hasattr(dm_, 'mo_coeff'):

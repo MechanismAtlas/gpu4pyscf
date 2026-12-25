@@ -406,6 +406,44 @@ class DeviceKernels(unittest.TestCase):
             self.assertIsNone(predict.delta)
             self.assertIsNone(predict.fine_reference)
 
+    def test_spherical_first_derivatives(self):
+        from pyscf import gto
+
+        rng = np.random.default_rng(937)
+        # Include exact centers and a partial work-group in the final block.
+        mol = gto.M(atom='C 0 0 0; O 0 0 1.16', basis='def2-tzvpd', verbose=0)
+        self.assertEqual(mol._bas[:, gto.ANG_OF].max(), 3)
+        xyz = np.vstack([mol.atom_coords(), rng.normal(size=(517, 3))])
+        for cart in (False, True):
+            mol.cart = cart
+            ref = cpu_numint.eval_ao(mol, xyz, deriv=1)
+            out = numint.eval_ao(mol, cp.asarray(xyz), deriv=1)
+            np.testing.assert_allclose(out.get(), ref, rtol=2.e-12, atol=5.e-12)
+
+    def test_private_grid_batches(self):
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid
+
+        mol = gto.M(atom='H 0 0 0; H 0 0 1', basis='def2-tzvpd', verbose=0)
+        original = numint.MIN_BLK_SIZE
+        xyz = np.random.default_rng(717).normal(size=(24593, 3))
+        ni = numint.NumInt()
+        for size in (24576, original):
+            grid = gen_grid.Grids(mol)
+            if size != original:
+                grid._rks_block_size = size
+            grid.coords = cp.asarray(xyz)
+            grid.weights = cp.arange(len(xyz), dtype=np.float64)
+            start = 0
+            for ao, idx, w, coords in numint._block_loop(ni, mol, grid, deriv=1):
+                end = min(start + size, len(xyz))
+                self.assertEqual(ao.shape, (4, len(idx), end - start))
+                np.testing.assert_array_equal(coords.get(), xyz[start:end])
+                np.testing.assert_array_equal(w.get(), np.arange(start, end))
+                start = end
+            self.assertEqual(start, len(xyz))
+        self.assertEqual(numint.MIN_BLK_SIZE, original)
+
     def test_grid_mask(self):
         from gpu4pyscf.dft.gen_grid import _expand_grid_mask
 
@@ -786,7 +824,7 @@ class DeviceKernels(unittest.TestCase):
 
         mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0', basis='def2-tzvpd', verbose=0)
         obj = df.DF(mol, auxbasis='def2-universal-jkfit')
-        obj._fixed_geometry = obj._tabulate_j = True
+        obj._fixed_geometry = obj._tabulate_j = obj._fp64_exchange_fit = True
         obj.build(build_cderi=False)
         self.assertIsNone(df_jk._coulomb_table(obj.intopt, mol.nao, max_bytes=0))
         a = cpu_df.incore.aux_e2(mol, obj.auxmol, aosym='s1').reshape(mol.nao**2, -1)
@@ -801,6 +839,13 @@ class DeviceKernels(unittest.TestCase):
             if table is not None:
                 self.assertIs(obj._j_table, table)
             table = obj._j_table
+            self.assertIsNotNone(table[3])
+            lower = obj._cd_j2c[0]
+            aux = obj.intopt.auxmol
+            fast, fit = df_jk._table_j(table, cp.asarray(dm), aux, lower)
+            direct, plain_fit = df_jk._table_j(table[:3] + (None,), cp.asarray(dm), aux, lower)
+            np.testing.assert_allclose(fast.get(), direct.get(), rtol=1.e-9, atol=2.e-9)
+            np.testing.assert_allclose(fit.get(), plain_fit.get(), rtol=2.e-7, atol=2.e-7)
             ref = a @ np.linalg.solve(m, a.T @ dm.ravel())
             np.testing.assert_allclose(vj.get().ravel(), ref, rtol=1e-9, atol=2e-9)
         obj.reset()
@@ -1629,6 +1674,9 @@ class DeviceKernels(unittest.TestCase):
         df._cderi[0] = cp.zeros_like(df._cderi[0])
         self.assertIsNone(plan.select(df, 64, 2, 2**31))
 
+    def test_sparse_exchange_f32(self):
+        self._check_sparse_exchange(None)
+
     def _check_sparse_exchange(self, groups):
         from gpu4pyscf.df._sparse_exchange import Exchange, _supported
         from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair
@@ -1637,7 +1685,12 @@ class DeviceKernels(unittest.TestCase):
         rng = np.random.default_rng(7)
         # Cover a partial occupied tile and at least four subgroups
         # sharing one packed integral panel.
-        n, o, nl = (173, 71, 71) if groups == 4 else (83, 29, 151)
+        direct = groups is None
+        if direct:
+            n, o, nl = 257, 81, 71
+            groups = 4
+        else:
+            n, o, nl = (173, 71, 71) if groups == 4 else (83, 29, 151)
         i, j = np.tril_indices(n)
         take = (rng.random(len(i)) < .23) | (i == j)
         i, j = i[take], j[take]
@@ -1650,11 +1703,19 @@ class DeviceKernels(unittest.TestCase):
         b = np.zeros((n, n, nl))
         for k in reversed(range(len(i))):
             b[i[k], j[k]] = b[j[k], i[k]] = q[:, k]*sc[:, k//(64 // groups)]
+        if direct:
+            q = q * sc[:, np.arange(len(i)) // (64 // groups)]
+            self.assertEqual(q.dtype, np.float32)
         df = SimpleNamespace(_cderi_idx=(addr, None), _cderi=[cp.asarray(q)],
-                             _cderi_scales=[cp.asarray(sc)])
+                             _cderi_scales=None if direct else [cp.asarray(sc)])
         self.assertIsNone(Exchange.plan(df, n, o, 0))
-        op = Exchange.plan(df, n, o, 2**30)
+        if direct:
+            self.assertIsNone(Exchange.plan(df, n, o, 2**30))
+        op = Exchange.plan(df, n, o, 4 * 2**30)
         self.assertIsNotNone(op)
+        self.assertEqual(op.direct, direct)
+        if direct:
+            self.assertEqual(op.block_order(nl), [0, 64])
         coeff = rng.normal(size=(n, o)).astype(np.float32)
         hi = cp.empty(coeff.shape, dtype=np.uint16)
         lo = cp.empty_like(hi)
@@ -1705,8 +1766,8 @@ class DeviceKernels(unittest.TestCase):
             expected = ref[:, :, start:start+len(sub)]
             np.testing.assert_allclose(out.get()[:, :, :len(sub)], expected, atol=3e-7, rtol=2e-6)
 
-        # A subset in noncontiguous order must decode both the requested
-        # rows and the corresponding scale factors, including the tail.
+        # A subset in noncontiguous order must gather the requested rows
+        # and any associated scale factors, including the tail.
         order = rng.permutation(nl).astype(np.int32)[:-2]
         start = 0
         for _, sub in op.blocks(df, (hi, lo), 8192., cp.asarray(order)):
