@@ -94,8 +94,55 @@ class ExchangePrediction:
             self.state['predicted_step'] = step
 
 
+def _index_library():
+    from gpu4pyscf.lib.onemkl_lapack import libonemkl
+    return libonemkl
+
+
+def _host_indices(addr, nao, limit, wide=False):
+    return (0 < nao <= limit and addr.ndim == 1 and 0 < len(addr) <= nao*nao
+            and (wide or addr.dtype in (np.int32, np.uint32))
+            and addr.flags.c_contiguous and addr.flags.aligned
+            and getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+
+
+def _host_ptr(a):
+    return ctypes.c_void_p(a.ctypes.data)
+
+
+def _first_indices(addr, nao):
+    """Suppress later copies of an unordered pair in a private host array."""
+    if addr.flags.writeable and _host_indices(addr, nao, 8192):
+        first = getattr(_index_library(), 'exchange_first', None)
+        if first is not None and first(_host_ptr(addr), len(addr), nao):
+            return addr
+    i, j = np.divmod(addr, nao)
+    key = np.minimum(i, j) * nao + np.maximum(i, j)
+    _, first = np.unique(key, return_index=True)
+    keep = np.zeros(len(addr), dtype=bool)
+    keep[first] = True
+    addr[~keep] = -1
+    return addr
+
+
 def _exchange_rows(addr, nao):
     """Group AO rows with identical sparsity, keeping j in ascending order."""
+    if _host_indices(addr, nao, 6144):
+        plan = getattr(_index_library(), 'exchange_rows', None)
+        if plan is not None:
+            # Each stored pair occurs in at most two rows. Each unique
+            # row needs at most 15 further entries for panel padding.
+            gather = np.empty(2*len(addr) + 15*nao, dtype=np.int32)
+            loc = np.empty((len(addr), 2), dtype=np.int32)
+            meta = np.empty((nao, 4), dtype=np.int32)
+            counts = np.empty(2, dtype=np.int32)
+            if plan(_host_ptr(addr), len(addr), nao, _host_ptr(gather),
+                    _host_ptr(loc), _host_ptr(meta), _host_ptr(counts)):
+                return gather[:counts[0]], loc, meta, int(counts[1])
+    return _exchange_rows_numpy(addr, nao)
+
+
+def _exchange_rows_numpy(addr, nao):
     i, j = np.divmod(addr, nao)
     ids = np.arange(len(addr), dtype=np.int32)
     source = np.full((nao, nao), -1, dtype=np.int32)
@@ -267,6 +314,22 @@ class Exchange:
 
 def _gradient_rows(addr, nao):
     """Index the output by (j, i // 32). Negative slots are skipped."""
+    # Rys gradient indices can be 64-bit even on a small system.
+    wide = addr.dtype == np.int64
+    if _host_indices(addr, nao, 8192, wide):
+        name = 'exchange_gradient_rows64' if wide else 'exchange_gradient_rows'
+        plan = getattr(_index_library(), name, None)
+        if plan is not None:
+            count = min(len(addr), nao * ((nao + 31) // 32))
+            jobs = np.empty((count, 2), dtype=np.int32)
+            slots = np.empty((count, 32), dtype=np.int32)
+            used = plan(_host_ptr(addr), len(addr), nao, _host_ptr(jobs), _host_ptr(slots))
+            if used > 0:
+                return jobs[:used], slots[:used]
+    return _gradient_rows_numpy(addr, nao)
+
+
+def _gradient_rows_numpy(addr, nao):
     i, j = np.divmod(addr, nao)
     blocks = (nao + 31) // 32
     keys = j * blocks + i // 32
@@ -307,6 +370,29 @@ class ExchangeGradient:
         obj.bl = cp.empty_like(obj.bh)
         return obj
 
+    def prepare_projection(self):
+        """Reserve the transposed split density instead of a dense AO product."""
+        self._project = getattr(libdpnp_helper, 'sycl_spgrad_project', None)
+        if self._project is None or self.nocc > 1024:
+            return False
+        self._d_hi = cp.empty((64, self.padded, self.padded), dtype=np.uint16)
+        self._d_lo = cp.empty_like(self._d_hi)
+        return True
+
+    def project(self, density, alpha, out):
+        # Factor the density into the same three split BF16 products.
+        # The first projection writes both halves of the packed second
+        # operand directly, including zeros on every ragged edge.
+        dk = len(density)
+        assert density.shape == (dk, self.nocc, self.nocc) and 0 < dk <= 64
+        assert density.flags.c_contiguous and density.dtype == np.float32
+        err = self._project(
+            _ptr(self.ah), _ptr(self.al), _ptr(density), _ptr(self._d_hi), _ptr(self._d_lo),
+            _ptr(self.bh), _ptr(self.bl), self.nao, self.nocc, self.padded, dk, _stream())
+        if err:
+            raise RuntimeError('SYCL exchange gradient projection failed')
+        self._contract(dk, alpha, out)
+
     def contract(self, tmp, alpha, out):
         # Transpose and split the first contraction, zeroing both ragged
         # dimensions. The final output is a *view* of a wider Rys batch.
@@ -317,6 +403,10 @@ class ExchangeGradient:
             self.padded, dk, 64, _stream())
         if err:
             raise RuntimeError('SYCL exchange gradient transform failed')
+        self._contract(dk, alpha, out)
+
+    def _contract(self, dk, alpha, out):
+        assert out.shape[1] == dk and out.strides[1] == 8 and out.dtype == np.float64
         err = libdpnp_helper.sycl_spgrad(
             _ptr(self.ah), _ptr(self.al), _ptr(self.bh), _ptr(self.bl), _ptr(out),
             _ptr(self.ij), _ptr(self.slots), len(self.ij), self.padded, dk,

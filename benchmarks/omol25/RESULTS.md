@@ -10,7 +10,7 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [ninth PVC checkpoint](#ninth-pvc-checkpoint) for the latest
+See the [tenth PVC checkpoint](#tenth-pvc-checkpoint) for the latest
 throughput, verification and timing breakdown.
 
 ## Starting point
@@ -1499,3 +1499,148 @@ On the first neutral panel the eighth build (`33c_Neu39`) passed
 140 of 144 checks against FP64. The maximum force discrepancy fell
 from 6.9561 to 1.6964 meV/Å on the ninth build, with both maxima
 rounded up. Evaluation wall time fell from 54.24 to 49.18 s.
+
+## Tenth PVC checkpoint
+
+On the enzyme the 12-tile node completed 12 cold evaluations in
+52.91 s and 48 consecutive evaluations in 174.71 s. Each evaluation
+starts from its own initial density. All comparisons here use the
+project reference. The [independent label audit](COMPATIBILITY.md)
+still rules out treating these calculations as interchangeable with
+the published OMol25 labels.
+
+| Measurement | Original | Ninth | Tenth | Speedup over original |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 41.94 | 41.98 | 3.80× |
+| Twelve cold workers, wall, s | 198.22 | 54.16 | 52.91 | 3.75× |
+| Twelve cold workers, mean evaluation, s | 173.91 | 46.44 | 45.46 | 3.83× |
+| Cold wall rate, frames per node-hour | 217.9 | 797.6 | 816.5 | 3.75× |
+| Mean evaluation rate, frames per node-hour | 248.4 | 930.2 | 950.2 | 3.83× |
+| Sustained wall rate, frames per node-hour | — | 965.1 | 989.1 | — |
+
+The single-tile time includes 33.87 s in SCF, 7.30 s in the QM
+gradient and 0.05 s in the MM gradient. It needed 12 cycles. All twelve cold workers needed 12 cycles here. In the
+sustained run the mean evaluation time was 43.26 s. All 48 evaluations
+took 12 cycles.
+
+For fixed geometry all 12 native fields and 60 charge changes passed.
+On changed fields, SCF and gradients averaged 21.20 s, with a range of
+15.64 to 28.28 s. Including setup, they averaged 21.25 s. Half charge,
+vacuum, random, local and quadrupole changes needed 6, 7, 5, 4 and
+2 cycles respectively on each tile.
+
+### Packed throughput on the tenth build
+
+| Atoms | Workers per tile | Timed / total | Wall, s | Ninth per tile-hour | Tenth per tile-hour | Tenth per node-hour | Speedup over original |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 23.835 | 4,661.6 | 4,531.1 | 54,373 | 5.03× |
+| 42 | 4 | 192 / 240 | 42.294 | 1,359.4 | 1,361.9 | 16,343 | 3.40× |
+| 63 | 2 | 96 / 120 | 61.629 | 461.7 | 467.3 | 5,608 | 2.79× |
+
+All 792 evaluations passed, including the warmups. No worker ran
+out of HBM. The largest absolute differences were 0.001763 meV/atom
+and 1.052 meV/Å. These rates describe these three repeated fixtures.
+A stream of distinct structures varies in basis size and SCF cost.
+
+### What changed in the tenth build
+
+* The packed exchange gradient now uses a SYCL matrix kernel for
+  its first projection. It writes the split coefficients directly
+  in the layout needed by the second contraction. The previous path
+  wrote a full intermediate and then packed it. The new tests cover
+  nonsymmetric inputs and partial final blocks.
+* C++ builds the pair lists for exchange and its derivatives. A
+  first-occurrence map preserves the original choice of scale when
+  both orders of a pair are present.
+* The occupied-space solve, its spectral check and reconstruction
+  now share one SYCL workspace. The solver estimates a momentum
+  coefficient from two ordinary iterations. If a check fails,
+  the evaluator diagonalizes the full matrix.
+
+### Numerical checks for the tenth build
+
+The two certification scripts passed 10/10 and 12/12. The core
+SYCL suite passed 69 tests and the additional suite passed 97.
+The table shows maximum absolute differences from FP64.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1676 | — |
+| Iodomethane | 0.057115 | 0.7604 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2447 | — |
+| Zinc complex | 0.017076 | 0.3575 | — |
+| Iron quintet | 0.001793 | 0.0685 | — |
+| Enzyme, one cold evaluation | 0.005638 | 2.7669 | — |
+| Enzyme, twelve cold workers | 0.005496 | 2.8171 | — |
+| Enzyme, sustained | 0.005587 | 2.8066 | 0.2243 |
+| Enzyme, 24 displaced geometries | 0.009073 | 3.9513 | 0.4740 |
+| Native and changed charges | 0.007055 | 3.4418 | 0.4230 |
+| Small systems, 60 evaluations | 0.057115 | 0.8420 | — |
+
+An independent PySCF calculation on CPU compared the same 20
+small-system geometries with fixed quadrature weights and full
+auxiliary-basis response for each path.
+
+| Aurora result vs CPU | Passed | Max energy, meV/atom | Max force, meV/Å |
+|---|---:|---:|---:|
+| FP64 | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001772 | 0.42187 |
+| i16 | 20/20 | 0.056665 | 0.85617 |
+| f32 | 20/20 | 0.001984 | 0.83194 |
+
+### Component times for the tenth build
+
+Instrumented wall times in seconds use the same categories as the
+ninth build. On the tenth build all 24 profiles passed and the
+largest unassigned interval was below 57 microseconds. The original
+63-atom profiles failed the force test. Their timings only describe
+the original cost. See the [original profile details](#fourth-pvc-checkpoint)
+for the evaluation boundaries. The semilocal potential includes the
+fused portion of its gradient.
+
+| Work | 21 original | 21 tenth | 42 original | 42 tenth | 63 original | 63 tenth | 136 original | 136 tenth |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 | 0.215 | 0.823 | 0.438 | 1.662 | 2.027 | 40.020 | 10.335 |
+| Coulomb builds and solves | 0.560 | 0.318 | 0.943 | 0.707 | 2.631 | 1.236 | 23.321 | 3.847 |
+| Density-fitting construction | 0.799 | 0.432 | 0.975 | 0.867 | 1.489 | 0.933 | 18.822 | 9.561 |
+| Integral setup | 1.131 | 0.105 | 1.157 | 0.131 | 1.252 | 0.153 | 8.013 | 0.498 |
+| Semilocal potential and grid setup | 2.532 | 0.438 | 2.391 | 1.054 | 5.038 | 2.521 | 17.793 | 7.768 |
+| VV10 potential and gradient | 0.216 | 0.142 | 0.579 | 0.405 | 0.919 | 1.082 | 5.157 | 3.514 |
+| Overlap and orbital solves | 0.718 | 0.179 | 1.166 | 0.284 | 1.930 | 0.539 | 14.915 | 2.215 |
+| SCF updates and initial density | 0.285 | 0.339 | 0.307 | 0.412 | 0.439 | 0.637 | 1.013 | 1.369 |
+| Core Hamiltonian and embedding | 0.177 | 0.035 | 0.172 | 0.050 | 0.236 | 0.081 | 1.759 | 0.256 |
+| Semilocal gradient | 0.180 | 0.003 | 0.548 | 0.003 | 0.913 | 0.004 | 4.405 | 0.006 |
+| Occupied fitting for forces | 0.083 | 0.054 | 0.147 | 0.016 | 0.513 | 0.041 | 8.429 | 0.806 |
+| Rys derivatives including embedding | 0.162 | 0.102 | 0.451 | 0.249 | 1.057 | 0.477 | 13.723 | 2.028 |
+| Other Coulomb and exchange forces | 0.473 | 0.247 | 0.630 | 0.341 | 0.985 | 0.872 | 9.859 | 2.900 |
+| Other gradient and evaluation | 0.385 | 0.415 | 0.465 | 0.480 | 0.390 | 0.450 | 0.590 | 0.104 |
+| Total | 8.619 | 3.025 | 10.752 | 5.438 | 19.454 | 11.054 | 167.818 | 45.207 |
+| Mean cycles | 10.500 | 10.000 | 8.000 | 11.000 | 12.500 | 15.000 | 14.500 | 12.000 |
+
+PBS 9259224 ran the tests under prefix `022mja9z00fj1d807lk638qf`.
+The run suffixes were `343z8a` through `343z8l`, `343z8m0` and `343z8m1`.
+The `Maple58` source archive has SHA-256
+`6967af19908cadfdd533c5cb0e676c70824f8ed2d5e641e801df030c0a2499e5`.
+The 51 test and implementation files matched the checkout, with
+sorted manifest hash
+`77012bdcf804c7f1ba568856fbd06ff286d466ecd6081225cc8dd035dad8bc50`.
+All 14 libraries matched a clean build (`CleanForge58`) on this node.
+
+### Checks on 446 training geometries
+
+We also ran 446 distinct structures from the three additional panels in the
+[label audit](COMPATIBILITY.md#expanded-comparison-with-published-labels).
+Only geometry, charge and spin inputs were available to the workers.
+All passed against independent FP64 controls. Only 2 met both limits
+against the published labels. The training split supplied the inputs.
+
+| Panel | FP64 passes | Max energy, meV/atom | Max force, meV/Å | Evaluation wall, s | End to end, s |
+|---|---:|---:|---:|---:|---:|
+| First neutral | 144/144 | 0.001571 | 1.6963 | 49.042 | 51.500 |
+| Second neutral | 192/192 | 0.001812 | 1.7656 | 67.935 | 70.248 |
+| Charged | 110/110 | 0.004052 | 3.3751 | 38.871 | 41.139 |
+
+Each panel ran once with 12 workers on PBS 9259224. The suffixes
+were `343z90_Maple58`, `343z91_Maple58` and `343z92_Maple58`. These runs used
+one worker per tile. The timings include the imbalance in work
+among tiles and are separate from the packed throughput measurements.

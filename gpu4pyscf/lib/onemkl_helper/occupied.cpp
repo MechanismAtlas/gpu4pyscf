@@ -244,3 +244,151 @@ extern "C" int onemkl_occupied_ritz(const double *u, const double *top, const do
         return 0;
     }
 }
+
+extern "C" int onemkl_positive_shift(const double *, double *, int, double);
+
+int iterate_occupied_graph(const double *, const double *, double *, double *, double *, int, int,
+                           int, double, bool);
+
+namespace occupied_frame {
+// A, B and C are row-major. oneMKL views them as the transposes.
+static void product(int m, int n, int k, const double *a, int lda, const double *b, int ldb,
+                    double *c, int ldc, bool ta = false, bool tb = false, double alpha = 1.,
+                    double beta = 0.) {
+    onemkl_dgemm(tb, ta, n, m, k, alpha, b, ldb, a, lda, beta, c, ldc);
+}
+
+// R is a rows x n reference with R^T S R = I in the retained overlap
+// subspace. The occupied block has o columns. Return both the canonical
+// occupied orbitals and the orthonormal complement for the SCF residual.
+int solve(sycl::queue &q, int rows, int n, int o, const double *h, bool transpose,
+          const double *ref, double *energy, double *coeff, double *work, long capacity,
+          int maxiter, double tol) {
+    int v = n - o, p = o * o, vo = v * o, no = n * o;
+    constexpr int block = 256;
+    // Reuse scratch for H R, the graph solve, the positivity
+    // certificate and the complementary subspace in succession.
+    int size = std::max({rows * n, 3 * vo + (vo + block - 1) / block + 1,
+                         3 * v * v + v + (v * v + block - 1) / block,
+                         2 * rows * o + no + vo + 4 * p + 1});
+    if (capacity < n * n + vo + no + 3 * p + o + size) return 0;
+    double *f = work, *u = f + n * n, *w = u + vo, *factors = w + no;
+    double *scratch = factors + 3 * p + o;
+    product(rows, n, rows, h, rows, ref, n, scratch, n, transpose);
+    product(n, n, rows, ref, n, scratch, n, f, n, true);
+    q.parallel_for(sycl::range<1>(n * n), [=](sycl::id<1> ix) {
+        int i = ix[0] / n, j = ix[0] % n;
+        if (i < j) {
+            double a = .5 * (f[i * n + j] + f[j * n + i]);
+            f[i * n + j] = f[j * n + i] = a;
+        }
+    });
+    // Use the same diagonal gap and initial graph as the array solver.
+    double *inverse = scratch, *storage = inverse + vo;
+    q.parallel_for(sycl::nd_range<1>(block, block), [=](sycl::nd_item<1> it) {
+        double lo = INFINITY, hi = -INFINITY;
+        for (int i = it.get_local_linear_id(); i < n; i += block) {
+            double x = f[i * (n + 1)];
+            if (i < o)
+                hi = sycl::isfinite(x) ? sycl::fmax(hi, x) : INFINITY;
+            else
+                lo = sycl::isfinite(x) ? sycl::fmin(lo, x) : -INFINITY;
+        }
+        lo = sycl::reduce_over_group(it.get_group(), lo, sycl::minimum<double>());
+        hi = sycl::reduce_over_group(it.get_group(), hi, sycl::maximum<double>());
+        if (!it.get_local_linear_id()) {
+            storage[0] = lo;
+            storage[1] = hi;
+        }
+    });
+    double gap[2];
+    q.memcpy(gap, storage, sizeof(gap)).wait_and_throw();
+    if (!(gap[0] - gap[1] > .01)) return 0;
+    q.parallel_for(sycl::range<1>(vo), [=](sycl::id<1> ix) {
+        int t = ix[0], i = t / o + o, j = t % o;
+        double inv = 1. / (f[i * (n + 1)] - f[j * (n + 1)]);
+        inverse[t] = inv;
+        u[t] = -f[i * n + j] * inv;
+    });
+    int steps = iterate_occupied_graph(f, inverse, u, w, storage, n, o, maxiter, tol, true);
+    if (steps <= 0) return steps;
+    int ok = onemkl_occupied_ritz(u, w, w + p, factors, v, o);
+    if (ok <= 0) return ok;
+    double *rot = factors, *a = rot + p, *b = a + p, *eo = b + p;
+    double homo = 0.;
+    q.memcpy(&homo, eo + o - 1, sizeof(double)).wait_and_throw();
+    if (!(gap[0] - homo > .005)) return 0;
+    q.parallel_for(sycl::range<1>(v * v), [=](sycl::id<1> ix) {
+        int t = ix[0];
+        scratch[t] = f[(t / v + o) * n + o + t % v];
+    });
+    ok = onemkl_positive_shift(scratch, scratch + v * v, v, homo + 1.e-7);
+    if (ok <= 0) return ok;
+
+    // Let P = R [I;U], M = A-B, Z = [I;0] M + [I;U] B.
+    // The virtual columns are Rv - R Z U^T. Work in the original
+    // reference coordinates to recover the diagonal of their Fock
+    // matrix without forming the full virtual block a second time.
+    double *proj = scratch, *rz = proj + rows * o, *fz = rz + rows * o;
+    double *uz = fz + no, *m = uz + vo, *buf = m + p, *zfz = buf + p, *flag = zfz + p;
+    q.parallel_for(sycl::range<1>(p), [=](sycl::id<1> i) { m[i] = a[i] - b[i]; });
+    // FZ = F[:, :o] M + W B, W = F [I;U].
+    product(n, o, o, f, n, m, o, fz, o);
+    product(n, o, o, w, o, b, o, fz, o, false, false, 1., 1.);
+    product(o, o, o, a, o, fz, o, zfz, o, true);
+    product(o, o, v, u, o, fz + p, o, buf, o, true);
+    product(o, o, o, b, o, buf, o, zfz, o, true, false, 1., 1.);
+    product(v, o, o, u, o, zfz, o, uz, o);
+    q.memcpy(energy, eo, o * sizeof(double));
+    q.parallel_for(sycl::range<1>(v), [=](sycl::id<1> ix) {
+        int t = ix[0];
+        double delta = 0.;
+        for (int j = 0; j < o; ++j) {
+            int i = t * o + j;
+            delta += u[i] * (uz[i] - 2. * fz[p + i]);
+        }
+        energy[o + t] = f[(o + t) * (n + 1)] + delta;
+    });
+    q.parallel_for(sycl::nd_range<1>(block, block), [=](sycl::nd_item<1> it) {
+        bool bad = false;
+        for (int i = o + it.get_local_linear_id(); i < n; i += block)
+            bad |= !(energy[i] > homo && sycl::isfinite(energy[i]));
+        bool any = sycl::any_of_group(it.get_group(), bad);
+        if (!it.get_local_linear_id()) *flag = any ? 0. : 1.;
+    });
+    product(rows, o, v, ref + o, n, u, o, proj, o);
+    q.parallel_for(sycl::range<1>(rows * o), [=](sycl::id<1> ix) {
+        int t = ix[0];
+        proj[t] += ref[t / o * n + t % o];
+    });
+    product(rows, o, o, proj, o, rot, o, coeff, n);
+    product(rows, o, o, ref, n, m, o, rz, o);
+    product(rows, o, o, proj, o, b, o, rz, o, false, false, 1., 1.);
+    // Only the virtual portion is copied. The occupied columns have
+    // already been rotated directly into their strided output.
+    q.parallel_for(sycl::range<1>(rows * v), [=](sycl::id<1> ix) {
+        int t = ix[0], k = t / v * n + o + t % v;
+        coeff[k] = ref[k];
+    });
+    product(rows, v, o, rz, o, u, o, coeff + o, n, false, true, -1., 1.);
+    double valid = 0.;
+    q.memcpy(&valid, flag, sizeof(double)).wait_and_throw();
+    return valid == 1. ? steps : 0;
+}
+} // namespace occupied_frame
+
+extern "C" int onemkl_occupied_frame(int rows, int n, int o, int transpose, const double *h,
+                                     const double *ref, double *energy, double *coeff,
+                                     double *work, long capacity, int maxiter, double tol) {
+    if (rows < n || rows > 4608 || n <= o || n > 4096 || o < 1 || o > 384 || !h || !ref ||
+        !energy || !coeff || !work || maxiter < 1 || !std::isfinite(tol) || tol <= 0.)
+        return 0;
+    try {
+        auto &q = *sycl_get_queue();
+        if (!q.is_in_order()) return 0;
+        return occupied_frame::solve(q, rows, n, o, h, transpose != 0, ref, energy, coeff, work,
+                                     capacity, maxiter, tol);
+    } catch (const std::exception &) {
+        return -1;
+    }
+}

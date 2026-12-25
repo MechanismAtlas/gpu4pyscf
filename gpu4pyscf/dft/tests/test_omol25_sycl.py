@@ -410,6 +410,119 @@ class DeviceKernels(unittest.TestCase):
         self.assertIsNone(_host_ritz(args[0], args[1].T, args[2]))
         self.assertIsNone(_host_ritz(args[0], args[1], args[2][:-1]))
 
+    def test_packed_exchange_gradient(self):
+        from gpu4pyscf.df._sparse_exchange import ExchangeGradient, _supported
+
+        if not _supported():
+            self.skipTest('The packed gradient requires PVC matrix support')
+        rng = np.random.default_rng(5716)
+        for n, o in ((67, 17), (96, 48), (131, 79)):
+            address = rng.choice(n*n, n*n//5, replace=False).astype(np.int64)
+            i, j = np.divmod(address, n)
+            c = rng.normal(scale=.06, size=(n, o)).astype(np.float32)
+            obj = ExchangeGradient.plan(cp.asarray(address), cp.asarray(c))
+            self.assertIsNotNone(obj)
+            self.assertTrue(obj.prepare_projection())
+            for dk in (64, 1, 35):
+                # Deliberately nonsymmetric so a swapped orbital index
+                # is detectable. Reuse the buffers across partial blocks.
+                d = rng.normal(scale=.04, size=(dk, o, o)).astype(np.float32)
+                full = cp.full((len(i), dk+9), 7., dtype=np.float64)
+                obj.project(cp.asarray(d), -.5, full[:, 3:3+dk])
+                actual = full.get()
+                np.testing.assert_array_equal(actual[:, :3], 7.)
+                np.testing.assert_array_equal(actual[:, 3+dk:], 7.)
+                ref = -.5 * (c.astype(np.float64) @ d.astype(np.float64) @ c.T)
+                pred = actual[:, 3:3+dk].T
+                self.assertLess(np.linalg.norm(pred - ref[:, i, j]) / np.linalg.norm(ref[:, i, j]),
+                                3.e-5)
+                for halves in (obj.bh, obj.bl):
+                    packed = halves.get().reshape(n, obj.padded//2, 64, 2)
+                    packed = packed.transpose(0, 1, 3, 2).reshape(n, obj.padded, 64)
+                    np.testing.assert_array_equal(packed[:, o:], 0)
+                    np.testing.assert_array_equal(packed[:, :, dk:], 0)
+
+
+    def test_sparse_pair_maps(self):
+        from gpu4pyscf.df import _sparse_exchange as sp
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+        for fn in ('exchange_first', 'exchange_rows', 'exchange_gradient_rows',
+                   'exchange_gradient_rows64'):
+            self.assertTrue(hasattr(libonemkl, fn))
+        # Cross both word and job boundaries and repeat an entire row
+        # pattern, keeping the input orientations in random order.
+        rng = np.random.default_rng(5161)
+        for n in (1, 31, 32, 33, 63, 64, 65, 129, 514):
+            mask = rng.random((n, n)) < .13
+            if n > 2:
+                mask[0] = mask[-1]
+                mask[:, 0] = mask[:, -1]
+                mask[0, -1] = mask[-1, 0] = True
+            mask[0, 0] = True
+            a = rng.permutation(np.flatnonzero(mask)).astype(np.int32)
+            before = a.copy()
+            got = sp._exchange_rows(a, n)
+            ref = sp._exchange_rows_numpy(a, n)
+            for actual, expect in zip(got, ref):
+                np.testing.assert_array_equal(actual, expect)
+            for dtype in (np.int32, np.int64):
+                jobs, slots = sp._gradient_rows(a.astype(dtype), n)
+                for actual, expect in zip((jobs, slots), sp._gradient_rows_numpy(a, n)):
+                    np.testing.assert_array_equal(actual, expect)
+                    self.assertEqual(actual.dtype, np.int32)
+            np.testing.assert_array_equal(a, before)
+            i, j = np.divmod(a, n)
+            unique = np.minimum(i, j)*n + np.maximum(i, j)
+            _, first = np.unique(unique, return_index=True)
+            expected = np.full_like(a, -1)
+            expected[first] = a[first]
+            np.testing.assert_array_equal(sp._first_indices(a.copy(), n), expected)
+        # Duplicate directed input is unsupported in the gradient.
+        duplicate = np.array([2, 2, 5], dtype=np.int64)
+        self.assertIsNone(sp._gradient_rows(duplicate, 5))
+
+    def test_native_occupied_frame(self):
+        from gpu4pyscf.dft._omol25_scf import _native_occupied
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+        if not hasattr(libonemkl, 'onemkl_occupied_ritz'):
+            self.skipTest('The occupied solver requires the oneMKL TBB backend')
+        self.assertTrue(hasattr(libonemkl, 'onemkl_occupied_frame'))
+        # Use a rectangular, nonidentity reference with a nontrivial
+        # overlap metric. The retained-space Fock matrix is known.
+        m, n, o = 523, 517, 43
+        rng = np.random.default_rng(537)
+        q, _ = np.linalg.qr(rng.normal(size=(m, n)))
+        scale = np.linspace(.8, 1.2, m)
+        ref = q / scale[:, None]
+        r = cp.asarray(np.ascontiguousarray(ref))
+        d = np.r_[np.linspace(-3., -.4, o), np.linspace(.15, 2., n - o)]
+        a = rng.normal(scale=.0005, size=(n, n))
+        f = np.diag(d) + a + a.T
+        h = cp.asarray(((q @ f @ q.T) * scale) * scale[:, None])
+        self.assertIsNone(_native_occupied(h, r, o, 1.e-10, 1))
+        self.assertIs(_native_occupied(h, r, 0, 1.e-10, 48), NotImplemented)
+        w, u = np.linalg.eigh(f)
+        target = ref @ u[:, :o]
+        for matrix in (h, h.T):
+            e, v = _native_occupied(matrix, r, o, 1.e-10, 48)
+            e, v = e.get(), v.get()
+            z = q.T @ (v * scale[:, None])
+            np.testing.assert_allclose(e[:o], w[:o], atol=1.e-10, rtol=0.)
+            np.testing.assert_allclose(z.T @ z, np.eye(n), atol=1.e-10)
+            np.testing.assert_allclose(f @ z[:, :o], z[:, :o] * e[:o], atol=1.e-10, rtol=0.)
+            np.testing.assert_allclose(v[:, :o] @ v[:, :o].T, target @ target.T, atol=2.e-10)
+            np.testing.assert_allclose(np.diag(z.T @ f @ z), e, atol=1.e-10, rtol=0.)
+        # A perfectly stationary graph can span the wrong states.
+        # Keep the diagonal gap open and move a virtual eigenvalue
+        # below the HOMO with an off-diagonal coupling.
+        f = np.diag(d)
+        f[o, o+1] = f[o+1, o] = 1.
+        h = cp.asarray(((q @ f @ q.T) * scale) * scale[:, None])
+        self.assertIsNone(_native_occupied(h, r, o, 1.e-10, 48))
+
+
     def test_graph_residual(self):
         from gpu4pyscf.dft._omol25_scf import _occupied_eig
         from gpu4pyscf.lib.onemkl_lapack import libonemkl

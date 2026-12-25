@@ -380,13 +380,8 @@ class DF(lib.StreamObject):
             # single writer even when the two values use different scales.
             cached = getattr(self, '_unpack_indices', None)
             if cached is None or cached[0] is not src_idx:
-                addr = cp.asnumpy(pair_idx).copy()
-                i, j = np.divmod(addr, nao)
-                key = np.minimum(i, j) * nao + np.maximum(i, j)
-                _, first = np.unique(key, return_index=True)
-                keep = np.zeros(npairs, dtype=bool)
-                keep[first] = True
-                addr[~keep] = -1
+                from gpu4pyscf.df._sparse_exchange import _first_indices
+                addr = _first_indices(cp.asnumpy(pair_idx).copy(), nao)
                 cached = self._unpack_indices = (src_idx, cp.asarray(addr))
             pair_idx = cached[1]
         if on_gpu:

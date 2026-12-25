@@ -155,9 +155,10 @@ extern "C" int onemkl_positive_shift(const double* f, double* buffer, int n, dou
 // F is row-major n x n. U and the reciprocal gaps have (n-o) x o entries.
 // Return the iteration count, zero for a full solve or -1 on a backend error.
 // On success both U and W = F [I; U] refer to the same, tested iterate.
-extern "C" int onemkl_occupied_graph(const double* f, const double* inv_gap,
-                                     double* u0, double* w, double* work,
-                                     int n, int o, int maxiter, double tol) {
+int iterate_occupied_graph(const double* f, const double* inv_gap,
+                           double* u0, double* w, double* work,
+                           int n, int o, int maxiter, double tol,
+                           bool accelerate) {
   namespace mk = oneapi::mkl;
   if (o < 1 || n <= o || n > 16384 || maxiter < 1) return 0;
   try {
@@ -173,6 +174,7 @@ extern "C" int onemkl_occupied_graph(const double* f, const double* inv_gap,
     double* total = sums + groups;
     const auto no = mk::transpose::N;
     double previous = 1.e100;
+    double beta = 0.;
     for (int it = 0; it < maxiter; ++it) {
       // oneMKL sees the transposes. Keep the original row stride of F.
       mk::blas::column_major::gemm(q, no, no, o, n, v, 1., u, o, f + o, n, 0., w, o);
@@ -187,7 +189,11 @@ extern "C" int onemkl_occupied_graph(const double* f, const double* inv_gap,
         double r = 0.;
         if (i < count) {
           r = w[o * o + i] - product[i];
-          next[i] = u[i] - inv_gap[i] * r;
+          // After swapping, next holds the iterate immediately
+          // preceding u. On the first step it is uninitialized.
+          double x = u[i];
+          double correction = it && beta != 0. ? beta * (x - next[i]) : 0.;
+          next[i] = (x - inv_gap[i] * r) + correction;
         }
         double t = sycl::reduce_over_group(item.get_group(), r * r, sycl::plus<double>());
         if (item.get_local_linear_id() == 0) sums[item.get_group_linear_id()] = t;
@@ -206,6 +212,13 @@ extern "C" int onemkl_occupied_graph(const double* f, const double* inv_gap,
         return it + 1;
       }
       if (!std::isfinite(norm) || norm > 5. || norm > previous * .98) return 0;
+      if (it == 1 && accelerate) {
+        // Use two plain steps to estimate the contraction rate.
+        // A fixed momentum can spoil the rapid convergence of a
+        // nearly diagonal frame. Cap it for slow frames as well.
+        double ratio = norm / previous;
+        beta = std::min(.12, .45 * ratio * ratio);
+      }
       previous = norm;
       std::swap(next, u);
     }
@@ -214,6 +227,12 @@ extern "C" int onemkl_occupied_graph(const double* f, const double* inv_gap,
     return -1;
   }
   return 0;
+}
+
+extern "C" int onemkl_occupied_graph(const double* f, const double* inv_gap,
+                                     double* u0, double* w, double* work,
+                                     int n, int o, int maxiter, double tol) {
+  return iterate_occupied_graph(f, inv_gap, u0, w, work, n, o, maxiter, tol, false);
 }
 
 // Column-major FP32 sgemm. mode: 0 = standard FP32, 1 = float_to_tf32 (PVC XMX),

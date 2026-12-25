@@ -536,6 +536,51 @@ def _host_ritz(u, top, bottom):
     return result[3*p:], q, a, b
 
 
+def _native_occupied(h, ref, nocc, tol, maxiter):
+    """Solve in a fixed SCF frame. None requests a full diagonalization.
+
+    Return NotImplemented for unsupported shapes or backends so the
+    array implementation remains available on the same inputs.
+    """
+    if not getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        return NotImplemented
+    m, n = map(int, ref.shape)
+    o = int(nocc)
+    if (not (512 <= n <= 4096 and n <= m <= 4608 and 1 <= o <= 384 and o < n)
+            or h.shape != (m, m) or ref.dtype != np.float64 or h.dtype != np.float64
+            or not (h.flags.c_contiguous or h.flags.f_contiguous)
+            or not ref.flags.c_contiguous):
+        return NotImplemented
+    import ctypes
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+    solve = getattr(libonemkl, 'onemkl_occupied_frame', None)
+    if solve is None:
+        return NotImplemented
+    # Reuse one workspace for products in the retained subspace,
+    # graph iterations, the spectral bound and the virtual complement.
+    v = n - o
+    peak = max(m*n, 3*v*o + (v*o + 255)//256 + 1,
+               3*v*v + v + (v*v + 255)//256,
+               2*m*o + n*o + v*o + 4*o*o + 1)
+    capacity = n*n + v*o + n*o + 3*o*o + o + peak
+    if 8*(capacity + m*n + n) > get_avail_mem(exclude_memory_pool=True) // 6:
+        return NotImplemented
+    w = cp.empty(n, dtype=np.float64)
+    c = cp.empty((m, n), dtype=np.float64)
+    work = cp.empty(capacity, dtype=np.float64)
+    args = [ctypes.c_void_p(a.data.ptr) for a in (h, ref, w, c, work)]
+    steps = solve(m, n, o, int(not h.flags.c_contiguous), *args,
+                  ctypes.c_long(capacity), int(maxiter), ctypes.c_double(tol))
+    if steps < 0:
+        raise RuntimeError('SYCL occupied-space solver failed')
+    if not steps:
+        return None
+    return w, c
+
+
+
 def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
     """Return the canonical occupied orbitals, or None to request a full solve.
 
@@ -552,6 +597,9 @@ def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
     if (fock.dtype != np.float64 or reference.dtype != np.float64
             or not 0 < nocc < reference.shape[1]):
         return None
+    native = _native_occupied(fock, reference, nocc, tol, maxiter)
+    if native is not NotImplemented:
+        return native
     f = reference.T @ (fock @ reference)
     f = (f + f.T) * .5
     oo = f[:nocc, :nocc].copy()

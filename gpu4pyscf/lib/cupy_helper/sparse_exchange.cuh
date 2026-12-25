@@ -421,7 +421,131 @@ static void compute(sycl::queue &q, const BF *ah, const BF *al, const BF *bh, co
         }
     });
 }
+
+// Pack D[k, m, x] with auxiliary and output orbital interleaved.
+// The matrix columns of C D then already have the VNNI order for C (C D).
+static void pack_density(sycl::queue &q, const float *d, uint32_t *high, uint32_t *low, int o,
+                         int k, int p) {
+    const int groups = (p / 2) * (p / 16);
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<uint32_t, 1> tile(128 * 17, h);
+        h.parallel_for(sycl::nd_range<1>(groups * 256, 256),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                           int g = it.get_group_linear_id(), id = it.get_local_linear_id();
+                           int m = (g / (p / 16)) * 2, x0 = g % (p / 16) * 16;
+#pragma unroll
+                           for (int a = 0; a < 8; ++a) {
+                               int t = id + a * 256, x = t % 16, r = t / 16;
+                               int aux = r / 2, row = m + (r & 1);
+                               float v = (x0 + x < o && row < o && aux < k)
+                                             ? d[(aux * o + row) * o + x0 + x]
+                                             : 0.f;
+                               uint16_t hi, lo;
+                               _split_f32_to_bf16_pair(v, hi, lo);
+                               tile[r * 17 + x] = hi | (uint32_t(lo) << 16);
+                           }
+                           it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                           for (int a = 0; a < 4; ++a) {
+                               int t = id + a * 256, r = t % 128, x = t / 128;
+                               uint32_t u = tile[r * 17 + x * 2], v = tile[r * 17 + x * 2 + 1];
+                               int off = ((m + (r / 64)) * (p / 2) + x0 / 2 + x) * 64 + r % 64;
+                               high[off] = (u & 0xffffu) | (v << 16);
+                               low[off] = (u >> 16) | (v & 0xffff0000u);
+                           }
+                       });
+    });
+}
+// Compute T[j,m,L] = sum_x C[j,x] D[L,m,x] from split BF16
+// factors. The 64-column tile covers two occupied states and
+// 32 auxiliaries. Write T directly as the packed B operand of
+// the second sparse projection, rounded only after the sum.
+static void project(sycl::queue &q, const BF *ah, const BF *al, const BF *bh, const BF *bl,
+                    uint16_t *out_hi, uint16_t *out_lo, int n, int p) {
+    constexpr int R = 4, Nsg = 4, M = 8 * R, C = 4;
+    int mt = (n + M - 1) / M, total = mt * p;
+    q.parallel_for(
+        sycl::nd_range<1>((total + Nsg - 1) / Nsg * Nsg * 16, Nsg * 16),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            int w = item.get_global_linear_id() / 16;
+            if (w >= total) return;
+            auto sg = item.get_sub_group();
+            int m = w / mt, i0 = (w % mt) * M;
+            jm::joint_matrix<SG, BF, jm::use::a, 8, 16, jm::layout::row_major> a[R], da[R];
+            jm::joint_matrix<SG, BF, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b[C],
+                db[C];
+            jm::joint_matrix<SG, float, jm::use::accumulator, 8, 16> acc[R][C];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int c = 0; c < C; ++c) {
+                    jm::joint_matrix_fill(sg, acc[r][c], 0.f);
+                }
+            }
+#pragma unroll 1
+            for (int x = 0; x < p; x += 16) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int ix = (i0 + r * 8) * p + x;
+                    jm::joint_matrix_load(sg, a[r], global_ptr(ah + ix), p);
+                    jm::joint_matrix_load(sg, da[r], global_ptr(al + ix), p);
+                }
+#pragma unroll
+                for (int c = 0; c < C; ++c) {
+                    int ix = (m * p + x) * 64 + 32 * c;
+                    jm::joint_matrix_load(sg, b[c], global_ptr(bh + ix), 128);
+                    jm::joint_matrix_load(sg, db[c], global_ptr(bl + ix), 128);
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int c = 0; c < C; ++c) {
+                        jm::joint_matrix_mad(sg, acc[r][c], a[r], b[c], acc[r][c]);
+                        jm::joint_matrix_mad(sg, acc[r][c], da[r], b[c], acc[r][c]);
+                        jm::joint_matrix_mad(sg, acc[r][c], a[r], db[c], acc[r][c]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int c = 0; c < C; ++c) {
+                    jmi::joint_matrix_apply(sg, acc[r][c], [=](float &v, size_t row, size_t col) {
+                        int i = i0 + 8 * r + row;
+                        if (i < n) {
+                            uint16_t hi, l;
+                            _split_f32_to_bf16_pair(v, hi, l);
+                            size_t off = (size_t(i) * p + m) * 64 + (16 * c) + col;
+                            out_hi[off] = hi;
+                            out_lo[off] = l;
+                        }
+                    });
+                }
+            }
+        });
+}
 } // namespace sparse_w
+
+// Padded C has a multiple of 32 rows and p columns. The two scratch
+// arrays hold 64*p*p halfwords each. Each output needs n*64*p.
+extern "C" int sycl_spgrad_project(const sparse_w::BF *ah, const sparse_w::BF *al, const float *d,
+                                   uint32_t *th, uint32_t *tl, uint16_t *hi, uint16_t *lo, int n,
+                                   int o, int p, int k, cudaStream_t stream) {
+    if (!ah || !al || !d || !th || !tl || !hi || !lo || n < 1 || n > 8192 || o < 1 || o > 1024 ||
+        p != (o + 15) / 16 * 16 || k < 1 || k > 64)
+        return 1;
+    try {
+        if (!stream.is_in_order()) return 1;
+        sparse_w::pack_density(stream, d, th, tl, o, k, p);
+        auto bh = reinterpret_cast<const sparse_w::BF *>(th);
+        auto bl = reinterpret_cast<const sparse_w::BF *>(tl);
+        sparse_w::project(stream, ah, al, bh, bl, hi, lo, n, p);
+    } catch (const sycl::exception &ex) {
+        fprintf(stderr, "SYCL error in exchange gradient projection: %s\n", ex.what());
+        return 2;
+    }
+    return 0;
+}
 
 extern "C" int sycl_spgrad_transform(const float *tmp, uint32_t *hi, uint32_t *lo, int nao,
                                      int nocc, int padded, int dk, int pitch, cudaStream_t stream) {

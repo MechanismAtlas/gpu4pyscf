@@ -842,11 +842,15 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             buf1 = cp.empty((blksize, nao, nao), dtype=_kgrad_dt)
             # Non-Hermitian densities reuse this buffer for an AO-sized transpose.
             buf2 = cp.empty((blksize, nocc if hermi == 1 else nao, nao), dtype=_kgrad_dt)
-        buf3 = cp.empty((blksize, nocc, nao), dtype=_kgrad_dt)
+        direct = (sparse is not None and dm_factor_l is dm_factor_r
+                  and sparse.prepare_projection())
+        if not direct:
+            buf3 = cp.empty((blksize, nocc, nao), dtype=_kgrad_dt)
         if _use_kgrad_f32:
+            dm_oo_rij = cp.ascontiguousarray(dm_oo if (dm_factor_l is dm_factor_r) else dm_oo.transpose(0, 2, 1), dtype=np.float32)
+        if _use_kgrad_f32 and not direct:
             dfl_k = cp.ascontiguousarray(dm_factor_l, dtype=np.float32)
             dfr_k = dfl_k if (dm_factor_l is dm_factor_r) else cp.ascontiguousarray(dm_factor_r, dtype=np.float32)
-            dm_oo_rij = cp.ascontiguousarray(dm_oo if (dm_factor_l is dm_factor_r) else dm_oo.transpose(0, 2, 1), dtype=np.float32)
             mkl_k = cp.cuda.cublas._onemkl()
             if _use_kgrad_sfp16:
                 dfl_hi = cp.empty(dfl_k.shape, dtype=np.uint16); dfl_lo = cp.empty(dfl_k.shape, dtype=np.uint16)
@@ -871,7 +875,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                     _split_tf32_k(dfr_k, dfr_hi, dfr_lo)
                 dmoo_hi_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)
                 dmoo_lo_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)
-        else:
+        elif not direct:
             dfl_k = dm_factor_l
             dfr_k = dm_factor_r
             dm_oo_rij = dm_oo if (dm_factor_l is dm_factor_r) else cp.ascontiguousarray(dm_oo.transpose(0, 2, 1))
@@ -892,6 +896,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             for k0, k1 in lib.prange(0, naux_in_batch, blksize):
                 dk = k1 - k0
                 aux0, aux1 = aux1, aux1 + dk
+                if direct:
+                    sparse.project(dm_oo_rij[aux0:aux1], -.5 * k_factor, compressed[:, k0:k1])
+                    continue
                 if sparse is None:
                     dm_tensor = ndarray((nao,nao,dk), dtype=_kgrad_dt, buffer=buf1)
                     tmp = ndarray((nocc,nao,dk), dtype=_kgrad_dt, buffer=buf2)
