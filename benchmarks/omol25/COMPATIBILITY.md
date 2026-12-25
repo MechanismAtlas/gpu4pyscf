@@ -2,10 +2,78 @@
 
 **Keep the proposed labels separate from OMol25.** The six-system
 tests check the accelerated solver against the specified FP64
-calculation. Across 942 distinct geometries, that FP64 calculation
-never met both absolute limits against the stored labels. On 786
-geometries the two references are too far apart for any single result
-to meet both sets of tolerances.
+calculation. Of 1,196 distinct geometries, only two FP64 controls
+met both absolute limits against the stored labels. On 1,019 inputs,
+the two references are too far apart for any result to meet both
+sets of tolerances. A faster solver cannot remove that discrepancy.
+
+## Expanded comparison with published labels
+
+We kept the original six-panel results below and extended the comparison
+in two ways. First, independent orbital rotations found lower solutions
+for two unrestricted singlets. We replaced their original controls for
+this comparison. Second, we added two disjoint panels of restricted
+singlets from the training split. We chose each panel from the geometries
+before comparing with the published labels. The two extra panels include
+only elements with atomic number at most 18 and use fixed integration
+grids for forces. The test split remained sealed.
+
+| FP64 panel | Converged | Energy passes | Force passes | Both pass | Energy conflicts | Force conflicts | Either conflict |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Six earlier panels with two lower solutions | 942/942 | 2 | 477 | 0 | 778 | 116 | 786 |
+| Additional charged structures | 110/110 | 3 | 37 | 2 | 97 | 12 | 99 |
+| Additional neutral structures | 144/144 | 0 | 71 | 0 | 133 | 5 | 134 |
+| **Total** | **1,196/1,196** | **5** | **585** | **2** | **1,008** | **133** | **1,019** |
+
+Across these eight panels the median absolute energy difference was
+0.4072 meV/atom. The median largest Cartesian force difference was
+5.068 meV/Å. The median magnitude of the net force was
+2.601 meV/Å on the fixed grids and 0.0000891 meV/Å in the published
+data. All counts compare the two references directly. These panels
+deliberately emphasize difficult cases and do not estimate the fraction
+of the entire dataset that would pass.
+
+For the extra panels, we ranked distinct inputs within strata by a
+hash of composition, charge and multiplicity. The charged panel used
+charge sign, charge magnitude and basis size. The neutral panel used
+five ranges of basis size with 36, 36, 36, 24 and 12 structures in
+ascending order.
+The neutral panel used at most 1,664 orbital and 3,500 auxiliary
+functions. There were 1,196 distinct ordered atom and coordinate
+sequences. The SHA-256 of the eight geometry-only JSONL files concatenated
+in table order, with the original six ordered as below, is
+`095eba6f7bf7d32aa7ed84d6fee61cabeeec3df161fe3a5f74f96ce027c31db3`.
+
+PBS 9258105 ran both additional FP64 panels with the prefix
+`022mja9z00fj1d807lk638qf`.
+
+| Log suffix | Geometry-only SHA-256 |
+|---|---|
+| `315o0_Ref` | `3f8f16bff22b2271a77bca4ac880641af91b860b4f738bc76119eec106497ce3` |
+| `33a_NeuRef` | `c873df2deeb7bdc4026ac2a9b70e8d5e91bda78a477aabdf05f8bc512d8baacd` |
+
+### Independent checks of the two singlet solutions
+
+The [sixth checkpoint](RESULTS.md#broader-tests-beyond-the-six-reference-systems)
+reached lower energies than the initial FP64 calculations on two anions
+in the 48-input panel. We used the MINAO start in
+`stability.py` with `--restarts 2 --forces` on a CPU running PySCF
+2.14.0 and Libxc 7.0.0. We supplied only
+the geometry, charge and spin information. At each unstable solution,
+both signs of the proposed rotation lowered the full energy at both
+step sizes. The last solution passed the internal stability test.
+
+| Line in 48-input file | Atoms | SCF cycles per CPU attempt | Final ⟨S²⟩ | Energy decrease from initial PVC control, meV/atom | Max force difference from lower PVC control, meV/Å | Max force difference from accelerated PVC, meV/Å |
+|---|---:|---|---:|---:|---:|---:|
+| 17, Au and Se | 17 | 80, 50, 34 | 0.92370 | 14.1015 | 0.0051 | 0.1131 |
+| 35, Sc | 21 | 39, 27 | 0.44853 | 3.3106 | 0.0233 | 0.1198 |
+
+Force differences in this table are rounded up. Both final CPU
+energies agreed with the lower PVC controls and the accelerated results
+to within 0.0002 meV/atom. The initial and lower controls differed in
+forces by over 1,350 meV/Å on each input. This evidence supports the
+lower solutions. It does not prove a global minimum. Neither solution
+met both absolute limits against the stored labels.
 
 ## Comparison across six panels
 
