@@ -54,11 +54,11 @@ python "$bench/packing.py" 63 "$refs/ref63.npz" --tiles 12 --workers 2 --frames 
 
 Launch one parent per node. It spawns a process per worker and binds each
 process to one PVC tile and the corresponding CPU cores. The packing limits
-apply to these fixtures. On the 63-atom fixture, three workers per tile
-also passed 180 evaluations, including warmup. The timed rate rose
-from 490.8 to 494.8 frames per tile-hour. Two workers leave more
-memory free for inputs of varying sizes. Molecules with more basis
-functions or a different spin may require fewer workers.
+apply to these fixtures. The [fourteenth PVC checkpoint](RESULTS.md#fourteenth-pvc-checkpoint)
+measured 540.5 frames per tile-hour on 63 atoms with two workers and
+529.3 with three. Both passed all checks. Two workers leave more memory
+free for inputs of varying sizes. Molecules with more basis functions
+or a different spin may require fewer workers.
 
 The default is one checked warmup per worker. Each evaluation reconstructs
 the molecule and solves it from scratch. After a barrier, the measured wall
@@ -442,7 +442,12 @@ The UKS internal stability test proposes a rotation. Its Hessian can
 omit nonlocal correlation, so the script directly evaluates the full
 functional along the proposed path. It also probes an occupied to
 virtual rotation at the frontier for each spin. A restart requires an
-energy drop exceeding 1e-8 hartree in both directions at both step sizes.
+energy drop exceeding 1e-8 hartree in both directions at two successive
+radii along the rotation. If both 0.25 and 0.125 pass, the restart
+uses the full proposed rotation. If only 0.125 passes, the diagnostic
+also checks 0.0625. When this confirms descent, the restart uses the
+lowest energy sampled at either of the two smaller radii. The report
+gives the signed rotation fraction in `restart_step`.
 By default at most one restart is attempted. Use `--restarts 0` to
 inspect only the first stationary point.
 
@@ -452,6 +457,27 @@ establish a ground state. The program exits with failure if any SCF
 attempt fails to converge. Review the recorded directions separately.
 Keep these diagnostics separate from prediction files and parity scores.
 See the [doublet example](COMPATIBILITY.md#an-unstable-doublet).
+
+### Checking a second UKS solution on PVC
+
+Use a geometry-only input of unrestricted singlets. The diagnostic
+uses the full FP64 fit. Each command starts a new solve.
+
+```sh
+python spin_restart.py singlets.jsonl positive.jsonl --start minao --angle 0.2
+python spin_restart.py singlets.jsonl negative.jsonl --start minao --angle -0.2
+python spin_restart.py singlets.jsonl atomic.jsonl --start atom --angle 0.2
+```
+
+After the initial SCF, the script rotates the highest occupied and
+lowest virtual orbitals in opposite directions for the two spins.
+The angle is in radians. It then minimizes the energy for up to 65
+steps. A trial more than 1e−8 hartree below the original energy
+seeds an unshifted SCF. The output retains each attempt, including
+unconverged attempts. Converged solutions include the spin expectation
+and fixed-grid gradients with auxiliary-basis response. This check can
+reveal an alternative solution without using stored labels to select it.
+It cannot establish a global minimum.
 
 ### Testing analytical grid response
 

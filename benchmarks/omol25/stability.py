@@ -52,14 +52,28 @@ def _probe(energy, initial, proposed, overlap, e0, step):
         return np.stack([path(t) for path in paths])
 
     samples = []
-    for h in (step, step * .5):
+
+    def sample(h):
         minus, plus = (labels.scalar(energy(dm(t))) - e0 for t in (-h, h))
         if not np.isfinite([minus, plus]).all():
             raise ValueError('Nonfinite energy change')
         samples.append(dict(step=h, minus_Ha=minus, plus_Ha=plus,
                             curvature_Ha=(minus + plus) / h**2))
-    descent = all(max(x['minus_Ha'], x['plus_Ha']) < -1.e-8 for x in samples)
-    return dict(descent=descent, samples=samples), dm(1.) if descent else None
+        return max(minus, plus) < -1.e-8
+
+    outer = sample(step)
+    inner = sample(step * .5)
+    restart = None
+    if inner and outer:
+        restart = 1.
+    elif inner and sample(step * .25):
+        # A narrow basin can turn uphill before the outer radius.
+        # Restart inside the verified region in this case.
+        _, restart = min((x[key], sign * x['step'])
+                         for x in samples[1:]
+                         for key, sign in (('minus_Ha', -1.), ('plus_Ha', 1.)))
+    report = dict(descent=restart is not None, samples=samples, restart_step=restart)
+    return report, dm(restart) if restart is not None else None
 
 
 def _occupied(coeff, occupations):

@@ -84,6 +84,34 @@ atomic densities. Its initial state was also unstable. After a restart
 it reached the same stable solution within 3e-12 hartree, with a
 maximum force difference of 0.0019 meV/Å from the MINAO calculation.
 
+### Four unrestricted singlets with lower solutions
+
+We used [spin_restart.py](README.md#checking-a-second-uks-solution-on-pvc)
+on four training geometries to check the influence of the SCF solution.
+These are separate diagnostics. The counts above and the controls used
+to score the accelerated solver remain unchanged. Inputs contained no
+energies or forces. PBS 9260797 ran the 12 FP64 calculations under
+`022mja9z00fj1d807lk638qf343zjl9449z3n37_Check276`.
+
+We used MINAO with rotations of +0.2 and −0.2 radians and the atomic
+guess with +0.2 radians. All three starts for each input finished
+within 1.4 × 10⁻¹¹ hartree and 0.018 meV/Å of each other. On the
+tungsten input the atomic start already reached the lower solution.
+The table reports the positive MINAO run. Line numbers start at one.
+The energy decrease uses the original FP64 control. The last two
+columns compare the lower solution with the published label.
+
+| Panel and line | Element | Final ⟨S²⟩ | Decrease, mHa | Signed energy error, meV/atom | Max force error, meV/Å |
+|---|---|---:|---:|---:|---:|
+| Pairwise 18 | Zr | 1.02907 | 22.0882 | −18.20216 | 3659.27 |
+| Pairwise 15 | Zr | 1.02404 | 40.2289 | −33.59624 | 3556.40 |
+| Second stratified 53 | W | 0.47054 | 1.3119 | +0.68225 | 4.56 |
+| Second stratified 70 | Ti | 0.87390 | 11.3782 | −5.62212 | 1505.63 |
+
+All four lower solutions still fail the energy tolerance. Only the
+tungsten case meets the force tolerance. Repeated convergence establishes
+neither a ground state nor the state used for a published calculation.
+
 ## Comparison across six panels
 
 The [first four panels](RESULTS.md#compatibility-of-the-two-sets-of-tolerances)
