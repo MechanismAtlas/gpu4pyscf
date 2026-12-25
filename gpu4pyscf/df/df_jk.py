@@ -639,7 +639,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     # occ-RI-K multiplies by C_o twice (B^T C_o and Q W^T); keep it FP64-only so
     # near-linear-dependent bases never amplify FP32 rounding by kappa(C_o)^2.
     action = getattr(dfobj, '_occupied_k', None)
-    if not (with_k and not with_j and hermi == 1 and n_dm == nspin == 1
+    if not (with_k and not with_j and hermi == 1 and nspin == 1
+            and (n_dm == 1 or (n_dm == 2 and cderi_dt0 == numpy.float64))
             and multi_gpu.num_devices == 1 and dm_factor_mode == 0
             and symmetrize == 0 and hasattr(dms, 'mo_coeff') and hasattr(dms, 'mo_occ')):
         action = None
@@ -869,7 +870,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     _split_tf32(fl_c, fl_hi, fl_lo)
                     fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
 
-        selected = None
+        selected = offsets = partial_gram = None
         coarse = False
         if sparse is None:
             blocks = dfobj.loop(blksize=blksize, unpack=with_k,
@@ -886,7 +887,15 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                       and sparse.supports_coarse())
             if prediction is not None and occupied_fit is None:
                 selected = prediction.select(dfobj, blksize, nao, get_avail_mem(exclude_memory_pool=True))
-            blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, selected)
+            if selected is None:
+                offsets = sparse.block_order(len(dfobj._cderi[dev_id]))
+                # The leading block can dominate many of the subsequent
+                # FP32 row products. Accumulate the smaller contributions
+                # separately and add the eight partial Gram matrices in FP64.
+                if (not coarse and
+                        32 * nao**2 < get_avail_mem(exclude_memory_pool=True) // 8):
+                    partial_gram = cp.zeros((8, nao, nao), dtype=numpy.float32)
+            blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, selected, offsets=offsets)
         for ib, (cderi, cderi_tril) in enumerate(blocks):
             if selected is not None and ib * blksize == prediction.cut:
                 prediction.capture(vk, vk_cross, _used_syrk)
@@ -915,12 +924,25 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             r_p = int(rhok.data.ptr)
                             if sparse is not None:
                                 rhok = rhok.reshape(nao, nocc, nL)
-                                sparse.contract(rhok, a1, coarse=coarse)
+                            r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
+                            r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
+                            scale = None
+                            if sparse is not None:
+                                if sparse.can_split and not _use_split_bf16 and not _fp16_sync_each:
+                                    scale = _fp16_sc_r.get((s, i0))
+                                if scale is None:
+                                    sparse.contract(rhok, a1, coarse=coarse)
+                                else:
+                                    sparse.contract_split(
+                                        r_hi, None if coarse else r_lo, a1, scale,
+                                        out=rhok if occupied_fit is not None else None)
                                 if occupied_fit is not None:
-                                    stop = occ_start + len(cderi_tril)
+                                    # Gradients need the original auxiliary order.
+                                    start = offsets[ib]
+                                    stop = start + len(cderi_tril)
                                     contract('ikL,il->Lkl', rhok[:, :, :len(cderi_tril)], fl_c,
-                                             out=occupied_fit[occ_start:stop])
-                                    occ_start = stop
+                                             out=occupied_fit[start:stop])
+                                    occ_start += len(cderi_tril)
                             else:
                                 gemm_u16(0, 1, nocc, n_iL, nao, a1, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
                                 gemm_u16(0, 1, nocc, n_iL, nao, a1 * inv_lo, fl_lo_p, nocc, c_hi_p, n_iL, 1.0, r_p, nocc)
@@ -929,11 +951,11 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     contract('iLk,il->Lkl', rhok, fl_c,
                                              out=occupied_fit[occ_start:occ_start+nL])
                                     occ_start += nL
-                            r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
-                            r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
                             if _use_split_bf16:
                                 _split_u16(rhok, r_hi, r_lo)
                                 a2 = 1.0
+                            elif scale is not None:
+                                a2 = 1.0 / (scale * scale)
                             else:
                                 _sr = None if _fp16_sync_each else _fp16_sc_r.get((s, i0))
                                 if _sr is None:
@@ -953,6 +975,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             vkc_p = int(vk_cross[s, i0].data.ptr)
                             # Bound the FP32 reduction length as in a 32-auxiliary
                             # dense block. A single long high product adds SCF noise.
+                            if partial_gram is not None:
+                                index = 0 if ib == 0 else 1 + (ib - 1) % 7
+                                vk_p = int(partial_gram[index].data.ptr)
                             step = k_dim // 2 if sparse is not None else k_dim
                             for start in range(0, k_dim, step):
                                 src = r_hi_p + 2 * start
@@ -1124,7 +1149,11 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     rhok1 = rhok = None
         if with_k:
             if vk_cross is not None:
-                vk = vk.astype(numpy.float64)
+                if partial_gram is None:
+                    vk = vk.astype(numpy.float64)
+                else:
+                    vk = cp.sum(partial_gram, axis=0, dtype=numpy.float64).reshape(vk.shape)
+                    partial_gram = None
                 vkc64 = vk_cross.astype(numpy.float64)
                 vk += vkc64 + vkc64.transpose(0, 1, 3, 2)
                 vk_cross = vkc64 = None
@@ -1153,7 +1182,18 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
 
     if with_k:
         vk = multi_gpu.array_reduce([x[1] for x in results], inplace=True)
-        if action is not None and _use_occ_ri_k:
+        if action is not None and n_dm == 2:
+            if _use_occ_ri_k:
+                # The two spins share the same occupied mask. Zero padding
+                # in the less populated spin contributes zero to the update.
+                out = cp.empty_like(action.reference)
+                for spin in range(2):
+                    half = action.half_matrix(dm_factor_l[spin], vk[0, spin], spin)
+                    out[spin] = half + half.T
+                vk = out
+            else:
+                action.reference = vk[0].copy()
+        elif action is not None and _use_occ_ri_k:
             x = dm_factor_l.reshape(nao, nocc)
             half = action.half_matrix(x, vk[0, 0])
             vk = (half + half.T).reshape(1, 1, nao, nao)
@@ -1231,6 +1271,26 @@ def _table_j(table, dm, aux, lower):
     j[addr] = weight * (integrals @ aux.apply_C_dot(fit))
     j = j.reshape(dm.shape)
     return j + j.T, fit
+
+
+def _solve_coulomb_fit(dfobj, lower, rho):
+    """Apply a cached triangular inverse and one step of FP64 refinement."""
+    cached = getattr(dfobj, '_j_trisolve', None)
+    if cached is None or cached[0] is not lower:
+        n = len(lower)
+        # Keep room for the identity, the solve and a contiguous copy.
+        if get_avail_mem(exclude_memory_pool=True) < 32 * n**2 + 1.e9:
+            return None
+        inverse = solve_triangular(lower, cp.eye(n), lower=True, overwrite_b=True)
+        cached = dfobj._j_trisolve = (lower, cp.ascontiguousarray(inverse))
+    inverse = cached[1]
+    white = inverse @ rho
+    fit = inverse.T @ white
+    # Form the residual with the original Cholesky factors. Never
+    # construct the more ill-conditioned inverse of the full metric.
+    residual = rho - lower @ (lower.T @ fit)
+    correction = inverse @ residual
+    return fit + inverse.T @ correction, cp.linalg.norm(white)
 
 
 def get_j(dfobj, dm, hermi=1):
@@ -1332,7 +1392,15 @@ def get_j(dfobj, dm, hermi=1):
     coulomb_norm = None
     j2c, tag = getattr(dfobj, cd_attr)
     if tag == 'cd':
-        if rhoj.ndim == 1:
+        solved = None
+        if (keep_fit and rhoj.ndim == 1 and dm.dtype == numpy.float64 and
+                num_devices == 1 and j_auxbasis is None and
+                intopt.mol.nao >= 2048 and len(j2c) <= 8192 and
+                getattr(cp, '__gpu4pyscf_cupy_facade__', False)):
+            solved = _solve_coulomb_fit(dfobj, j2c, rhoj)
+        if solved is not None:
+            rhoj, coulomb_norm = solved
+        elif rhoj.ndim == 1:
             # 1-d: .T is a no-op, but dpnp deprecates .T on non-2D arrays
             rhoj = solve_triangular(j2c, rhoj, lower=True)
             if keep_fit:

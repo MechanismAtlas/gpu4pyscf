@@ -303,6 +303,21 @@ def _exchange_gradient_stripes(nao, rys, dm_tol):
     return 1
 
 
+def _auxiliary_gram(dm_oo, alpha):
+    """FP64 exchange contribution to the auxiliary metric derivative."""
+    from gpu4pyscf.lib.cupy_helper import hermi_triu
+
+    # Each row holds the flattened occupied pair matrix for one auxiliary
+    # function. SYRK sees the transpose in column-major order. Its upper
+    # triangle is the lower triangle of the C-contiguous output.
+    n, i, j = dm_oo.shape
+    k = i * j
+    result = cp.empty((n, n), dtype=np.float64)
+    cp.cuda.cublas._onemkl().onemkl_dsyrk(
+        0, 1, n, k, alpha, int(dm_oo.data.ptr), k, 0., int(result.data.ptr), n)
+    return hermi_triu(result, hermi=1, inplace=True)
+
+
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         auxbasis_response=True, verbose=None,
                         omega=None, lr_factor=None, sr_factor=None,
@@ -943,7 +958,12 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             dm_aux = None
         else:
             dm_aux = auxvec[:,None] * auxvec
-        if dm_factor_l is dm_factor_r:
+        if (j_factor == 0 and dm_factor_l is dm_factor_r and n_devs == 1
+                and getattr(dfobj_cache, '_fixed_geometry', False) and naux >= 2048
+                and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                and dm_oo.dtype == np.float64 and dm_oo.flags.c_contiguous):
+            dm_aux = _auxiliary_gram(dm_oo, -.5*k_factor)
+        elif dm_factor_l is dm_factor_r:
             dm_aux = contract('rij,sij->rs', dm_oo, dm_oo,
                               alpha=-.5*k_factor, beta=j_factor, out=dm_aux)
         else:

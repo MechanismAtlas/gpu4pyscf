@@ -1849,6 +1849,90 @@ extern "C" int mgga_occupied_weights(double *out, const double *occ, const doubl
     return cudaGetLastError() != cudaSuccess;
 }
 
+// Occupied orbitals are grouped by spin along the middle axis in
+// phi[4][na + nb][ng]. Keep the operations for one spin in the same order
+// as GDFTcontract_rho_mgga with identical bra and ket orbitals.
+__global__ static void spin_occ_rho_kernel(double *rho, const double *phi,
+                                            int na, int nb, int ng)
+{
+    setup_context();
+    DECLARE_SHARED(double, buf, [32*16]);
+    const int spin = blockIdx_y;
+    const int g = global_x;
+    const int begin = spin == 0 ? 0 : na;
+    const int end = spin == 0 ? na : na + nb;
+    const size_t stride = size_t(ng) * (na + nb);
+    double v[5] = {};
+    if (g < ng) {
+        for (int i = begin + threadIdx_y; i < end; i += 16) {
+            const double *p = phi + size_t(i) * ng + g;
+            const double value = p[0];
+            v[0] += value * value;
+#pragma unroll
+            for (int k = 1; k <= 3; ++k) {
+                const double d = p[k * stride];
+                v[k] += value * d;
+                v[k] += value * d;
+                v[4] += d * d;
+            }
+        }
+    }
+    v[4] *= .5;
+    const int tid = threadIdx_x + 32 * threadIdx_y;
+    for (int k = 0; k < 5; ++k) {
+        buf[tid] = v[k];
+        __syncthreads();
+#pragma unroll
+        for (int j = 8; j > 0; j >>= 1) {
+            if (threadIdx_y < j) buf[tid] += buf[tid + 32 * j];
+            __syncthreads();
+        }
+        if (threadIdx_y == 0 && g < ng) rho[(spin * 5 + k) * ng + g] = buf[tid];
+    }
+}
+
+extern "C" int spin_occ_rho(double *rho, const double *phi, int na, int nb,
+                              int ng, cudaStream_t stream)
+{
+    if (!ng) return 0;
+    auto blocks = make_grid((ng + 31) / 32, 2);
+    auto threads = make_block(32, 16);
+    LAUNCH_KERNEL(spin_occ_rho_kernel, blocks, threads, 0, stream, rho, phi, na, nb, ng);
+    return cudaGetLastError() != cudaSuccess;
+}
+
+__global__ static void spin_occ_weight_kernel(double *out, const double *phi,
+                                               const double *wv, int na, int nb, int ng)
+{
+    setup_context();
+    const int g = global_x;
+    if (g >= ng) return;
+    const int orb = blockIdx_y;
+    const size_t i = size_t(orb) * ng + g;
+    const size_t stride = size_t(na + nb) * ng;
+    const double *w = wv + (orb < na ? 0 : 5 * ng);
+    const double x = phi[i];
+    double value = 2. * x * w[g];
+#pragma unroll
+    for (int k = 1; k <= 3; ++k) {
+        const double a = w[k * ng + g];
+        const double d = phi[i + k * stride];
+        value += a * d;
+        out[i + k * stride] = x * a + d * w[4 * ng + g];
+    }
+    out[i] = value;
+}
+
+extern "C" int spin_occ_weight(double *out, const double *phi, const double *wv,
+                                 int na, int nb, int ng, cudaStream_t stream)
+{
+    if (!ng || !(na + nb)) return 0;
+    auto blocks = make_grid((ng + 255) / 256, na + nb);
+    auto threads = make_block(256);
+    LAUNCH_KERNEL(spin_occ_weight_kernel, blocks, threads, 0, stream, out, phi, wv, na, nb, ng);
+    return cudaGetLastError() != cudaSuccess;
+}
+
 // Reduce the derivative of each AO against the back-transformed orbital
 // weights. xy, xz and yz contribute to two components each. For GGA the
 // three derivative weights share the same occupied projection.

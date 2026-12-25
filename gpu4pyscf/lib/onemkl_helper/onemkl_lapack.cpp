@@ -397,3 +397,50 @@ extern "C" int onemkl_zpotrf(int n,
   }
   return 0;
 }
+
+// Each in-flight solve owns an independent in-order queue in the original
+// USM context. The caller retains all three buffers until finish returns.
+#include <future>
+#include <memory>
+
+extern "C" int64_t onemkl_dsyevd_workspace(int n) {
+    try {
+        return oneapi::mkl::lapack::syevd_scratchpad_size<double>(
+            *sycl_get_queue(), oneapi::mkl::job::vec, oneapi::mkl::uplo::lower, n, n);
+    } catch (const std::exception &) {
+        return -1;
+    }
+}
+
+extern "C" void *onemkl_dsyevd_start(int n, double *a, double *w, double *tmp,
+                                       int64_t size) {
+    try {
+        auto parent = *sycl_get_queue();
+        auto ready = parent.ext_oneapi_submit_barrier();
+        return new std::future<void>(std::async(std::launch::async, [=]() mutable {
+            sycl::queue q(parent.get_context(), parent.get_device(),
+                          sycl::property::queue::in_order{});
+            ready.wait_and_throw();
+            try {
+                oneapi::mkl::lapack::syevd(
+                    q, oneapi::mkl::job::vec, oneapi::mkl::uplo::lower,
+                    n, a, n, w, tmp, size).wait_and_throw();
+            } catch (...) {
+                q.wait();
+                throw;
+            }
+        }));
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+}
+
+extern "C" int onemkl_dsyevd_finish(void *handle) {
+    std::unique_ptr<std::future<void>> result(static_cast<std::future<void> *>(handle));
+    try {
+        result->get();
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}

@@ -869,3 +869,174 @@ table cannot be extrapolated to the full dataset.
 The Aurora logs use `022mja9z00fj1d807lk439_Proof` on PBS 9258336.
 The corresponding geometry file SHA-256 is
 `c7c7e44ec55c8debc92bb2865dcca8fa525faae562de3747d1dab242c26f7838`.
+
+## Sixth PVC checkpoint
+
+The overlap diagonalization now starts on a separate queue during
+the initial potential build. The evaluator checks the FP64 result
+and waits for any pending operation before returning or propagating
+an exception. Small restricted calculations with 128–512 orbitals
+can use host LAPACK for the Fock matrix and check the eigenpairs on
+the tile. The enzyme still uses the GPU solver. The sparse exchange
+kernel writes the two scaled components of its projected orbitals
+directly. The force calculation uses a symmetric rank update for
+the auxiliary Gram matrix.
+
+For difficult spin states the evaluator can compare two starting
+densities or try orbital minimization before resuming the SCF iterations.
+These steps count against the cycle budget. A failed final unshifted
+check on the high-spin path can restart from that density with the
+remaining cycles. The [state diagnostics](COMPATIBILITY.md#an-unstable-doublet)
+show why convergence alone cannot establish agreement with a published
+electronic state.
+
+| Measurement | Original | Fifth | Sixth | Speedup over original |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 47.82 | 45.53 | 3.50× |
+| Twelve cold workers, wall, s | 198.22 | 60.55 | 58.52 | 3.39× |
+| Twelve cold workers, mean evaluation, s | 173.91 | 53.86 | 50.85 | 3.42× |
+| Cold wall rate, frames per node-hour | 217.9 | 713.5 | 738.2 | 3.39× |
+| Mean evaluation rate, frames per node-hour | 248.4 | 802.1 | 849.5 | 3.42× |
+| Sustained wall rate, frames per node-hour | — | 837.4 | 876.1 | — |
+
+The cold single-tile run used 12 iterations and took 34.47 s for SCF,
+10.28 s for the QM gradient and 0.05 s for the MM gradient. Its equivalent
+rate of 948.8 frames per node-hour assumes ideal scaling. All 12 cold
+workers converged in 12 iterations. Their wall time includes process
+startup. The sustained test timed four independent evaluations per tile
+from the first cold evaluation to the last completion, excluding interpreter
+startup. All 48 passed in 197.229 s with a mean evaluation time of 48.34 s.
+There were 47 twelve-cycle evaluations and one thirteen-cycle evaluation.
+The measured wall rate improved 4.6% over the fifth build.
+
+| Atoms | Workers per tile | Timed / total | Timed wall, s | Fifth per tile-hour | Sixth per tile-hour | Sixth per node-hour | Speedup over original |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 25.564 | 3,804.8 | 4,224.7 | 50,697 | 4.69× |
+| 42 | 4 | 192 / 240 | 43.760 | 1,304.4 | 1,316.3 | 15,795 | 3.28× |
+| 63 | 2 | 96 / 120 | 70.543 | 406.3 | 408.3 | 4,899 | 2.44× |
+
+All 792 packed evaluations passed including warmups. No HBM allocation
+failed. Every worker took 9, 10 and 15 cycles for 21, 42 and 63 atoms,
+respectively. The largest energy and force differences were 0.001764
+meV/atom and 1.400 meV/Å. The changes in the 42- and 63-atom rates
+were both below 1%. These rates measure repeated, independent fixture
+calculations. Estimating production capacity requires a representative
+mix of geometries, spin states and sizes.
+
+The 12 native solves and 60 fixed-geometry perturbations all passed.
+Incremental SCF and gradient time averaged **24.52 s** with a range
+of 17.27 to 34.44 s. Including setup it averaged 24.58 s.
+
+### Numerical checks for the sixth build
+
+All 69 core tests, 80 additional tests and 12 subtests passed. Both
+storage modes passed on all five molecules (10/10), and the cold
+enzyme test passed on all tiles (12/12). The additional checks
+with auto, i16 and f32 on five native and 15 displaced geometries passed 60/60
+with maxima of 0.056869 meV/atom and 2.401 meV/Å. The table gives
+the largest absolute differences from the local FP64 controls.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005261 | 0.8791 | — |
+| Iodomethane | 0.056869 | 2.2823 | — |
+| Hexaaquamagnesium | 0.008619 | 0.2589 | — |
+| Zinc complex | 0.017030 | 0.8880 | — |
+| Iron quintet | 0.001793 | 0.0684 | — |
+| Enzyme, one cold evaluation | 0.004217 | 2.0715 | — |
+| Enzyme, twelve cold workers | 0.005837 | 2.5531 | — |
+| Enzyme, sustained | 0.006352 | 2.8670 | 0.2213 |
+| Native and changed charges | 0.006482 | 3.4547 | 0.4260 |
+
+The cold harness reports the QM force maximum. The sustained and
+counterfactual harnesses check the MM forces separately. See the
+[stored-label comparison](COMPATIBILITY.md) for the independent
+dataset test. Passing these local controls does **not** certify
+interchangeability with OMol25.
+
+### Where the time went
+
+These exclusive times in seconds come from separate synchronized
+runs. Each entry is the mean of six enzyme profiles or two profiles
+per small system. The largest unassigned interval was under 61 µs.
+Time spent waiting for a pending calculation can move between rows
+as the work overlaps. The profile totals and the cold certification
+measurements have different timing boundaries.
+
+| Work | Original, s | Fifth, s | Sixth, s |
+|---|---:|---:|---:|
+| Exchange and predictors | 40.020 | 12.626 | 11.651 |
+| Coulomb builds and solves | 23.321 | 4.117 | 3.867 |
+| Density-fitting construction | 18.822 | 9.618 | 9.496 |
+| Integral setup | 8.013 | 0.658 | 0.673 |
+| Semilocal potential and grid setup | 17.793 | 7.558 | 7.190 |
+| VV10 potential and gradient | 5.157 | 3.831 | 3.859 |
+| Overlap and orbital solves | 14.915 | 5.033 | 2.877 |
+| SCF updates and initial density | 1.013 | 0.913 | 1.477 |
+| Core Hamiltonian and embedding | 1.759 | 0.252 | 0.253 |
+| Semilocal gradient | 4.405 | 1.600 | 1.561 |
+| Occupied fitting for forces | 8.429 | 0.893 | 0.879 |
+| Rys derivatives including embedding | 13.723 | 2.492 | 2.474 |
+| Other Coulomb and exchange forces | 9.859 | 4.242 | 3.818 |
+| Other gradient and evaluation | 0.590 | 0.095 | 0.100 |
+| Total | 167.818 | 53.928 | 50.175 |
+| Mean cycles | 14.500 | 12.333 | 12.000 |
+
+| Work | 21 fifth, s | 21 sixth, s | 42 fifth, s | 42 sixth, s | 63 fifth, s | 63 sixth, s |
+|---|---:|---:|---:|---:|---:|---:|
+| Exchange and predictors | 0.194 | 0.202 | 1.004 | 0.998 | 2.662 | 2.639 |
+| Coulomb builds and solves | 0.333 | 0.356 | 0.637 | 0.653 | 1.188 | 1.209 |
+| Density-fitting construction | 0.453 | 0.449 | 0.833 | 0.846 | 0.935 | 0.923 |
+| Integral setup | 0.085 | 0.088 | 0.111 | 0.115 | 0.144 | 0.146 |
+| Semilocal potential and grid setup | 0.429 | 0.417 | 0.843 | 0.839 | 2.335 | 2.323 |
+| VV10 potential and gradient | 0.152 | 0.155 | 0.423 | 0.416 | 1.211 | 1.207 |
+| Overlap and orbital solves | 0.844 | 0.290 | 1.446 | 0.614 | 2.030 | 0.814 |
+| SCF updates and initial density | 0.207 | 0.357 | 0.248 | 0.386 | 0.407 | 0.572 |
+| Core Hamiltonian and embedding | 0.038 | 0.039 | 0.057 | 0.068 | 0.077 | 0.078 |
+| Semilocal gradient | 0.087 | 0.089 | 0.169 | 0.170 | 0.526 | 0.526 |
+| Occupied fitting for forces | 0.052 | 0.053 | 0.018 | 0.018 | 0.040 | 0.040 |
+| Rys derivatives including embedding | 0.086 | 0.082 | 0.184 | 0.183 | 0.381 | 0.381 |
+| Other Coulomb and exchange forces | 0.243 | 0.244 | 0.298 | 0.295 | 0.670 | 0.661 |
+| Other gradient and evaluation | 0.409 | 0.422 | 0.473 | 0.488 | 0.395 | 0.444 |
+| Total | 3.612 | 3.242 | 6.743 | 6.090 | 13.002 | 11.963 |
+| Mean cycles | 9.000 | 9.000 | 10.000 | 10.000 | 15.000 | 15.000 |
+
+### Independent checks for the sixth build
+
+A separate CPU PySCF 2.14.0 calculation evaluated the same 20 native
+and displaced geometries at the fixed-grid convention. Each row gives
+the largest differences from that independent CPU calculation.
+
+| Aurora mode | Passed | Energy, meV/atom | Force, meV/Å |
+|---|---:|---:|---:|
+| FP64 control | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001823 | 1.12269 |
+| i16 | 20/20 | 0.056418 | 2.42244 |
+| f32 | 20/20 | 0.002081 | 2.37751 |
+
+On distinct geometries with known FP64 solutions, the following checks
+used the geometry, charge and spin without exposing the stored labels to
+the calculation. The final column scores the same predictions against
+the published values. The two runs on 148 geometries use the same inputs.
+
+| Panel and derivative | Passed vs FP64 | Max energy, meV/atom | Max force, meV/Å | Passed vs stored labels |
+|---|---:|---:|---:|---:|
+| Twenty structures, fixed | 20/20 | 0.005732 | 2.08015 | 0/20 |
+| Unrestricted, fixed | 288/288 | 0.004719 | 1.39577 | 0/288 |
+| Additional pairs, fixed | 148/148 | 0.002779 | 3.49776 | 0/148 |
+| Additional pairs, grid response | 148/148 | 0.002221 | 0.20136 | 0/148 |
+
+For 123 of the 148 additional geometries, the allowed energy intervals
+around the two references are disjoint. Enabling grid response changes
+forces only. [Dataset compatibility](COMPATIBILITY.md) describes the
+separate sources of disagreement.
+
+The staged Aurora source archive for this build is `Cedar31`, with SHA-256
+`8b823bf789c075addafd42ce9b895688c37781427b56755e3777b05561e33560`.
+The sorted SHA-256 manifest of the 46 source files matches the local
+checkout at `764a89f640bd155f4013f8015c44116dd4c09010be9ca8fe7b65edb8ea6da2fb`.
+The evaluator uses the 14 libraries from the clean `CleanPark29` build on PBS
+9258104. Only Python files changed after that build. The Aurora
+log prefix is `022mja9z00fj1d807lk638qe` followed by `na` through
+`nl` for certification, timing, profiles and CPU comparisons, and
+`o1_Guard` through `o4_Guard` for the distinct-geometry panels.

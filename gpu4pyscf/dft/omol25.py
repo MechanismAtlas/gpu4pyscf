@@ -220,8 +220,8 @@ def evaluate_omol25(
         heavy = any(charge(symbol) >= 19 for symbol, _ in mol._atom)
     if max_cycle is None:
         max_cycle = 100 if spin_refine or heavy or (molecular and grid_response) else 40
-    allow_restart = (spin_refine and mol.nao <= 640 and dm0 is None
-                     and level_shift is None and _workspace is None)
+    can_restart = (spin_refine and dm0 is None and level_shift is None
+                   and _workspace is None)
     # Close contacts and diffuse heavy-element bases can amplify small
     # orbital errors in the nuclear gradients.
     precise = (rks and cderi_dtype == 'auto' and cderi_compute_dtype == np.float32
@@ -231,6 +231,27 @@ def evaluate_omol25(
     # The small tabulated-J path can use FP64 exchange throughout.
     # Avoiding split panels saves launches and keeps the force residual low.
     small = compact and cderi_dtype == 'auto' and mol.nao <= 640
+    # DIIS can erase the initial rotation and leave a restricted
+    # saddle point. Lower the energy along occupied-virtual rotations
+    # before allowing unrestricted DIIS to finish the solve.
+    pair_start = (singlet_start and mol.nao <= 640 and max_cycle >= 40
+                  and _workspace is None and cderi_dtype == 'auto'
+                  and cderi_compute_dtype == np.float32)
+    # The density fit of a weighted sum of Coulomb kernels differs
+    # from the weighted sum of the two density fits. For diffuse
+    # anions this error survives SCF convergence even in FP64.
+    separate_exchange = (spin_refine and mol.charge < 0 and mol.nao <= 640
+                         and cderi_dtype == 'auto')
+    # In small high-spin complexes an early near-degeneracy can
+    # trap DIIS at an excited stationary point.
+    high_spin = (can_restart and mol.nao <= 1024 and heavy and mol.spin >= 2
+                 and max_cycle >= 100 and cderi_dtype == 'auto'
+                 and cderi_compute_dtype == np.float32 and coarse_j_auxbasis is None)
+    allow_restart = (can_restart and mol.nao <= 640) or high_spin
+    # Keep the full Fock matrix during orbital minimization. Larger
+    # high-spin complexes also need both exchange fits independently.
+    if high_spin and mol.nao > 640:
+        separate_exchange = True
     if switch_cycle is None:
         switch_cycle = 5 if compact or spin_refine else 7
     warm = _workspace is not None and _workspace.dm is not None
@@ -258,7 +279,8 @@ def evaluate_omol25(
             obj._occupied_fit = None
     mf.verbose = verbose
     mf.init_guess = 'minao'
-    mf.range_separated_mode = 'mix_inside_kernel'
+    mf.range_separated_mode = ('mix_outside_kernel' if separate_exchange
+                               else 'mix_inside_kernel')
     automatic_cutoff = int3c2e_cutoff is None
     relax_grid = grid_response and (compact or precise or spin_refine)
     if automatic_cutoff:
@@ -273,15 +295,18 @@ def evaluate_omol25(
         eff_cderi_dtype = cderi_dtype
     # Rounding the stored factors independently at displaced geometries
     # contaminates the derivative even when the last SCF steps use FP64.
-    if small or (relax_grid and cderi_dtype == 'auto'):
+    if small or high_spin or separate_exchange or (relax_grid and cderi_dtype == 'auto'):
         eff_cderi_dtype = np.float64
     if eff_cderi_dtype is not None:
         mf.with_df.cderi_dtype = eff_cderi_dtype
     if cderi_compute_dtype is not None:
-        mf.with_df.cderi_compute_dtype = np.float64 if small else cderi_compute_dtype
+        full_k = small or high_spin or separate_exchange
+        mf.with_df.cderi_compute_dtype = np.float64 if full_k else cderi_compute_dtype
     mf.small_rho_cutoff = 0
     if singlet_start:
-        eff_level_shift = .1
+        eff_level_shift = .08 if pair_start else .1
+    elif high_spin:
+        eff_level_shift = .2
     elif level_shift is None:
         eff_level_shift = .4 if spin_refine else (.2 if is_uks else 0.)
     else:
@@ -375,8 +400,8 @@ def evaluate_omol25(
         grids_fine.level = fine_grid_level
         grids_fine.build()
 
-    use_coarse = (not singlet_start and dm0 is None and coarse_grid_level is not None
-                  and coarse_grid_level < fine_grid_level)
+    use_coarse = (not (singlet_start or high_spin) and dm0 is None
+                  and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
     if use_coarse:
         grids_coarse = gen_grid.Grids(mol)
         grids_coarse.level = coarse_grid_level
@@ -416,6 +441,9 @@ def evaluate_omol25(
                     and use_coarse and switch_cycle == 5 and coarse_j_auxbasis is None
                     and max_cycle >= 40 and cderi_dtype == 'auto'
                     and cderi_compute_dtype == np.float32)
+    # Some doublets stall long after the first few fine-grid cycles.
+    # Leave room for one independent start in the same iteration budget.
+    reserve = 40 if compare_spin and max_cycle >= 100 else 0
     trial = None
     spent = 0
     st = {
@@ -511,13 +539,20 @@ def evaluate_omol25(
             if spin_refine:
                 # Use the default level shift only to stabilize the initial
                 # occupied subspace. Keep any explicit caller choice intact.
-                if ((level_shift is None and st['fine_steps'] >= 2)
+                if high_spin:
+                    if st.get('restarted'):
+                        mf.level_shift = 0.1 if st['last_gradient'] > .0003 else 0.
+                    elif st['cyc'] > 8:
+                        mf.level_shift = 0.
+                elif st.get('fresh'):
+                    mf.level_shift = 0.12 if st['fine_steps'] <= 8 else None
+                elif ((level_shift is None and st['fine_steps'] >= 2)
                         or (singlet_start and st['fine_steps'] >= 8)):
                     mf.level_shift = None
                 # Near convergence recompute the VV10 potential at every
                 # density. Require two such energies for the final test.
                 threshold = .001 if singlet_start else .003
-                if do_nlc and (st['live_nlc_steps'] or st['last_gradient'] < threshold
+                if do_nlc and (high_spin or st['live_nlc_steps'] or st['last_gradient'] < threshold
                                or st.get('restarted')):
                     st['cached_nlc'] = None
                     st['live_nlc_steps'] += 1
@@ -549,6 +584,17 @@ def evaluate_omol25(
                 obj.cderi_compute_dtype = np.float64
                 obj._loop_work_fp16_by_dev = None
                 obj._sfp16_rhok_by_dev = None
+        if spin_projection and st['fine'] and hermi == 1 and hasattr(dm_, 'mo_coeff'):
+            from gpu4pyscf.dft._omol25_scf import OccupiedPotential
+            if 'occupied_vxc' not in st:
+                st['occupied_vxc'] = OccupiedPotential(overlap)
+            vxc = st['occupied_vxc']
+            vxc.enabled = st['cyc'] >= 3 and st['fine_steps'] >= 2
+            mf._numint._occupied_vxc = vxc
+            if st['cyc'] >= 4:
+                for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                    if getattr(obj, '_occupied_k', None) is None:
+                        obj._occupied_k = OccupiedPotential(overlap)
         if predictor is not None:
             # Step 1 uses only the MINAO projector. The first explicit K
             # seeds CoarseExchange. Restore the split products thereafter.
@@ -606,7 +652,7 @@ def evaluate_omol25(
     if spin_refine:
         # The two spin channels of a singlet can relax on very
         # different time scales after breaking the initial symmetry.
-        mf.diis_space = 24 if singlet_start else 12
+        mf.diis_space = 24 if high_spin or singlet_start else 12
 
     if rks and dm0 is None and mol.nao <= 1536:
         from gpu4pyscf.dft._omol25_scf import atomic_guess
@@ -616,6 +662,10 @@ def evaluate_omol25(
         mf.check_linear_dependency = _checked_overlap
         if is_uks:
             mf._eigh = _checked_fock
+        elif small and 128 <= mol.nao <= 512:
+            from functools import partial
+            from gpu4pyscf.dft._omol25_scf import _host_eigh
+            mf.eig = partial(_checked_fock, solver=_host_eigh)
         else:
             mf.eig = _checked_fock
     if unrestricted_singlet and dm0 is None:
@@ -671,10 +721,17 @@ def evaluate_omol25(
             return original_k(mol, dm, *args, **kwargs)
         mf.get_k = _warm_k
 
-    if (compact or precise) and not warm:
+    spin_projection = (spin_refine and not high_spin and 768 <= mol.nao
+                       and _workspace is None and dm0 is None and min(mol.nelec) > 0)
+    if (compact or precise or spin_projection) and not warm:
         # The occupied-space XC update needs the same overlap as the SCF.
         overlap = mf.get_ovlp()
         mf.get_ovlp = lambda *a, **kw: overlap
+    pending = None
+    if not warm and 128 <= mol.nao <= 4096 and (predictor is not None or compact or precise):
+        from gpu4pyscf.dft._omol25_scf import OverlapSolve
+        pending = OverlapSolve(predictor.s if predictor is not None else overlap)
+        mf.check_linear_dependency = pending
     if warm:
         mf.get_ovlp = lambda *a, **kw: _workspace.s
         mf.check_linear_dependency = lambda *a, **kw: _workspace.x
@@ -696,13 +753,16 @@ def evaluate_omol25(
             # An ill-conditioned DIIS fit near a spin crossing can raise
             # the energy and converge to an excited stationary point. Give
             # a stalled solve one energy minimization within its budget.
+            if pair_start and not st.get('restarted') and env['cycle'] == 0:
+                raise _SpinStall(1, env['mo_coeff'], env['mo_energy'])
             if allow_restart and not st.get('restarted') and not env['scf_conv']:
                 count = env['cycle'] + 1
                 if trial is not None and count == 4 and trial[0] < float(env['e_tot']):
                     raise _ResumeSpin
-                first = 9 if compare_spin else 6
-                if (first <= count <= first + 8 and max_cycle - spent - count >= 26 and
-                        st['fine_steps'] >= 2 and st['last_gradient'] > .006):
+                first = 10 if high_spin else (9 if compare_spin else 6)
+                threshold = 4.e-5 if high_spin else .006
+                if (first <= count <= first + 8 and mf.max_cycle - count >= 26 and
+                        st['fine_steps'] >= 2 and st['last_gradient'] > threshold):
                     raise _SpinStall(count, env['mo_coeff'], env['mo_energy'])
             if (precise and do_nlc and st['fine'] and not st['refreshed']
                     and st['last_gradient'] < 5e-3):
@@ -738,12 +798,18 @@ def evaluate_omol25(
 
     t_scf0 = time.perf_counter()
     try:
-        if compare_spin:
+        if pending is not None:
+            pending.start()
+        start_dm = dm0
+        if high_spin or compare_spin:
             try:
                 atom = mf.get_init_guess(mol, 'atom')
+                if high_spin:
+                    start_dm = atom
             except (NotImplementedError, KeyError):
                 # Some atomic configurations have no built-in guess.
                 compare_spin = False
+                reserve = 0
         if compare_spin:
             initial = st.copy()
             mf.max_cycle = 4
@@ -756,7 +822,7 @@ def evaluate_omol25(
             # Start the MINAO solve independently. The geometry and
             # three-center tensors are identical for the two branches.
             mf.mo_coeff = mf.mo_occ = mf.mo_energy = None
-            mf.max_cycle = max_cycle - spent
+            mf.max_cycle = max_cycle - spent - reserve
             mf.level_shift = eff_level_shift
             st.clear()
             st.update(initial)
@@ -768,7 +834,7 @@ def evaluate_omol25(
             _set_fast_flags(True)
         try:
             try:
-                e_scf = float(mf.kernel(dm0=dm0))
+                e_scf = float(mf.kernel(dm0=start_dm))
             except _ResumeSpin:
                 spent += 4
                 _, seed = trial
@@ -777,7 +843,7 @@ def evaluate_omol25(
                           fine_steps=0)
                 live_diis[0] = None
                 mf.level_shift = 0.2
-                mf.max_cycle = max_cycle - spent
+                mf.max_cycle = max_cycle - spent - reserve
                 e_scf = float(mf.kernel(dm0=seed))
             cycles = spent + int(mf.cycles)
         except _SpinStall as stalled:
@@ -787,10 +853,46 @@ def evaluate_omol25(
         if st.get('restarted'):
             from gpu4pyscf.dft._omol25_scf import spin_restart
             live_diis[0] = None
-            dm_mid, count = spin_restart(mf, coeff, energy)
+            if high_spin or pair_start:
+                from gpu4pyscf.dft._omol25_uks import spin_seed
+                mf.diis_space = 24
+                # Leave at least eight steps for ordinary SCF and require
+                # convergence again before using the final energy or forces.
+                # A stretched singlet can still be close to an unstable
+                # solution after 75 iterations. Use any remaining budget to
+                # minimize the energy before returning to ordinary DIIS.
+                steps = min(91 if pair_start else 75, max_cycle - cycles - 8)
+                dm_mid, count = spin_seed(mf, coeff, steps,
+                                          tol=1.e-6 if pair_start else 4.e-6)
+                if pair_start:
+                    mf.level_shift = 0.0
+            else:
+                dm_mid, count = spin_restart(mf, coeff, energy)
             cycles += count
-            mf.max_cycle = max_cycle - cycles
+            mf.max_cycle = max_cycle - cycles - reserve
             e_scf = float(mf.kernel(dm0=dm_mid))
+            cycles += int(mf.cycles)
+        # If the additional unshifted eigensolve missed the convergence
+        # thresholds, continue from that density with fresh DIIS history.
+        if high_spin and not mf.converged and mf.cycles < mf.max_cycle and cycles < max_cycle:
+            st['restarted'] = True
+            live_diis[0] = None
+            mf.max_cycle = max_cycle - cycles
+            e_scf = float(mf.kernel(dm0=mf.make_rdm1()))
+            cycles += int(mf.cycles)
+        if reserve and not mf.converged and st['fine'] and cycles < max_cycle:
+            # Reuse the molecular integrals only. The seed, Pulay history
+            # and density-dependent fields must all belong to this attempt.
+            st.update(fresh=True, restarted=True, cached_nlc=None, last_gradient=np.inf,
+                      fine_steps=0, live_nlc_steps=0, exact_prec=True, dm_prev=None)
+            _set_fast_flags(False)
+            live_diis[0] = None
+            mf.diis_space = 24
+            mf.max_cycle = max_cycle - cycles
+            mf.mo_occ = mf.mo_coeff = mf.mo_energy = None
+            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                obj._inc_j_cache = None
+            e_scf = float(mf.kernel(dm0=mf.get_init_guess(mol, 'minao')))
             cycles += int(mf.cycles)
         if not st['fine']:
             # Never report convergence on the coarse grid.
@@ -799,6 +901,9 @@ def evaluate_omol25(
             e_scf = float(mf.kernel(dm0=dm_mid))
             cycles += int(mf.cycles)
     finally:
+        if pending is not None:
+            pending.finish()
+            pending = None
         for name in hooks:
             vars(mf).pop(name, None)
         vars(mf).update(original)
@@ -887,7 +992,8 @@ def evaluate_omol25(
             ek_grad = getattr(rsh_df, '_last_grad_ek', None)
             # For UKS, prefer a final FP64 exchange contraction over the
             # lower precision projection in the two-spin gradient.
-            if (ek_grad is not None and ek_scf != 0.0 and
+            # The final long-range projection alone cannot replace both terms.
+            if (not separate_exchange and ek_grad is not None and ek_scf != 0.0 and
                     not (spin_refine and rsh_df.cderi_compute_dtype == np.float64)):
                 e_final = e_final - ek_scf + float(ek_grad)
                 ek_final = float(ek_grad)

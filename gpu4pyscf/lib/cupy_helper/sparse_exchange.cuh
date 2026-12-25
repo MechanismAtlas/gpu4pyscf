@@ -91,9 +91,10 @@ template <class T> inline auto ptr(const T *p) {
 // product. The low parts have been multiplied by 1024 on input.
 // Only the initial coarse exchange predictor can omit the residual
 // matrices. Specialize at compile time to keep the full path unchanged.
-template<bool leading_only>
+template<bool leading_only, bool split = false, bool keep = false>
 static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, const F *bl,
-                     const int *meta, float *out, int n, int nocc, int nl, float alpha) {
+                     const int *meta, float *out, int n, int nocc, int nl, float alpha,
+                     uint16_t *high = nullptr, uint16_t *low = nullptr, float scale = 1.f) {
     constexpr int R = 2, C = 4, M = 8 * R, N = 16 * C;
     constexpr int nw = 8;
     int mt = (nocc + M - 1) / M, nt = nl / N;
@@ -174,7 +175,25 @@ static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, cons
             for (int b = 0; b < C; b++) {
                 jm::joint_matrix_apply(sg, s[a][b], ds[a][b],
                                        [=](float v, float &d) { d = alpha * (v + d / 1024.f); });
-                if (om + a * 8 + 8 <= nocc) {
+                if constexpr (split) {
+                    // Apply the scale from the first auxiliary block. The
+                    // final gradient also uses the unrounded projection.
+                    const int oo = om + a * 8;
+                    if (oo < nocc) {
+                        jmi::joint_matrix_apply(sg, ds[a][b],
+                            [=](float &d, size_t row, size_t col) {
+                                int o = oo + row;
+                                if (o < nocc) {
+                                    size_t idx = (size_t(i) * nocc + o) * nl + ln + b * 16 + col;
+                                    uint16_t hi, lo;
+                                    _split_f32_to_fp16_pair_scaled(d, scale, hi, lo);
+                                    high[idx] = hi;
+                                    if constexpr (!leading_only) low[idx] = lo;
+                                    if constexpr (keep) out[idx] = d;
+                                }
+                            });
+                    }
+                } else if (om + a * 8 + 8 <= nocc) {
                     auto dest = sycl::address_space_cast<sycl::access::address_space::global_space,
                                                          sycl::access::decorated::no>(
                         out + (i * nocc + om + a * 8) * nl + ln + b * 16);
@@ -221,6 +240,28 @@ extern "C" int spk_gemm(const sp_k::F *ah, const sp_k::F *al, const sp_k::F *bh,
         sp_k::multiply<false>(stream, ah, al, bh, bl, meta, out, n, nocc, nl, alpha);
     } catch (const sycl::exception &e) {
         fprintf(stderr, "SYCL error in exchange: %s\n", e.what());
+        return 2;
+    }
+    return 0;
+}
+
+extern "C" int spk_split_gemm(const sp_k::F *ah, const sp_k::F *al,
+                               const sp_k::F *bh, const sp_k::F *bl, const int *meta,
+                               float *out, uint16_t *high, uint16_t *low, int n,
+                               int nocc, int nl, float alpha, float scale, cudaStream_t stream) {
+    try {
+        if (!low) {
+            sp_k::multiply<true, true>(stream, ah, al, bh, bl, meta, nullptr,
+                                       n, nocc, nl, alpha, high, nullptr, scale);
+        } else if (out) {
+            sp_k::multiply<false, true, true>(stream, ah, al, bh, bl, meta, out,
+                                              n, nocc, nl, alpha, high, low, scale);
+        } else {
+            sp_k::multiply<false, true>(stream, ah, al, bh, bl, meta, nullptr,
+                                        n, nocc, nl, alpha, high, low, scale);
+        }
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in split exchange: %s\n", e.what());
         return 2;
     }
     return 0;

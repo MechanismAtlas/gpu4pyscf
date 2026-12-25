@@ -157,6 +157,7 @@ class Exchange:
         obj = cls()
         obj.nao, obj.nocc, obj.source = nao, nocc, source
         obj.pitch, obj.shift = pitch, shift
+        obj.can_split = hasattr(libdpnp_helper, 'spk_split_gemm')
         obj.gather = cp.asarray(gather)
         obj.loc = cp.asarray(loc)
         obj.meta = cp.asarray(meta, order='C')
@@ -167,7 +168,13 @@ class Exchange:
         df._sparse_exchange = obj
         return obj
 
-    def blocks(self, df, coeff, scale, rows=None):
+    def block_order(self, naux):
+        # Preserve the first block for choosing the split-product scale.
+        # Start subsequent sums with the tail of the triangular transform.
+        offsets = range(0, naux, self.block)
+        return [*offsets[:1], *offsets[:0:-1]]
+
+    def blocks(self, df, coeff, scale, rows=None, *, offsets=None):
         hi, lo = coeff
         err = libdpnp_helper.spk_arows(
             _ptr(hi), _ptr(lo), _ptr(self.gather), _ptr(self.ah), _ptr(self.al),
@@ -178,7 +185,9 @@ class Exchange:
         # Only exchange-only builds may request a subset. Decode the chosen
         # rows directly rather than gathering a second large integral tensor.
         source = q if rows is None else rows
-        for p in range(0, len(source), self.block):
+        if offsets is None:
+            offsets = range(0, len(source), self.block)
+        for p in offsets:
             sub = source[p:p+self.block]
             args = (_ptr(self.loc), _ptr(self.bh), _ptr(self.bl), q.shape[1],
                     self.block, len(sub), self.pitch, self.shift, ctypes.c_float(scale))
@@ -208,6 +217,17 @@ class Exchange:
                 self.nocc, self.block, ctypes.c_float(alpha), _stream())
         if err:
             raise RuntimeError('SYCL sparse exchange contraction failed')
+
+    def contract_split(self, high, low, alpha, scale, *, out=None):
+        """Write the Gram operands directly. Keep the FP32 result on request."""
+        err = libdpnp_helper.spk_split_gemm(
+            _ptr(self.ah), _ptr(self.al), _ptr(self.bh), _ptr(self.bl), _ptr(self.meta),
+            _ptr(out) if out is not None else None,
+            _ptr(high), _ptr(low) if low is not None else None,
+            self.nao, self.nocc, self.block, ctypes.c_float(alpha),
+            ctypes.c_float(scale), _stream())
+        if err:
+            raise RuntimeError('SYCL split exchange contraction failed')
 
     def add_gram(self, gemm, src, dest, stride, step, alpha):
         """Accumulate the lower triangle of the high product in row-major order."""

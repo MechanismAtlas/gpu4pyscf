@@ -70,11 +70,32 @@ def _get_vhfopt(mf, mol, omega, lr_factor=None, sr_factor=None):
 def make_rdm1(mo_coeff, mo_occ):
     mo_coeff = cupy.asarray(mo_coeff)
     mo_occ = cupy.asarray(mo_occ)
-    is_occ = mo_occ > 0
-    mocc = mo_coeff[:, is_occ]
-    dm = cupy.dot(mocc*mo_occ[is_occ], mocc.conj().T)
-    occ_coeff = mo_coeff[:, is_occ]
-    return tag_array(dm, occ_coeff=occ_coeff, mo_occ=mo_occ, mo_coeff=mo_coeff)
+    if (getattr(cupy, '__gpu4pyscf_cupy_facade__', False)
+            and mo_coeff.ndim == 2 and mo_occ.ndim == 1):
+        # On a busy PVC tile two masked reads can return incompatible
+        # lengths. Select once from the small occupation vector. Keep the
+        # coefficients on device, including for non-Aufbau occupations.
+        if mo_coeff.shape[1] != mo_occ.size:
+            raise ValueError('Expected one occupation per molecular orbital')
+        occ = cupy.asnumpy(mo_occ)
+        indices = np.flatnonzero(occ > 0)
+        n = indices.size
+        if n == 0 or indices[-1] == n - 1:
+            mocc = cupy.ascontiguousarray(mo_coeff[:, :n])
+            weights = mo_occ[:n]
+        else:
+            mocc = cupy.take(mo_coeff, cupy.asarray(indices), axis=1)
+            weights = cupy.asarray(occ[indices])
+        if n == 0:
+            nrow = mo_coeff.shape[0]
+            dm = cupy.zeros((nrow, nrow), dtype=np.result_type(mo_coeff.dtype, mo_occ.dtype))
+        else:
+            dm = cupy.dot(mocc * weights, mocc.conj().T)
+    else:
+        is_occ = mo_occ > 0
+        mocc = mo_coeff[:, is_occ]
+        dm = cupy.dot(mocc*mo_occ[is_occ], mocc.conj().T)
+    return tag_array(dm, occ_coeff=mocc, mo_occ=mo_occ, mo_coeff=mo_coeff)
 
 def get_occ(mf, mo_energy=None, mo_coeff=None):
     if mo_energy is None: mo_energy = mf.mo_energy

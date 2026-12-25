@@ -1434,6 +1434,87 @@ def _sum_grid_rows(values):
     return cupy.sum(values, axis=-1)
 
 
+def _spin_panel(ao, block, first, phi, rho, lib):
+    """Evaluate occupied values and derivatives of both spins on a common grid."""
+    n, count = block.shape
+    ng = ao.shape[-1]
+    mkl = cupy.cuda.cublas._onemkl()
+    for k in range(4):
+        mkl.onemkl_dgemm(0, 1, ng, count, n, 1., int(ao.data.ptr) + k*n*ng*8, ng,
+                         int(block.data.ptr), count, 0., int(phi.data.ptr) + k*count*ng*8, ng)
+    ptr = ctypes.c_void_p
+    if lib.spin_occ_rho(ptr(rho.data.ptr), ptr(phi.data.ptr), first, count-first, ng,
+                        ptr(cupy.cuda.get_current_stream().ptr)):
+        raise RuntimeError('SYCL occupied spin densities failed')
+
+
+def _spin_back(ao, block, first, phi, wv, weights, lib):
+    """Back-project the spin-dependent weights through the same AO panels."""
+    n, count = block.shape
+    ng = ao.shape[-1]
+    wv = cupy.ascontiguousarray(wv)
+    ptr = ctypes.c_void_p
+    if lib.spin_occ_weight(ptr(weights.data.ptr), ptr(phi.data.ptr), ptr(wv.data.ptr),
+                           first, count-first, ng, ptr(cupy.cuda.get_current_stream().ptr)):
+        raise RuntimeError('SYCL occupied spin weights failed')
+    mkl = cupy.cuda.cublas._onemkl()
+    for k in range(4):
+        mkl.onemkl_dgemm(1, 0, count, n, ng, 1., int(weights.data.ptr) + k*count*ng*8, ng,
+                         int(ao.data.ptr) + k*n*ng*8, ng, float(k != 0), int(block.data.ptr), count)
+
+
+
+def _spin_mgga_action(ni, grids, xc_code, orbitals, rows, subspace, ngrids):
+    """Integrate both spin potentials on occupied orbitals in one pass."""
+    opt = ni.gdftopt
+    smol = opt._sorted_mol
+    nao = smol.nao
+    from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+
+    mat = cupy.ascontiguousarray(cupy.concatenate(orbitals, axis=1))
+    alpha = orbitals[0].shape[1]
+    count = mat.shape[1]
+    mo_buf = cupy.empty(nao * count)
+    rho_buf = cupy.empty(10 * MIN_BLK_SIZE)
+    phi = cupy.empty(4 * count * MIN_BLK_SIZE)
+    weights = cupy.empty_like(phi)
+    vx = cupy.zeros_like(mat)
+    values = cupy.zeros((3, ngrids))
+    start = 0
+    for ao, idx, wt, _ in ni.block_loop(smol, grids, nao, 1, max_memory=None,
+                                        grid_range=(0, ngrids)):
+        n, ng = len(idx), len(wt)
+        first, start = start, start + ng
+        if not n:
+            continue
+        ao = cupy.ascontiguousarray(ao)
+        idx = cupy.ascontiguousarray(idx, dtype=np.int32)
+        rho = rho_buf[:10*ng].reshape(2, 5, ng)
+        block = mo_buf[:n*count].reshape(n, count)
+        _occupied_rows(rows, block, mat, idx)
+        _spin_panel(ao, block, alpha, phi, rho, libdpnp_helper)
+        exc, vxc = ni.eval_xc_eff(xc_code, rho, deriv=1, xctype='MGGA', spin=1)[:2]
+        wv = vxc * wt
+        wv[:, 0] *= .5
+        wv[:, 4] *= .5
+        values[:2, first:start] = rho[:, 0] * wt
+        values[2, first:start] = (rho[0, 0] + rho[1, 0]) * (wt * exc.reshape(ng))
+        _spin_back(ao, block, alpha, phi, wv, weights, libdpnp_helper)
+        _occupied_rows(rows, vx, block, idx, scatter=True)
+    assert start == ngrids
+    # The SCF reference is in the original AO basis. nr_uks adds
+    # the transpose after reducing the contributions from its tasks.
+    matrices = []
+    for spin, mo in enumerate(orbitals):
+        x = opt.unsort_orbitals(mo, axis=[0])
+        part = vx[:, :alpha] if spin == 0 else vx[:, alpha:]
+        action = opt.unsort_orbitals(cupy.ascontiguousarray(part), axis=[0])
+        half = subspace.half_matrix(x, action, spin)
+        matrices.append(opt.sort_orbitals(half, axis=[0, 1])[None])
+    totals = _sum_grid_rows(values)
+    return totals[:2, None], totals[2:], matrices
+
+
 def _symmetric_mgga(ao, wv, weights, tmp, width=384):
     """Assemble half the symmetric MGGA potential in FP64.
 
@@ -1526,6 +1607,18 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
             if spin_density:
                 from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
                 rows = getattr(libdpnp_helper, 'sycl_occupied_rows', None)
+                subspace = getattr(ni, '_occupied_vxc', None)
+                # In the occupied subspace, both spin channels can
+                # share each AO panel in both directions.
+                if (subspace is not None and subspace.enabled and subspace.reference is not None
+                        and num_devices == 1 and rows is not None
+                        and hasattr(libdpnp_helper, 'spin_occ_rho')
+                        and hasattr(libdpnp_helper, 'spin_occ_weight')
+                        and 64*(nocc_alpha+nocc_beta)*MIN_BLK_SIZE
+                        < get_avail_mem(exclude_memory_pool=True)//5):
+                    weights = rho_tot = buf = mo_buf = None
+                    return _spin_mgga_action(ni, grids, xc_code, (mo_coeff_alpha, mo_coeff_beta),
+                                             rows, subspace, ngrids_local)
                 rho_tmp = cupy.empty(5 * MIN_BLK_SIZE)
 
         p0 = p1 = 0
@@ -1760,6 +1853,9 @@ def nr_uks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         vmata = vmata[0]
         vmatb = vmatb[0]
     vmat = cupy.asarray([vmata, vmatb])
+    subspace = getattr(ni, '_occupied_vxc', None)
+    if subspace is not None and (subspace.reference is None or not subspace.enabled):
+        subspace.reference = vmat.copy()
     t0 = log.timer_debug1('nr_uks', *t0)
     return nelec, excsum, vmat
 

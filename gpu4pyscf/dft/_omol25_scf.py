@@ -183,8 +183,9 @@ def spin_restart(mf, coeff, energy):
 class OccupiedPotential:
     """Reconstruct a symmetric potential with the exact occupied action.
 
-    X contains doubly occupied orbitals multiplied by sqrt(2). Its dual
-    Q = S X / 2 obeys Q.T X = I. With D = V X - V0 X, X.T D is symmetric.
+    X contains occupied orbitals multiplied by sqrt(m), with m = 2
+    for RKS and m = 1 per spin for UKS. Its dual Q = S X / m obeys
+    Q.T X = I. With D = V X - V0 X, X.T D is symmetric.
     H Q.T + Q H.T therefore maps X to D when H = D - Q (X.T D) / 2.
     The virtual-virtual block comes from the most recent full potential
     V0. Use only inside SCF, after a full build on the fine grid.
@@ -196,27 +197,104 @@ class OccupiedPotential:
         self.reference = None
         self.enabled = False
 
-    def half_matrix(self, x, vx):
+    def half_matrix(self, x, vx, spin=None):
         """Return half of the reference plus an unsymmetrized update."""
-        q = (self.overlap @ x) * .5
-        d = vx - self.reference @ x
+        q = self.overlap @ x
+        if spin is None:
+            q *= .5
+            reference = self.reference
+        else:
+            reference = self.reference[spin]
+        d = vx - reference @ x
         h = d - .5 * q @ (x.T @ d)
-        return .5 * self.reference + h @ q.T
+        return .5 * reference + h @ q.T
 
 
-def _padded_eigh(a, size):
+def _extend_symmetric(a, size):
     """Extend a symmetric eigenproblem without changing its spectrum of interest."""
     n = len(a)
     if size == n:
-        return cp.linalg.eigh(a)
+        return a
     # Every extra eigenvalue lies strictly above the spectral radius.
     # The added axes are independent of the AO/orthogonalized subspace.
     bound = cp.max(cp.sum(cp.abs(a), axis=1))
     extended = cp.zeros((size, size), dtype=np.float64)
     extended[:n, :n] = a
     extended[n:, n:] = cp.diag(bound + cp.arange(1, size-n+1, dtype=np.float64))
-    e, v = cp.linalg.eigh(extended)
+    return extended
+
+
+def _padded_eigh(a, size):
+    n = len(a)
+    e, v = cp.linalg.eigh(_extend_symmetric(a, size))
     return e[:n], v[:n, :n]
+
+
+def _valid_eigenpairs(a, w, v):
+    """Check every vector in working precision before accepting a solve."""
+    gram = cp.linalg.norm(v.T @ v - cp.eye(len(a)))
+    residual = cp.linalg.norm(a @ v - v * w) / (1. + cp.linalg.norm(w))
+    return float(gram + residual) < 1.e-8
+
+
+class OverlapSolve:
+    """Hide the first FP64 diagonalization behind the initial potential.
+
+    Keep the original overlap for the independent residual check and
+    synchronous retry. No SCF update depends on the pending buffers.
+    """
+
+    def __init__(self, s):
+        self.s = s
+        self.handle = None
+
+    def start(self):
+        import ctypes as ct
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl as lib
+        if self.handle is not None:
+            raise RuntimeError('Overlap solve already in progress')
+        if self.s.dtype != np.float64 or not hasattr(lib, 'onemkl_dsyevd_start'):
+            return
+        s = self.s
+        n = len(s)
+        size = (n + 127) // 128 * 128 if 128 <= n < 2048 else n
+        lib.onemkl_dsyevd_workspace.restype = ct.c_int64
+        lib.onemkl_dsyevd_start.restype = ct.c_void_p
+        need = lib.onemkl_dsyevd_workspace(size)
+        if need < 1:
+            return
+
+        # The native solve overwrites the columns of a private FP64 buffer.
+        self.v = cp.ascontiguousarray(_extend_symmetric((s + s.T) * .5, size))
+        self.w = cp.empty(size, dtype=np.float64)
+        self.scratch = cp.empty(need, dtype=np.float64)
+        self.lib = lib
+        self.handle = lib.onemkl_dsyevd_start(
+            size, ct.c_void_p(self.v.data.ptr), ct.c_void_p(self.w.data.ptr),
+            ct.c_void_p(self.scratch.data.ptr), ct.c_int64(need))
+
+    def finish(self):
+        """Join once even when building the initial potential raises."""
+        import ctypes as ct
+        if self.handle is None:
+            return False
+        err = self.lib.onemkl_dsyevd_finish(ct.c_void_p(self.handle))
+        self.handle = None
+        self.scratch = None
+        return err == 0
+
+    def _eigenpairs(self, s):
+        if self.finish() and s is self.s:
+            n = len(s)
+            w, v = self.w[:n], self.v[:n, :n].T
+            self.v = self.w = None
+            if _valid_eigenpairs(s, w, v):
+                return w, v
+        return _checked_eigh(s)
+
+    def __call__(self, s, verbose=None):
+        from gpu4pyscf.scf.hf import check_linear_dependency
+        return check_linear_dependency(s, solver=self._eigenpairs)
 
 
 def _checked_eigh(a):
@@ -233,9 +311,7 @@ def _checked_eigh(a):
     first = aligned if 128 <= n < 2048 else n
     for size in (first, aligned + 128, aligned + 256):
         w, v = _padded_eigh(a, size)
-        gram = cp.linalg.norm(v.T @ v - cp.eye(n))
-        residual = cp.linalg.norm(a @ v - v * w) / (1. + cp.linalg.norm(w))
-        if float(gram + residual) < 1e-8:
+        if _valid_eigenpairs(a, w, v):
             return w, v
     raise np.linalg.LinAlgError('FP64 eigenpairs failed the residual or orthogonality check')
 
@@ -245,10 +321,30 @@ def _checked_overlap(s, verbose=None):
     return check_linear_dependency(s, solver=_checked_eigh)
 
 
-def _checked_fock(h, s, overwrite=False, x=None):
+def _host_eigh(a):
+    """Use host LAPACK for small Fock matrices in packed RKS calculations.
+
+    Small repeated eigensolves on one tile compete for the same GPU.
+    Check the result independently on the tile before using any vectors.
+    """
+    from scipy.linalg import eigh
+
+    a = (a + a.T) * .5
+    try:
+        w, v = eigh(a.get().T, driver='evd', overwrite_a=True)
+    except np.linalg.LinAlgError:
+        pass
+    else:
+        w, v = cp.asarray(w), cp.asarray(v)
+        if _valid_eigenpairs(a, w, v):
+            return w, v
+    return _checked_eigh(a)
+
+
+def _checked_fock(h, s, overwrite=False, x=None, *, solver=_checked_eigh):
     if x is None:
         x = _checked_overlap(s)
-    e, v = _checked_eigh((x.T @ h) @ x)
+    e, v = solver((x.T @ h) @ x)
     return e, x @ v
 
 

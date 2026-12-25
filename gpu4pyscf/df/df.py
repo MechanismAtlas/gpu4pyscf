@@ -562,6 +562,7 @@ class DF(lib.StreamObject):
         self._cd_j2c_j = None
         self._inc_j_cache = None
         self._j_table = None
+        self._j_trisolve = None
         self._rsh_df = {}
         self._rsh_parameters = None
         return self

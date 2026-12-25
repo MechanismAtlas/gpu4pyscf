@@ -73,6 +73,48 @@ class OccupiedSpace(unittest.TestCase):
             self.assertAlmostEqual(a['energy'], other['energy'], delta=1.e-6)
             np.testing.assert_allclose(a['grad_qm'], other['grad_qm'], atol=3.e-5)
 
+    def test_dissociation_with_independent_atomic_start(self):
+        # A small orbital gradient can also describe a restricted saddle.
+        # Use one electron on each atom for the independent reference.
+        from pyscf import dft
+
+        for distance in (1.9, 3.5, 6.0):
+            with self.subTest(distance=distance):
+                mol = gto.M(atom=[('H', (0., 0., 0.)), ('H', (0., 0., distance))],
+                            basis='def2-tzvpd', verbose=0)
+                ref = dft.UKS(mol, xc='wb97m-v').density_fit(
+                    auxbasis='def2-universal-jkfit')
+                ref.grids.level = 3
+                ref.nlcgrids.level = 1
+                ref.small_rho_cutoff = 0.
+                ref.conv_tol = 1.e-11
+                ref.conv_tol_grad = 1.e-8
+                ref.max_cycle = 100
+                ref.level_shift = .15
+
+                def release(state):
+                    if state['cycle'] >= 6:
+                        ref.level_shift = 0.
+
+                ref.callback = release
+                rows = mol.aoslice_by_atom()[:, 2]
+                initial = np.eye(mol.nao)[rows]
+                energy = ref.kernel(dm0=np.einsum('si,sj->sij', initial, initial))
+                self.assertTrue(ref.converged)
+                grad = ref.nuc_grad_method()
+                grad.auxbasis_response = True
+                grad.grid_response = False
+                g = grad.kernel()
+                r = evaluate_omol25(mol, unrestricted_singlet=True, return_dm=True)
+                self.assertTrue(r['converged'])
+                self.assertLess(abs(r['energy'] - energy) * 27211.386245988 / mol.natm, .15)
+                self.assertLess(abs(r['grad_qm'] - g).max() * 51422.0675, 5.)
+                s = mol.intor_symmetric('int1e_ovlp')
+                a, b = r['dm'] @ s
+                x, y = ref.make_rdm1() @ s
+                self.assertAlmostEqual(np.trace(a @ b), np.trace(x @ y), delta=.001)
+
+
     def test_spin_projectors(self):
         from gpu4pyscf.df.df_jk import factorize_dm
         rng = np.random.default_rng(51)

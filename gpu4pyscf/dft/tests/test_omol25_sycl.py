@@ -13,6 +13,28 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_density_occupied_columns(self):
+        from gpu4pyscf.scf.hf import make_rdm1
+
+        rng = np.random.default_rng(788)
+        for n, occupations in ((428, [2.]*36 + [0.]*392),
+                               (7, [0., 1., 0., 1.5, 0., 2., 1.]),
+                               (7, [2., .5, 0., 0., 0., 0., 0.]),
+                               (7, [0.]*7), (7, [2.]*7)):
+            w = np.asarray(occupations)
+            for complex_coeff in (False, True):
+                x = rng.normal(size=(2*n, n))
+                if complex_coeff:
+                    x = x + 1j * rng.normal(size=x.shape)
+                trial = make_rdm1(cp.asarray(x)[::2], cp.asarray(w))
+                c = x[::2]
+                expected = (c * w) @ c.conj().T
+                np.testing.assert_allclose(trial.get(), expected, atol=2e-11, rtol=1e-12)
+                np.testing.assert_array_equal(trial.occ_coeff.get(), c[:, w > 0])
+                np.testing.assert_array_equal(trial.mo_occ.get(), w)
+        with self.assertRaises(ValueError):
+            make_rdm1(cp.eye(5), cp.ones(4))
+
     def test_long_spin_grid_sums(self):
         for dtype in (np.float32, np.float64):
             for length in (1025, 1 << 22, (1 << 22) + 1):
@@ -25,6 +47,112 @@ class DeviceKernels(unittest.TestCase):
                     self.assertEqual(sums.shape, shape[:-1])
                     self.assertEqual(sums.dtype, dtype)
                     np.testing.assert_array_equal(cp.asnumpy(sums).ravel(), expected)
+
+    def test_open_shell_rotations(self):
+        from scipy.linalg import expm
+        from gpu4pyscf.dft._omol25_uks import _rotate, _gradient
+
+        rng = np.random.default_rng(871)
+        n = 13
+        a = np.eye(n) + .1 * rng.normal(size=(n, n))
+        s = a.T @ a
+        frames = [np.linalg.solve(a, np.linalg.qr(x)[0]) for x in rng.normal(size=(2, n, n))]
+        f = rng.normal(size=(2, n, n))
+        f += f.transpose(0, 2, 1).copy()
+        for nelec in ((2, 0), (4, 1), (n, 7)):
+            directions = [.1 * rng.normal(size=(n-k, k)) for k in nelec]
+            for c, x, k in zip(frames, directions, nelec):
+                skew = np.zeros((n, n))
+                skew[k:, :k], skew[:k, k:] = x, -x.T
+                y = _rotate(c, x, .8)
+                np.testing.assert_allclose(y, c @ expm(.8 * skew), atol=2.e-14)
+                np.testing.assert_allclose(y.T @ s @ y, np.eye(n), atol=3.e-14)
+
+            def energy(h):
+                result = 0.
+                for c, x, k, v in zip(frames, directions, nelec, f):
+                    occupied = _rotate(c, x, h)[:, :k]
+                    result += np.trace(occupied.T @ v @ occupied)
+                return result
+
+            step = 1.e-5
+            derivative = (energy(step) - energy(-step)) / (2 * step)
+            gradient = _gradient(frames, nelec, f)
+            prediction = gradient @ np.concatenate([x.ravel() for x in directions])
+            self.assertAlmostEqual(derivative, prediction, delta=1.e-8)
+
+    def test_open_shell_minimum_and_budget(self):
+        from gpu4pyscf.dft._omol25_uks import _minimize
+
+        rng = np.random.default_rng(893)
+        n, nelec = 16, (6, 3)
+        frames = [np.linalg.qr(x)[0] for x in rng.normal(size=(2, n, n))]
+        focks = [np.diag(np.arange(n) + shift) for shift in (.1, .3)]
+        calls = []
+
+        def evaluate(bases):
+            dm = [c[:, :k] @ c[:, :k].T for c, k in zip(bases, nelec)]
+            value = sum(np.sum(d * f) for d, f in zip(dm, focks))
+            calls.append(value)
+            return value, focks, dm
+
+        seed, count = _minimize(frames, nelec, evaluate, 90)
+        self.assertEqual(count, len(calls))
+        self.assertLessEqual(count, 90)
+        for d, k in zip(seed, nelec):
+            np.testing.assert_allclose(d, np.diag(np.arange(n) < k), atol=2.e-6)
+
+        def reject(bases):
+            value, fock, dm = evaluate(bases)
+            return (value if len(calls) == 1 else np.inf), fock, dm
+
+        calls.clear()
+        seed, count = _minimize(frames, nelec, reject, 4)
+        self.assertEqual((count, len(calls)), (4, 4))
+        for c, k, d in zip(frames, nelec, seed):
+            np.testing.assert_allclose(c[:, :k] @ c[:, :k].T, d, atol=1.e-14)
+        with self.assertRaises(ValueError):
+            _minimize(frames, nelec, evaluate, 0)
+        with self.assertRaises(RuntimeError):
+            _minimize(frames, nelec, reject, 3)
+
+
+    def test_coulomb_refinement(self):
+        from unittest.mock import patch
+        from gpu4pyscf.df import df_jk
+
+        rng = np.random.default_rng(745)
+        df = SimpleNamespace()
+        for n in (36, 127):
+            q = np.linalg.qr(rng.normal(size=(n, n)))[0]
+            metric = (q * np.geomspace(.0001, 1., n)) @ q.T
+            l = np.linalg.cholesky(metric)
+            lower = cp.asarray(l)
+            for _ in range(2):
+                rhs = rng.normal(size=n)
+                with patch.object(df_jk, 'get_avail_mem', return_value=8 * 2**30):
+                    result = df_jk._solve_coulomb_fit(df, lower, cp.asarray(rhs))
+                self.assertIsNotNone(result)
+                fit, norm = result
+                reference = np.linalg.solve(l, rhs)
+                self.assertAlmostEqual(float(norm), np.linalg.norm(reference), places=9)
+                np.testing.assert_allclose(metric @ fit.get(), rhs, atol=6.e-11, rtol=0.)
+                self.assertIs(df._j_trisolve[0], lower)
+
+        with patch.object(df_jk, 'get_avail_mem', return_value=0):
+            self.assertIsNone(df_jk._solve_coulomb_fit(df, lower.copy(), cp.asarray(rhs)))
+
+    def test_exchange_tail_order(self):
+        from gpu4pyscf.df._sparse_exchange import Exchange
+
+        plan = Exchange()
+        for n in (0, 1, 64, 65, 129, 211, 512, 6883):
+            offsets = plan.block_order(n)
+            self.assertEqual(sorted(offsets), list(range(0, n, plan.block)))
+            if n:
+                self.assertEqual(offsets[0], 0)
+            self.assertEqual(offsets[1:], sorted(offsets[1:], reverse=True))
+
 
     def test_spin_gradient_workspace(self):
         from gpu4pyscf.df.grad.uhf import _gradient_blocks
@@ -676,6 +804,112 @@ class DeviceKernels(unittest.TestCase):
             expected[order] += data[order]
             np.testing.assert_array_equal(full.get(), expected)
 
+    def test_auxiliary_gram(self):
+        from gpu4pyscf.df.grad.rhf import _auxiliary_gram
+
+        rng = np.random.default_rng(3201)
+        for n, occ in [(1, 1), (31, 7), (128, 9), (257, 16), (2049, 3)]:
+            # No symmetry is required within each occupied pair matrix.
+            a = rng.standard_normal((n, occ, occ))
+            for scale in (-.5, .0625):
+                x = a.reshape(n, -1)
+                reference = scale * (x @ x.T)
+                result = _auxiliary_gram(cp.asarray(a), scale).get()
+                np.testing.assert_array_equal(result, result.T)
+                np.testing.assert_allclose(result, reference, rtol=2e-13, atol=1e-12)
+
+    def test_unrestricted_occupied_blocks(self):
+        """Compare a single joint projection with two independent NumPy contractions."""
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+
+        rng = np.random.default_rng(3008)
+        for n, a, b, ng in ((7, 1, 3, 1), (21, 17, 16, 33), (67, 35, 23, 513)):
+            with self.subTest(n=n, ng=ng):
+                ao = rng.normal(size=(4, n, ng))
+                coeff = rng.normal(size=(n, a + b))
+                wv = rng.normal(size=(2, 5, ng))
+                expected = np.empty_like(coeff)
+                densities = []
+                for w, cols in zip(wv, (slice(None, a), slice(a, None))):
+                    proj = np.einsum('ing,no->iog', ao, coeff[:, cols])
+                    r = np.einsum('iog,og->ig', proj, proj[0])
+                    r[1:] *= 2.
+                    tau = .5 * np.sum(proj[1:]**2, axis=(0, 1))
+                    densities.append(np.vstack([r, tau]))
+                    grad = np.empty_like(proj)
+                    grad[0] = (2 * proj[0] * w[0]
+                               + np.einsum('iog,ig->og', proj[1:], w[1:4]))
+                    grad[1:] = proj[0] * w[1:4, None] + proj[1:] * w[4]
+                    expected[:, cols] = np.einsum('ing,iog->no', ao, grad)
+
+                phi = cp.empty(4 * (a + b) * ng)
+                rho = cp.empty((2, 5, ng))
+                block = cp.asarray(coeff)
+                grid = cp.asarray(ao)
+                numint._spin_panel(grid, block, a, phi, rho, libdpnp_helper)
+                numint._spin_back(grid, block, a, phi, cp.asarray(wv),
+                                  cp.empty_like(phi), libdpnp_helper)
+                np.testing.assert_allclose(rho.get(), densities, atol=2e-10, rtol=1e-12)
+                np.testing.assert_allclose(block.get(), expected, atol=2e-10, rtol=1e-12)
+
+
+    def test_occupied_spin_potentials(self):
+        """Check separate alpha/beta actions and energies against full matrices."""
+        from pyscf import gto
+        from gpu4pyscf.df.df import DF
+        from gpu4pyscf.dft import gen_grid
+        from gpu4pyscf.dft._omol25_scf import OccupiedPotential
+        from gpu4pyscf.lib.cupy_helper import tag_array
+
+        mol = gto.M(atom='O 0 0 0; H 1 0 0', spin=1, basis='def2-tzvpd', verbose=0)
+        grids = gen_grid.Grids(mol)
+        grids.level = 1
+        grids.build()
+        n = mol.nao
+        s = mol.intor_symmetric('int1e_ovlp')
+        rng = np.random.default_rng(2493)
+        c = np.linalg.qr(rng.normal(size=(2, n, n)))[0]
+        c = np.linalg.solve(np.linalg.cholesky(s).T, c)
+        occ = (np.arange(n) < np.asarray(mol.nelec)[:, None]).astype(float)
+        dm = tag_array(cp.asarray((c * occ[:, None]) @ c.transpose(0, 2, 1)),
+                       mo_occ=cp.asarray(occ), mo_coeff=cp.asarray(c))
+
+        def check(state, full, projected):
+            # Replace both virtual blocks. Confirm that the two distinct
+            # occupied actions survive and that both matrices were updated.
+            full = full.get()
+            projected = projected.get()
+            for k, count in enumerate(mol.nelec):
+                x = c[k, :, :count]
+                a = projected[k]
+                np.testing.assert_allclose(a, a.T, rtol=0., atol=1.e-12)
+                np.testing.assert_allclose(a @ x, full[k] @ x, rtol=1.e-9, atol=1.e-9)
+                self.assertGreater(np.max(np.abs(a - full[k])), .5)
+                self.assertGreater(float(cp.max(cp.abs(state.reference[k] - cp.asarray(a)))), 1.e-5)
+
+        df = DF(mol, auxbasis='def2-universal-jkfit')
+        df.cderi_compute_dtype = df.cderi_dtype = np.float64
+        ks = df._occupied_k = OccupiedPotential(cp.asarray(s))
+        k0 = df.get_jk(dm, with_j=False)[1]
+        np.testing.assert_allclose(ks.reference.get(), k0.get())
+        b = rng.normal(size=(2, n, n))
+        ks.reference = cp.asarray(b + b.transpose(0, 2, 1))
+        k1 = df.get_jk(dm, with_j=False)[1]
+        check(ks, k0, k1)
+
+        ni = numint.NumInt()
+        ni._spin_wb97mv = ni._spin_density = True
+        vs = ni._occupied_vxc = OccupiedPotential(cp.asarray(s))
+        n0, e0, v0 = ni.nr_uks(mol, grids, 'wb97m-v', dm)
+        np.testing.assert_allclose(vs.reference.get(), v0.get())
+        vs.reference = ks.reference
+        vs.enabled = True
+        n1, e1, v1 = ni.nr_uks(mol, grids, 'wb97m-v', dm)
+        np.testing.assert_allclose(cp.asnumpy(n0), cp.asnumpy(n1), atol=1.e-10, rtol=1.e-10)
+        self.assertAlmostEqual(float(e0), float(e1), places=9)
+        check(vs, v0, v1)
+
+
     def test_occupied_exchange(self):
         """Check K C, exchange energy and the block reused by the gradient."""
         from pyscf import gto
@@ -901,6 +1135,82 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_allclose(w, np.linalg.eigvalsh(a), atol=1e-9)
         np.testing.assert_allclose(v.T @ v, np.eye(len(a)), atol=1e-10)
         np.testing.assert_allclose(a @ v, v * w, atol=1e-9)
+
+    def test_overlap_prefetch(self):
+        from gpu4pyscf.dft._omol25_scf import OverlapSolve
+        from unittest.mock import patch
+        rng = np.random.default_rng(404)
+        n = 135
+        q, _ = np.linalg.qr(rng.standard_normal((n, n)))
+        for size in (n, 128):
+            # One vector must be removed using the usual overlap threshold.
+            rot, _ = np.linalg.qr(q[:size, :size])
+            s = (rot * np.geomspace(1.e-4, 2., size)) @ rot.T
+            s -= (1.e-4 - 5.e-8) * np.outer(rot[:, 0], rot[:, 0])
+            a = cp.asarray(s)
+            job = OverlapSolve(a)
+            job.start()
+            try:
+                self.assertIsNotNone(job.handle)
+                with self.assertRaises(RuntimeError):
+                    job.start()
+                b = a @ a
+                with patch('gpu4pyscf.dft._omol25_scf._checked_eigh',
+                           side_effect=AssertionError('unexpected fallback')):
+                    x = job(a)
+            finally:
+                job.finish()
+            self.assertIsNone(job.handle)
+            self.assertEqual(x.shape, (size, size-1))
+            np.testing.assert_array_equal(a.get(), s)
+            np.testing.assert_allclose(b.get(), s @ s, atol=1.e-12)
+            np.testing.assert_allclose((x.T @ a @ x).get(), np.eye(size-1), atol=1.e-9)
+
+    def test_overlap_recovery(self):
+        from unittest.mock import patch
+        from gpu4pyscf.dft import _omol25_scf as solver
+        a = cp.diag(cp.arange(1., 129.))
+        job = solver.OverlapSolve(a)
+        job.start()
+        try:
+            saved = job.finish
+
+            def bad_result():
+                if saved():
+                    job.v.fill(0.)
+                    return True
+                return False
+
+            with patch.object(job, 'finish', bad_result), \
+                    patch.object(solver, '_checked_eigh', wraps=solver._checked_eigh) as retry:
+                x = job(a)
+                retry.assert_called_once()
+        finally:
+            job.finish()
+        np.testing.assert_allclose((x.T @ a @ x).get(), np.eye(len(a)), atol=1.e-10)
+
+    def test_packed_fock_solver(self):
+        from unittest.mock import patch
+        from gpu4pyscf.dft._omol25_scf import _checked_fock, _host_eigh
+
+        # Use a non-square orthogonalizer and clustered eigenvalues.
+        rng = np.random.default_rng(732)
+        q = np.linalg.qr(rng.normal(size=(177, 177)))[0]
+        x = cp.asarray(q[:, :153])
+        levels = np.linspace(-5., 4., 177)
+        levels[32:35] = levels[32]
+        h = cp.asarray((q * levels) @ q.T)
+        e, v = _checked_fock(h, None, x=x, solver=_host_eigh)
+        np.testing.assert_allclose(e.get(), levels[:153], atol=2.e-12)
+        self.assertLess(float(cp.linalg.norm(h @ v - v * e)), 1.e-10)
+        self.assertLess(float(cp.linalg.norm(v.T @ v - cp.eye(len(e)))), 1.e-10)
+
+        # A successful status alone cannot establish orthogonality.
+        bad = (np.zeros(153), np.zeros((153, 153)))
+        with patch('scipy.linalg.eigh', return_value=bad):
+            e, v = _host_eigh(x.T @ h @ x)
+        np.testing.assert_allclose(e.get(), levels[:153], atol=2.e-10)
+        self.assertLess(float(cp.linalg.norm(v.T @ v - cp.eye(len(e)))), 1.e-8)
 
     def test_eigensolver_retry(self):
         from unittest.mock import patch
@@ -1220,7 +1530,7 @@ class DeviceKernels(unittest.TestCase):
         rng = np.random.default_rng(7)
         # Cover a partial occupied tile and at least four subgroups
         # sharing one packed integral panel.
-        n, o, nl = (173, 71, 71) if groups == 4 else (83, 29, 71)
+        n, o, nl = (173, 71, 71) if groups == 4 else (83, 29, 151)
         i, j = np.tril_indices(n)
         take = (rng.random(len(i)) < .23) | (i == j)
         i, j = i[take], j[take]
@@ -1251,6 +1561,24 @@ class DeviceKernels(unittest.TestCase):
         for _, sub in op.blocks(df, (hi, lo), 8192.):
             op.contract(out, 1./(8192.*512.))
             result = out.get()
+            self.assertTrue(op.can_split)
+            alpha = 1./(8192.*512.)
+            rh = cp.empty(out.shape, dtype=np.uint16)
+            rl = cp.empty_like(rh)
+            test_h, test_l = cp.empty_like(rh), cp.empty_like(rl)
+            split_to_fp16_pair(out, rh, rl, pre_scale=1024.)
+            for keep in (False, True):
+                test_h.fill(1)
+                test_l.fill(1)
+                out.fill(0.)
+                op.contract_split(test_h, test_l, alpha, 1024., out=out if keep else None)
+                np.testing.assert_array_equal(test_h.get(), rh.get())
+                np.testing.assert_array_equal(test_l.get(), rl.get())
+                np.testing.assert_array_equal(out.get(), result if keep else 0.)
+            op.contract(out, alpha, coarse=True)
+            split_to_fp16_pair(out, rh, rl, pre_scale=1024.)
+            op.contract_split(test_h, None, alpha, 1024.)
+            np.testing.assert_array_equal(test_h.get(), rh.get())
             stop = start + len(sub)
             np.testing.assert_allclose(result[:, :, :len(sub)], ref[:, :, start:stop],
                                        atol=3e-7, rtol=2e-6)
@@ -1263,6 +1591,12 @@ class DeviceKernels(unittest.TestCase):
             np.testing.assert_array_equal(result[:, :, len(sub):], 0.)
             start = stop
         self.assertEqual(start, nl)
+
+        offsets = op.block_order(nl)
+        for start, (_, sub) in zip(offsets, op.blocks(df, (hi, lo), 8192., offsets=offsets)):
+            op.contract(out, 1./(8192.*512.))
+            expected = ref[:, :, start:start+len(sub)]
+            np.testing.assert_allclose(out.get()[:, :, :len(sub)], expected, atol=3e-7, rtol=2e-6)
 
         # A subset in noncontiguous order must decode both the requested
         # rows and the corresponding scale factors, including the tail.
