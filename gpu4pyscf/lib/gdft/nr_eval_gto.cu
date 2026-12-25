@@ -54,8 +54,9 @@ struct SphericalRuns {
     int end[capacity], angular[capacity], nprim[capacity];
 };
 
-static bool spherical_deriv1(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
-                              const int *global, const int *local, int runs, const int *bas)
+template<bool hessian>
+static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
+                         const int *global, const int *local, int runs, const int *bas)
 {
     if (runs < 1 || runs > SphericalRuns::capacity || local[0] ||
         block.ngrids <= 0 || block.nbas <= 0)
@@ -90,25 +91,39 @@ static bool spherical_deriv1(sycl::queue &queue, BasOffsets block, GTOValEnvVars
         auto a = env.env + env.bas_exp[b];
         auto c = env.env + env.bas_coeff[b];
         double xx = x*x, yy = y*y, zz = z*z, rr = xx + yy + zz;
-        double radial = 0., slope = 0.;
+        double radial = 0., slope = 0., curvature = 0.;
         for (int ip = 0; ip < shells.nprim[run]; ++ip) {
             double term = c[ip] * sycl::exp(-a[ip] * rr);
             radial += term;
             slope += term * a[ip];
+            if constexpr (hessian)
+                curvature += (term * a[ip]) * a[ip];
         }
         slope *= -2.;
+        curvature *= 4.;
 
         // For the real solid harmonic P, differentiate R(r^2) P by
         // the product rule. Preserve libcint's normalization and order.
         auto dst = block.data + size_t(block.ao_loc[shell]) * ng + g;
         size_t stride = size_t(block.nao) * ng;
-        auto put = [=](int k, double factor, double p, double dx, double dy, double dz) {
+        auto put = [=](int k, double factor, double p, double dx, double dy, double dz,
+                       double dxx = 0., double dxy = 0., double dxz = 0.,
+                       double dyy = 0., double dyz = 0., double dzz = 0.) {
             auto ptr = dst + size_t(k) * ng;
             double amp = radial * factor, grad = slope * factor * p;
             ptr[0] = amp * p;
             ptr[stride] = amp * dx + grad * x;
             ptr[2 * stride] = amp * dy + grad * y;
             ptr[3 * stride] = amp * dz + grad * z;
+            if constexpr (hessian) {
+                double u = slope * factor, v = curvature * factor * p;
+                ptr[4 * stride] = amp * dxx + u * (2*x*dx+p) + v * xx;
+                ptr[5 * stride] = amp * dxy + u * (x*dy+y*dx) + v * x*y;
+                ptr[6 * stride] = amp * dxz + u * (x*dz+z*dx) + v * x*z;
+                ptr[7 * stride] = amp * dyy + u * (2*y*dy+p) + v * yy;
+                ptr[8 * stride] = amp * dyz + u * (y*dz+z*dy) + v * y*z;
+                ptr[9 * stride] = amp * dzz + u * (2*z*dz+p) + v * zz;
+            }
         };
         if (l == 0) {
             put(0, 0.282094791773878143, 1., 0., 0., 0.);
@@ -119,22 +134,34 @@ static bool spherical_deriv1(sycl::queue &queue, BasOffsets block, GTOValEnvVars
             put(2, p, z, 0., 0., 1.);
         } else if (l == 2) {
             constexpr double d = 1.092548430592079070;
-            put(0, d, x*y, y, x, 0.);
-            put(1, d, y*z, 0., z, y);
-            put(2, 0.315391565252520002, 2*zz-xx-yy, -2*x, -2*y, 4*z);
-            put(3, d, x*z, z, 0., x);
-            put(4, .5*d, xx-yy, 2*x, -2*y, 0.);
+            put(0, d, x*y, y, x, 0.,
+                0., 1., 0., 0., 0., 0.);
+            put(1, d, y*z, 0., z, y,
+                0., 0., 0., 0., 1., 0.);
+            put(2, 0.315391565252520002, 2*zz-xx-yy, -2*x, -2*y, 4*z,
+                -2., 0., 0., -2., 0., 4.);
+            put(3, d, x*z, z, 0., x,
+                0., 0., 1., 0., 0., 0.);
+            put(4, .5*d, xx-yy, 2*x, -2*y, 0.,
+                2., 0., 0., -2., 0., 0.);
         } else {
             constexpr double f = .590043589926643510, u = 2.890611442640554055;
             constexpr double v = .457045799464465739, w = .373176332590115391;
             double h = 4*zz-xx-yy, xy = x*y, xz = x*z, yz = y*z;
-            put(0, f, y*(3*xx-yy), 6*xy, 3*(xx-yy), 0.);
-            put(1, u, x*y*z, yz, xz, xy);
-            put(2, v, y*h, -2*xy, h-2*yy, 8*yz);
-            put(3, w, z*(2*zz-3*(xx+yy)), -6*xz, -6*yz, 3*(2*zz-xx-yy));
-            put(4, v, x*h, h-2*xx, -2*xy, 8*xz);
-            put(5, .5*u, z*(xx-yy), 2*xz, -2*yz, xx-yy);
-            put(6, f, x*(xx-3*yy), 3*(xx-yy), -6*xy, 0.);
+            put(0, f, y*(3*xx-yy), 6*xy, 3*(xx-yy), 0.,
+                6*y, 6*x, 0., -6*y, 0., 0.);
+            put(1, u, x*y*z, yz, xz, xy,
+                0., z, y, 0., x, 0.);
+            put(2, v, y*h, -2*xy, h-2*yy, 8*yz,
+                -2*y, -2*x, 0., -6*y, 8*z, 8*y);
+            put(3, w, z*(2*zz-3*(xx+yy)), -6*xz, -6*yz, 3*(2*zz-xx-yy),
+                -6*z, 0., -6*x, -6*z, -6*y, 12*z);
+            put(4, v, x*h, h-2*xx, -2*xy, 8*xz,
+                -6*x, -2*y, 8*z, -2*x, 0., 8*x);
+            put(5, .5*u, z*(xx-yy), 2*xz, -2*yz, xx-yy,
+                2*z, 0., 2*x, -2*z, -2*y, 0.);
+            put(6, f, x*(xx-3*yy), 3*(xx-yy), -6*xy, 0.,
+                6*x, -6*y, 0., -6*x, 0., 0.);
         }
     });
     return true;
@@ -1960,10 +1987,10 @@ int GDFTeval_gto(double *ao, int deriv, int cart,
     offsets.nbas = local_ctr_offsets[nctr];
     offsets.nao = nao;
 #ifdef USE_SYCL
-    if (deriv == 1 && !cart) {
+    if (!cart && (deriv == 1 || deriv == 2)) {
         try {
-            if (spherical_deriv1(stream, offsets, *gto_envs, ctr_offsets,
-                                  local_ctr_offsets, nctr, bas))
+            auto eval = deriv == 1 ? spherical_ao<false> : spherical_ao<true>;
+            if (eval(stream, offsets, *gto_envs, ctr_offsets, local_ctr_offsets, nctr, bas))
                 return 0;
         } catch (const sycl::exception &e) {
             fprintf(stderr, "SYCL error in GDFTeval_gto: %s\n", e.what());

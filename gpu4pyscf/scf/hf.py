@@ -168,13 +168,17 @@ def level_shift(s, d, f, factor):
     dm_vir = s - s.dot(d).dot(s)
     return f + dm_vir * factor
 
-def get_hcore(mol):
+def get_hcore(mol, *, _nuclear_plan=None):
     from gpu4pyscf.pbc.gto.int1e import int1e_kin
     if mol._pseudo:
         # Although mol._pseudo for GTH PP is only available in Cell, GTH PP
         # may exist if mol is converted from cell object.
         from pyscf.gto import pp_int
         h = asarray(pp_int.get_gth_pp(mol))
+    elif _nuclear_plan is not None:
+        # Use the potential for this geometry. The kinetic and ECP
+        # contributions below are identical for both Coulomb paths.
+        h = _nuclear_plan.potential()
     else:
         assert not mol.nucmod
         #from gpu4pyscf.df.int3c2e_bdiv import contract_int3c2e_auxvec
@@ -1518,6 +1522,9 @@ class SCF(pyscf_lib.StreamObject):
 
     def get_hcore(self, mol=None):
         if mol is None: mol = self.mol
+        plan = getattr(self, '_nuclear_plan', None)
+        if plan is not None and plan.mol is mol:
+            return get_hcore(mol, _nuclear_plan=plan)
         return get_hcore(mol)
 
     def get_ovlp(self, mol=None):

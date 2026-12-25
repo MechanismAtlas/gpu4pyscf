@@ -849,6 +849,82 @@ void mgga_bf16_weights_kernel(uint16_t *hi, uint16_t *lo, uint16_t *ah, uint16_t
     hi[idx] = h;
     lo[idx] = l;
 }
+
+// Two adjacent grid points share a load. Four consecutive AO rows reuse
+// all five weights and the square roots of the two kinetic weights.
+// Keep the signed high and residual planes in the scalar kernel's layout.
+static int mgga_bf16_pairs(uint16_t *hi, uint16_t *lo, uint16_t *ah, uint16_t *al,
+                           const double *ao, const double *wv, int nao, int ng,
+                           sycl::queue &queue)
+{
+    constexpr int group_size = 128, rows = 4;
+    const int width = ng / 2;
+    const int plane = nao * width;
+    const int groups = (width + group_size - 1) / group_size;
+    const size_t blocks = size_t(groups) * ((nao + rows - 1) / rows);
+    using Pair = sycl::vec<double, 2>;
+    using Bits = sycl::vec<uint16_t, 2>;
+    try {
+        sycl::nd_range<1> range{sycl::range<1>(blocks * group_size),
+                                sycl::range<1>(group_size)};
+        queue.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            int block = item.get_group_linear_id();
+            int column = (block % groups) * group_size + item.get_local_linear_id();
+            if (column >= width) return;
+            int first = (block / groups) * rows;
+            auto load = [](const double *p, int index) {
+                Pair v;
+                v.load(index, p);
+                return v;
+            };
+            auto split = [](Pair v, Bits &h, Bits &l) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    uint16_t high, low;
+                    _split_f32_to_bf16_pair(static_cast<float>(v[j]), high, low);
+                    h[j] = high;
+                    l[j] = low;
+                }
+            };
+            Pair w[4], root = load(wv, 4 * width + column);
+            Bits sign;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                sign[j] = root[j] < 0 ? 0x8000 : 0;
+                root[j] = sycl::sqrt(sycl::fabs(root[j]));
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) w[k] = load(wv, k * width + column);
+#pragma unroll 1
+            for (int row = first; row < first + rows && row < nao; ++row) {
+                int pos = row * width + column;
+                Pair a = load(ao, pos), sum = a * w[0];
+                Bits h, l;
+                split(a, h, l);
+                h.store(pos, ah);
+                l.store(pos, al);
+#pragma unroll
+                for (int k = 1; k < 4; ++k) {
+                    int i = pos + k * plane;
+                    a = load(ao, i);
+                    sum += a * w[k];
+                    split(a * root, h, l);
+                    h.store(i, ah);
+                    l.store(i, al);
+                    Bits signed_high = h ^ sign;
+                    signed_high.store(i, hi);
+                }
+                split(sum, h, l);
+                h.store(pos, hi);
+                l.store(pos, lo);
+            }
+        });
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in MGGA weight packing: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
 #endif
 
 #define FP16_LO_SCALE 1024.0f
@@ -1625,6 +1701,9 @@ int mgga_bf16_pair(uint16_t *hi, uint16_t *lo, uint16_t *ah, uint16_t *al,
                    const double *ao, const double *wv, int nao, int ng, cudaStream_t stream)
 {
     if (ng <= 0 || nao <= 0) return 0;
+    // Use paired loads only for complete rows with 32-bit pair offsets.
+    if (ng % 2 == 0 && int64_t(nao) * ng < (int64_t(1) << 30) && ng < (1 << 29))
+        return mgga_bf16_pairs(hi, lo, ah, al, ao, wv, nao, ng, stream);
     auto threads = make_block(256);
     auto blocks = make_grid((ng + 255)/256, nao);
     LAUNCH_KERNEL(mgga_bf16_weights_kernel, blocks, threads, 0, stream,

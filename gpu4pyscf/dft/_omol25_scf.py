@@ -64,6 +64,88 @@ def _closed_shell_error(s, d, f, q, source):
     return (2. * (product - product.T)).ravel()
 
 
+class _DevicePulay:
+    """In-core closed-shell DIIS on the active SYCL stream.
+
+    The lower triangle of the antisymmetric error suffices. Its Gram
+    matrix differs from the full one only by a uniform factor of two.
+    Keep both histories, the small solve and the output on the device.
+    """
+
+    def __init__(self, s, x, nocc, history, driver):
+        self.overlap = s
+        self.orth = x
+        self.s = cp.ascontiguousarray(s)
+        self.x = cp.ascontiguousarray(x)
+        self.nocc = nocc
+        n, m = x.shape
+        self.saved = cp.empty((history, n*(n+1)//2), dtype=np.float64)
+        self.errors = cp.empty((history, m*(m+1)//2), dtype=np.float64)
+        self.work = cp.empty((n+2*m)*nocc + m*m, dtype=np.float64)
+        self.state = cp.empty(driver.onemkl_pulay_size(), dtype=np.float64)
+        self.driver = driver
+        self.head = self.count = 0
+
+    @classmethod
+    def create(cls, owner, s, d, f, source):
+        from gpu4pyscf.lib.cupy_helper import get_avail_mem
+
+        x = owner.Corth
+        if (not getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                or source is None or not 1 <= owner.space <= 8
+                or owner.rollback or owner.damp or owner.min_space != 1
+                or x is None or x.ndim != 2 or owner.incore is False
+                or any(a.dtype != np.float64 for a in (s, d, f, x, source))):
+            return None
+        n, m = x.shape
+        nocc = getattr(source, '_closed_shell', 0)
+        if not 0 < nocc < m <= n <= 4096 or s.shape != (n, n):
+            return None
+        need = 8 * (owner.space * (n*(n+1) + m*(m+1))//2
+                    + (n+2*m)*nocc + m*m + 4*n*n)
+        if need > .25*get_avail_mem(exclude_memory_pool=True):
+            return None
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+        if not hasattr(libonemkl, 'onemkl_pulay'):
+            return None
+        return cls(s, x, nocc, owner.space, libonemkl)
+
+    def update(self, s, d, f, x, source):
+        import ctypes
+
+        # The SCF driver strips the tag. Check identity and layout before
+        # using the occupied factors in place of its density matrix.
+        if (s is not self.overlap or x is not self.orth or source is None
+                or getattr(source, '_closed_shell', 0) != self.nocc
+                or d.data.ptr != source.data.ptr or d.strides != source.strides
+                or source.shape != d.shape or f.shape != self.s.shape or d.shape != f.shape
+                or any(a.dtype != np.float64 for a in (d, f, source))):
+            return None
+        n, m = x.shape
+        c = getattr(source, 'occ_coeff', None)
+        if c is None or c.dtype != np.float64 or c.shape != (n, self.nocc):
+            return None
+        if (c.strides[1] != 8 or c.strides[0] % 8 or
+                not self.nocc*8 <= c.strides[0] <= 4096*8):
+            c = cp.ascontiguousarray(c)
+        fock = cp.ascontiguousarray(f)
+        out = cp.empty_like(fock)
+
+        def pointers(*args):
+            return [ctypes.c_void_p(v.data.ptr) for v in args]
+
+        count = min(len(self.saved), self.count + 1)
+        status = self.driver.onemkl_pulay(
+            *pointers(self.s, fock, self.x, c), n, m, self.nocc,
+            c.strides[0]//8, count, self.head,
+            *pointers(self.saved, self.errors, self.state, self.work, out))
+        if status:
+            raise RuntimeError('SYCL Pulay extrapolation failed (%d)' % status)
+        self.count = count
+        self.head = (self.head + 1) % len(self.saved)
+        return out
+
+
 class ClosedShell:
     """Reuse the occupied prefix during a single closed-shell SCF.
 
@@ -403,6 +485,57 @@ def _iterate_graph(f, oo, vo, vv, inv_gap, u, tol, maxiter):
     return None
 
 
+def _positive_shift(vv, shift):
+    """Certify Fvv - shift I by a norm bound, or request a Cholesky test."""
+    if not getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        return False
+    import ctypes
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+    n = len(vv)
+    check = getattr(libonemkl, 'onemkl_positive_shift', None)
+    if (check is None or not 256 <= n <= 4096 or vv.shape != (n, n)
+            or vv.dtype != np.float64 or not vv.flags.c_contiguous):
+        return False
+    # Normalized matrix, Gram matrix, diagonal and reduction scratch.
+    size = 2*n*n + n + (n*n+255)//256
+    if size*8 > get_avail_mem(exclude_memory_pool=True) // 8:
+        return False
+    work = cp.empty(size, dtype=np.float64)
+    status = check(ctypes.c_void_p(vv.data.ptr), ctypes.c_void_p(work.data.ptr),
+                   n, ctypes.c_double(float(shift)))
+    if status < 0:
+        raise RuntimeError('SYCL positive definiteness test failed')
+    return bool(status)
+
+
+def _host_ritz(u, top, bottom):
+    """Return occupied energies and the three factors completing the graph."""
+    if not getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        return None
+    import ctypes
+    from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+    driver = getattr(libonemkl, 'onemkl_occupied_ritz', None)
+    v, n = u.shape
+    if (driver is None or not 0 < n <= 384 or not 0 < v <= 16384
+            or bottom.shape != u.shape or top.shape != (n, n)
+            or any(x.dtype != np.float64 or not x.flags.c_contiguous
+                   for x in (u, top, bottom))):
+        return None
+    p = n*n
+    result = cp.empty(3*p+n, dtype=np.float64)
+    args = [ctypes.c_void_p(x.data.ptr) for x in (u, top, bottom, result)]
+    status = driver(*args, v, n)
+    if status < 0:
+        raise RuntimeError('SYCL occupied projection failed')
+    if status == 0:
+        return None
+    q, a, b = result[:3*p].reshape(3, n, n)
+    return result[3*p:], q, a, b
+
+
 def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
     """Return the canonical occupied orbitals, or None to request a full solve.
 
@@ -434,33 +567,40 @@ def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
         return None
     top, bottom = blocks
 
-    # Cholesky QR of the graph. Its Gram matrix is bounded below by I.
-    from cupyx.scipy.linalg import solve_triangular
-    eye = cp.eye(nocc)
-    lower = cholesky(eye + u.T @ u)
-    r = solve_triangular(lower, eye, lower=True).T
-    focc = r.T @ (top + u.T @ bottom) @ r
-    eo, rot = _checked_eigh(focc)
+    factors = _host_ritz(u, top, bottom)
+    if factors is not None:
+        eo, q, a, b = factors
+    else:
+        # Cholesky QR of the graph. Its Gram matrix is bounded below by I.
+        from cupyx.scipy.linalg import solve_triangular
+        eye = cp.eye(nocc)
+        lower = cholesky(eye + u.T @ u)
+        r = solve_triangular(lower, eye, lower=True).T
+        focc = r.T @ (top + u.T @ bottom) @ r
+        eo, rot = _checked_eigh(focc)
+        q = r @ rot
+        mix = solve_triangular(eye + lower, eye, lower=True)
+        b = r @ mix
+        a = mix + b
 
     # A small residual alone cannot exclude a level crossing. By interlacing,
     # lambda_min(Fvv) bounds the first omitted eigenvalue from below.
     if not float(cp.min(ev) - eo[-1]) > .005:
         return None
-    try:
-        cholesky(vv - (eo[-1] + 1e-7) * cp.eye(vv.shape[0]))
-    except RuntimeError:
-        return None
+    shift = eo[-1] + 1.e-7
+    if not _positive_shift(vv, shift):
+        try:
+            cholesky(vv - shift * cp.eye(vv.shape[0]))
+        except RuntimeError:
+            return None
 
     co, cv = reference[:, :nocc], reference[:, nocc:]
     vu = cv @ u
-    occ = (co + vu) @ (r @ rot)
+    occ = (co + vu) @ q
 
     # For P = [I; U] R, the complementary columns in the reference frame
     # are [0; I] - Z U.T, with Z = ([I; 0] + P) (I + lower)^-1.
     # Store Z as [A; U B] and compute just diag(Cv.T F Cv).
-    mix = solve_triangular(eye + lower, eye, lower=True)
-    b = r @ mix
-    a = mix + b
     vir = cv - (co @ a + vu @ b) @ u.T
     az = oo @ a + (vo.T @ u) @ b
     bz = vo @ a + (bottom - vo) @ b
@@ -471,21 +611,47 @@ def _occupied_eig(fock, reference, nocc, tol=1e-10, maxiter=48):
     return cp.concatenate((eo, ev)), cp.hstack((occ, vir))
 
 
+def _host_occupied_eig(fock, reference, nocc):
+    """Solve the small occupied problem in a single host call.
+
+    The rotation is returned in the orthonormal frame of the previous
+    orbitals. An unsupported build, small gap or failed residual check
+    requests the checked full solve.
+    """
+    import ctypes
+    n = reference.shape[1]
+    if (not 0 < nocc < n <= 512 or fock.dtype != np.float64
+            or reference.dtype != np.float64):
+        return None
+    solve = getattr(cp.cuda.cublas._onemkl(), 'onemkl_occupied_host', None)
+    if solve is None:
+        return None
+    f = reference.T @ (fock @ reference)
+    f = cp.ascontiguousarray((f + f.T) * .5).get()
+    rotation = np.empty((n, n))
+    w = np.empty(n)
+    args = [a.ctypes.data_as(ctypes.c_void_p) for a in (f, rotation, w)]
+    if not solve(*args, ctypes.c_int(n), ctypes.c_int(nocc)):
+        return None
+    return cp.asarray(w), reference @ cp.asarray(rotation)
+
+
 class OccupiedSolver:
     """Keep a single, well-conditioned MO frame for successive Fock matrices."""
 
-    def __init__(self, mf, reference=None):
+    def __init__(self, mf, reference=None, *, host=False):
         self.full = mf.eig
         self.nocc = mf.mol.nelectron // 2
         self.reference = reference
         # Track the rapidly changing occupied space during the initial
         # iterations. Later steps and warm batches can use a fixed frame.
-        self.refresh = 6 if reference is None else 0
+        self.solve = _host_occupied_eig if host else _occupied_eig
+        self.refresh = (4 if host else 6) if reference is None else 0
 
     def __call__(self, h, s, overwrite=False, x=None):
         result = None
         if self.reference is not None:
-            result = _occupied_eig(h, self.reference, self.nocc)
+            result = self.solve(h, self.reference, self.nocc)
         full_solve = result is None
         if full_solve:
             result = self.full(h, s, overwrite=overwrite, x=x)
@@ -611,6 +777,7 @@ class FixedGeometry:
 
     def __init__(self):
         self.dm = self.mm_plan = self.coeff = None
+        self.nuclear_plan = None
         self.retain = False
         self.delta = None
 

@@ -96,6 +96,61 @@ extern "C" int onemkl_dtrmm_lower(long m, long n, const double* a, long lda,
   return 0;
 }
 
+// For A = Fvv - shift I, D = diag(A), let C = D^-1/2 (A-D) D^-1/2.
+// If D is positive and ||C^T C||_F < 1 then ||C||_2 < 1, so
+// A = D^1/2 (I+C) D^1/2 is positive definite. This is sufficient
+// but not necessary. A failed bound requests a full Cholesky check.
+extern "C" int onemkl_positive_shift(const double* f, double* buffer, int n, double shift) {
+  if (!f || !buffer || n < 1 || n > 4096 || !std::isfinite(shift))
+    return 0;
+  try {
+    auto& q = *sycl_get_queue();
+    if (!q.is_in_order())
+      return 0;
+    const int count = n * n;
+    constexpr int block = 256;
+    const int groups = (count + block - 1) / block;
+    double* diagonal = buffer + 2 * count;
+    double* partial = diagonal + n;
+    double *matrix = buffer, *gram = buffer + count;
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+      int i = idx[0];
+      double d = f[i * (n + 1)] - shift;
+      diagonal[i] = sycl::isfinite(d) && d > 1.e-8 ? 1. / sycl::sqrt(d) : 0.;
+    });
+    q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> idx) {
+      int t = idx[0], i = t / n, j = t % n;
+      // A zero scale means the diagonal check failed. Set a unit
+      // entry so that the Frobenius test will conservatively fail.
+      matrix[t] = i == j ? double(diagonal[i] == 0.) : (f[t] * diagonal[i]) * diagonal[j];
+    });
+    // The BLAS operation sees row-major C as column-major C.T.
+    onemkl_dgemm(0, 1, n, n, n, 1., matrix, n, matrix, n, 0., gram, n);
+    q.parallel_for(sycl::nd_range<1>(groups * block, block), [=](sycl::nd_item<1> it) {
+      int i = it.get_global_linear_id();
+      double x = i < count ? gram[i] : 0.;
+      double t = sycl::reduce_over_group(it.get_group(), x * x, sycl::plus<double>());
+      if (!it.get_local_linear_id())
+        partial[it.get_group_linear_id()] = t;
+    });
+    q.parallel_for(sycl::nd_range<1>(block, block), [=](sycl::nd_item<1> it) {
+      double sum = 0.;
+      for (int i = it.get_local_linear_id(); i < groups; i += block)
+        sum += partial[i];
+      sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<double>());
+      if (!it.get_local_linear_id())
+        matrix[0] = sum;
+    });
+    double bound;
+    q.memcpy(&bound, matrix, sizeof(double)).wait_and_throw();
+    // Keep a margin for roundoff in the normalization, dense product
+    // and sum of squares. Reject nonfinite values as well.
+    return bound >= 0 && bound < .98;
+  } catch (const std::exception&) {
+    return -1;
+  }
+}
+
 // Iterate the occupied graph [I; U] in an orthonormal reference frame.
 // F is row-major n x n. U and the reciprocal gaps have (n-o) x o entries.
 // Return the iteration count, zero for a full solve or -1 on a backend error.

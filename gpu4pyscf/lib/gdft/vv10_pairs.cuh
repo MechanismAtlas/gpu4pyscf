@@ -61,16 +61,37 @@ struct Grid {
     }
 };
 
+// Linear scan avoids a range check for every quartet. With
+// |x| <= 2^12 and omega <= 2^32, squared distances are below 2^28.
+// Thus 2^-60 <= g <= 2^61 and each product of four denominators is
+// in [2^-716, 2^736]. The padding point also satisfies these bounds.
+static inline void check_bounds(sycl::queue &q, Grid grid, void *work) {
+    using Flag = unsigned;
+    auto *bad = static_cast<Flag *>(work);
+    q.memset(bad, 0, sizeof(Flag));
+    q.parallel_for(sycl::range<1>(grid.n), [=](sycl::id<1> id) {
+        auto p = grid.read(int(id[0]));
+        if (!(sycl::fabs(p.x) <= 0x1p12 && sycl::fabs(p.y) <= 0x1p12
+              && sycl::fabs(p.z) <= 0x1p12 && p.omega >= 0. && p.omega <= 0x1p32
+              && p.kappa >= 0x1p-60 && p.kappa <= 0x1p60)) {
+            sycl::atomic_ref<Flag, sycl::memory_order::relaxed,
+                             sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>(*bad).store(1);
+        }
+    });
+}
+
 // The caller bounds d between 1e-250 and 1e250. Form the reciprocal
 // on [1, 2), rescale by an exact power of two and recover FP64 with
 // two Newton corrections. The residual FMAs keep the low bits of 1 - d*x.
 static inline double reciprocal(double d) {
     using U = std::uint64_t;
     U u = sycl::bit_cast<U>(d);
-    U exponent = (2046 - (u >> 52)) << 52;
-    U mantissa = (u & ((U(1) << 52) - 1)) | (U(1023) << 52);
-    double m = sycl::bit_cast<double>(mantissa);
-    double x = sycl::native::recip(float(m)) * sycl::bit_cast<double>(exponent);
+    U exponent = (U(2046) << 52) - (u & (U(2047) << 52));
+    // The top 23 fraction bits suffice to seed the two refinements.
+    auto bits = static_cast<std::uint32_t>(u >> 29);
+    float m = sycl::bit_cast<float>((bits & 0x7fffffu) | 0x3f800000u);
+    double x = sycl::native::recip(m) * sycl::bit_cast<double>(exponent);
     x = sycl::fma(x, sycl::fma(-d, x, 1.), x);
     return sycl::fma(x, sycl::fma(-d, x, 1.), x);
 }
@@ -78,7 +99,7 @@ static inline double reciprocal(double d) {
 // The denominator is g_i g_j (g_i + g_j). Factor the product of
 // four denominators as in the full VV10 kernel. Invalid tail entries
 // have zero quadrature weight and finite positive g.
-template <typename SumType>
+template <bool bounded, typename SumType>
 static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) {
     double rr[4], g[4], h[4], d[4], inv[4];
 #pragma unroll
@@ -90,7 +111,7 @@ static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) 
         d[k] = g[k] * h[k] * (g[k] + h[k]);
     }
     double d01 = d[0] * d[1], d23 = d[2] * d[3], prod = d01 * d23;
-    if (prod > 1e-250 && prod < 1e250) {
+    if (bounded || (prod > 1e-250 && prod < 1e250)) {
         double r = reciprocal(prod), r01 = r * d23, r23 = r * d01;
         inv[0] = r01 * d[1];
         inv[1] = r01 * d[0];
@@ -134,6 +155,14 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
     int n = grid.n;
     int nr = (n + rows - 1) / rows, nc = (n + columns - 1) / columns;
     SumType *by_col = work, *by_row = work + size_t(stripe) * n;
+    // No column gets a contribution from its own or a later row.
+    // Column 0 of row 0 is therefore unused across all stripes. Keep
+    // the scan flag there and select the kernel without a host wait.
+    unsigned *bad = nullptr;
+    if (n >= 8192 && std::is_same_v<SumType, Sum>) {
+        bad = reinterpret_cast<unsigned *>(work);
+        check_bounds(q, grid, bad);
+    }
     // Emit partial sums for one stripe at a time on the in-order queue.
     // This bounds the workspace linearly in n and avoids global atomics.
     for (int first = 0; first < nr; first += stripe) {
@@ -142,44 +171,52 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
         int groups = (ng + subgroups - 1) / subgroups;
         sycl::nd_range<1> range{sycl::range<1>(groups * subgroups * lanes),
                                 sycl::range<1>(subgroups * lanes)};
-        q.parallel_for(range, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            int id = it.get_global_linear_id(), job = id / lanes, lane = id % lanes;
-            if (job >= ng)
-                return;
-            int row = job % height, col = c0 + job / height;
-            int i0 = (first + row) * rows, j0 = col * columns;
-            if (j0 + columns <= i0)
-                return;
-            auto sg = it.get_sub_group();
-            Point a[4];
-            SumType left[4] = {};
+        auto launch = [&](auto mode) {
+            constexpr bool bounded = decltype(mode)::value;
+            q.parallel_for(range, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int id = it.get_global_linear_id(), job = id / lanes, lane = id % lanes;
+                if (job >= ng || (bad && ((*bad == 0) != bounded)))
+                    return;
+                int row = job % height, col = c0 + job / height;
+                int i0 = (first + row) * rows, j0 = col * columns;
+                if (j0 + columns <= i0)
+                    return;
+                auto sg = it.get_sub_group();
+                Point a[4];
+                SumType left[4] = {};
 #pragma unroll
-            for (int k = 0; k < 4; ++k)
-                a[k] = grid.read(i0 + lane + k * lanes);
-            for (int start = sycl::max(i0, j0); start < sycl::min(n, j0 + columns);
-                 start += lanes) {
-                int j = start + lane;
-                Point b = grid.read(j);
-                SumType right = {};
-#pragma unroll 2
-                for (int l = 0; l < lanes; ++l) {
-                    Point other{sycl::select_from_group(sg, b.x, l),
-                                sycl::select_from_group(sg, b.y, l),
-                                sycl::select_from_group(sg, b.z, l),
-                                sycl::select_from_group(sg, b.omega, l),
-                                sycl::select_from_group(sg, b.kappa, l),
-                                sycl::select_from_group(sg, b.weight, l)};
-                    SumType x = interact(a, other, left).reduce(sg);
-                    if (lane == l)
-                        right = x;
+                for (int k = 0; k < 4; ++k)
+                    a[k] = grid.read(i0 + lane + k * lanes);
+                for (int start = sycl::max(i0, j0); start < sycl::min(n, j0 + columns);
+                     start += lanes) {
+                    int j = start + lane;
+                    Point b = grid.read(j);
+                    SumType right = {};
+#pragma unroll 3
+                    for (int l = 0; l < lanes; ++l) {
+                        Point other{sycl::select_from_group(sg, b.x, l),
+                                    sycl::select_from_group(sg, b.y, l),
+                                    sycl::select_from_group(sg, b.z, l),
+                                    sycl::select_from_group(sg, b.omega, l),
+                                    sycl::select_from_group(sg, b.kappa, l),
+                                    sycl::select_from_group(sg, b.weight, l)};
+                        SumType x = interact<bounded>(a, other, left).reduce(sg);
+                        if (lane == l)
+                            right = x;
+                    }
+                    if (j >= i0 + rows && j < n)
+                        by_col[size_t(row) * n + j] = right;
                 }
-                if (j >= i0 + rows && j < n)
-                    by_col[size_t(row) * n + j] = right;
-            }
 #pragma unroll
-            for (int k = 0; k < 4; ++k)
-                by_row[(size_t(col) * stripe + row) * rows + lane + k * lanes] = left[k];
-        });
+                for (int k = 0; k < 4; ++k)
+                    by_row[(size_t(col) * stripe + row) * rows + lane + k * lanes] = left[k];
+            });
+        };
+        if constexpr (std::is_same_v<SumType, Sum>) {
+            if (bad)
+                launch(std::true_type{});
+        }
+        launch(std::false_type{});
         // Earlier rows contribute to a column. The row owning i and
         // all later columns contribute to i in the second reduction.
         q.parallel_for(sycl::range<1>(n - first * rows), [=](sycl::id<1> id) {

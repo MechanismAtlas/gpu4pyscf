@@ -265,9 +265,27 @@ class _VHFOpt(jk._VHFOpt):
             vj *= 2.
         return vj
 
-def _cache_q_cond_and_non0pairs(mol, rys_envs, precision):
+def _ordered_host_bounds(ids, bounds):
+    """Order shell pairs by decreasing bound, reversing ties as in MD-J."""
+    if (ids.dtype == np.uint32 and bounds.dtype == np.float32
+            and ids.ndim == 1 and ids.shape == bounds.shape
+            and 512 <= len(ids) <= np.iinfo(np.int32).max):
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+        order = getattr(libonemkl, 'md_order_pairs', None)
+        if order is not None:
+            pairs = np.empty_like(ids)
+            q = np.empty_like(bounds)
+            arrays = (np.ascontiguousarray(ids), np.ascontiguousarray(bounds), pairs, q)
+            if not order(*(ctypes.c_void_p(a.ctypes.data) for a in arrays), len(ids)):
+                return pairs, q
+    index = np.argsort(bounds, kind='stable')[::-1]
+    return ids[index], bounds[index]
+
+
+def _cache_q_cond_and_non0pairs(mol, rys_envs, precision, *, host=False):
     assert all(mol.uniq_l_ctr[:,1] == 1)
-    host_sort = getattr(cp, '__gpu4pyscf_cupy_facade__', False) and mol.nao < 2048
+    host_sort = (getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                 and (mol.nao < 2048 or (host and mol.nbas <= 4096)))
     bas_pair_cache = jk._cache_q_cond_and_non0pairs(
         mol, rys_envs, precision, tile=1, md_pairs=host_sort)
     uniq_l = mol.uniq_l_ctr[:,0]
@@ -275,15 +293,19 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision):
     # The pairs for MD-J must include all pairs between angular moments.
     # bas_pair_cache are l_ctr-indexed. The missing (li,lj) entries are filled
     # zero-length orbital-pairs.
-    padding = (cp.zeros(0, dtype=np.uint32), cp.zeros(0, dtype=np.float32))
+    xp = np if host else cp
+    padding = (xp.zeros(0, dtype=np.uint32), xp.zeros(0, dtype=np.float32))
     out = {(li, lj): padding for li in range(lmax+1) for lj in range(li+1)}
     for i, j in bas_pair_cache:
         li = uniq_l[i]
         lj = uniq_l[j]
         pair_ij, q_cond, s_cond = bas_pair_cache[i, j]
         if isinstance(q_cond, np.ndarray):
-            idx = np.argsort(q_cond, kind='stable')[::-1]
-            out[li, lj] = cp.asarray(pair_ij[idx]), cp.asarray(q_cond[idx])
+            if host:
+                out[li, lj] = _ordered_host_bounds(pair_ij, q_cond)
+            else:
+                idx = np.argsort(q_cond, kind='stable')[::-1]
+                out[li, lj] = cp.asarray(pair_ij[idx]), cp.asarray(q_cond[idx])
             continue
         idx = cp.argsort(q_cond)[::-1]
         out[li, lj] = pair_ij[idx], q_cond[idx]

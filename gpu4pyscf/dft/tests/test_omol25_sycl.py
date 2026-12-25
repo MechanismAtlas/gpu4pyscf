@@ -13,6 +13,105 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_device_pulay(self):
+        from gpu4pyscf.dft._omol25_scf import _DevicePulay
+        from gpu4pyscf.lib.cupy_helper import tag_array
+
+        rng = np.random.default_rng(949)
+        n, m, k, space = 73, 68, 11, 3
+        s = rng.normal(size=(n, n)) * .0003
+        s = s + s.T + np.eye(n)
+        q = rng.normal(size=(n, m)) / np.sqrt(n)
+        overlap, x = cp.asarray(s), cp.asarray(q)
+        diis = SimpleNamespace(Corth=x, incore=None, space=space, damp=0,
+                               min_space=1, rollback=0)
+        errors, focks = [], []
+        for step in range(7):
+            coeff = rng.normal(size=(n, m)) / np.sqrt(n)
+            f = rng.normal(size=(n, n)) / np.sqrt(n)
+            f += f.T
+            d = 2 * coeff[:, :k] @ coeff[:, :k].T
+            product = q.T @ s @ d @ f @ q
+            errors.append((product - product.T).ravel())
+            focks.append(f)
+            width = min(space, len(errors))
+            gram = np.ones((width+1, width+1))
+            gram[0, 0] = 0.
+            e = np.asarray(errors[-width:])
+            gram[1:, 1:] = e @ e.T
+            weights = np.linalg.solve(gram, np.eye(width+1)[0])[1:]
+            expected = sum(v*w for v, w in zip(focks[-width:], weights))
+            dm = tag_array(cp.asarray(d), occ_coeff=cp.asarray(coeff)[:, :k], _closed_shell=k)
+            fock = cp.asarray(f)
+            if step == 0:
+                plan = _DevicePulay.create(diis, overlap, dm, fock, dm)
+                self.assertIsNotNone(plan)
+            mixed = plan.update(overlap, dm, fock, x, dm)
+            np.testing.assert_allclose(mixed.get(), expected, atol=2e-12, rtol=2e-12)
+        self.assertIsNone(plan.update(overlap, dm.copy(), fock, x, dm))
+        self.assertIsNone(plan.update(overlap, dm, fock, x.copy(), dm))
+        # A duplicate residual gives a singular system. Use the newest Fock.
+        copy = plan.update(overlap, dm, fock, x, dm)
+        np.testing.assert_array_equal(copy.get(), f)
+        self.assertEqual(plan.state.get()[-1], 1.)
+
+    def test_hermite_pairs(self):
+        from gpu4pyscf.df.j_engine_3c2e import Int3c2eOpt
+        from gpu4pyscf.scf.j_engine import _ordered_host_bounds
+
+        rng = np.random.default_rng(950)
+        ids = np.arange(1829, dtype=np.uint32)
+        q = rng.integers(-20, 7, size=len(ids)).astype(np.float32)
+        q[:4] = -0., 0., np.inf, -np.inf
+        index = np.argsort(q, kind='stable')[::-1]
+        ordered, bounds = _ordered_host_bounds(ids, q)
+        np.testing.assert_array_equal(ordered, ids[index])
+        np.testing.assert_array_equal(bounds.view(np.uint32), q[index].view(np.uint32))
+
+        ranges = np.array([[0, 569, 0], [569, 583, 2], [583, len(ids), 5]], dtype=np.int32)
+        ll = np.repeat(ranges[:, 2], ranges[:, 1] - ranges[:, 0])
+        xyz = (ll+1)*(ll+2)*(ll+3)//6
+        opt = SimpleNamespace(shl_pair_idx=ordered, _md_ranges=ranges, _pair_chunk=128,
+                              _ll_all=ll, _xyz_size_all=xyz, _pair_class_spans=ranges[:, :2])
+        keep = rng.random(len(ids)) < .66
+        keep[569:583] = False
+        active, offsets, loc, weight = Int3c2eOpt._filter_active_pairs(opt, keep)
+        np.testing.assert_array_equal(active, ordered[keep])
+        expected = [0]
+        for i, j, _ in ranges:
+            count = int(keep[i:j].sum())
+            if count:
+                start = expected[-1]
+                expected.extend(range(start+128, start+count, 128))
+                expected.append(start+count)
+        np.testing.assert_array_equal(offsets, expected)
+        np.testing.assert_array_equal(loc, np.r_[0, np.cumsum(xyz[keep])])
+        block = np.diff(loc[expected]) * (1 + ll[keep][offsets[:-1]])
+        np.testing.assert_array_equal(weight, np.cumsum(block))
+
+    def test_nuclear_charge_plan(self):
+        """Reuse only the plan for this molecule and include both force terms."""
+        from pyscf import gto
+        from gpu4pyscf.scf import hf
+        from gpu4pyscf.qmmm.itrf import _PointChargeIntegrals
+
+        mol = gto.M(atom='O 0 0 0; H 0 1 0; H 0 0 1', basis='def2-tzvpd', verbose=0)
+        other = mol.set_geom_('O 0 0 0; H 0 .92 0; H 0 0 1', inplace=False)
+        rng = np.random.default_rng(372)
+        dm = rng.normal(scale=.02, size=(mol.nao, mol.nao))
+        dm = cp.asarray(dm + dm.T)
+        dme = cp.zeros_like(dm)
+        mf = hf.RHF(mol)
+        ref = mf.get_hcore().get()
+        grad = mf.nuc_grad_method()
+        force = grad._hcore_energy(dm, dme)
+        mf._nuclear_plan = _PointChargeIntegrals(mol, mol)
+        np.testing.assert_allclose(mf.get_hcore().get(), ref, rtol=1.e-12, atol=1.e-11)
+        np.testing.assert_allclose(grad._hcore_energy(dm, dme), force,
+                                   rtol=1.e-10, atol=2.e-9)
+        np.testing.assert_allclose(mf.get_hcore(other).get(), hf.get_hcore(other).get(),
+                                   rtol=1.e-12, atol=1.e-11)
+
     def test_density_occupied_columns(self):
         from gpu4pyscf.scf.hf import make_rdm1
 
@@ -242,6 +341,75 @@ class DeviceKernels(unittest.TestCase):
         self.assertFalse(gen_grid._place_atomic_grids(
             mol, grids, nuclei, coords, weights, owners))
 
+    def test_host_occupied_subspace(self):
+        from gpu4pyscf.dft._omol25_scf import _host_occupied_eig
+
+        n, m = 176, 23
+        ref = cp.eye(n)
+        if not hasattr(cp.cuda.cublas._onemkl(), 'onemkl_occupied_host'):
+            self.assertIsNone(_host_occupied_eig(ref, ref, m))
+            return
+        rng = np.random.default_rng(937)
+        diag = np.r_[np.linspace(-4., -.4, m), np.linspace(.2, 3., n-m)]
+        a = rng.normal(scale=1.e-3, size=(n, n))
+        f = np.diag(diag) + a + a.T
+        w, c = _host_occupied_eig(cp.asarray(f), ref, m)
+        w, c = w.get(), c.get()
+        np.testing.assert_allclose(c.T @ c, np.eye(n), atol=1.e-12)
+        np.testing.assert_allclose(np.diag(c.T @ f @ c), w, atol=2.e-11)
+        np.testing.assert_allclose(f @ c[:, :m], c[:, :m] * w[:m], atol=2.e-10)
+        np.testing.assert_allclose(w[:m], np.linalg.eigvalsh(f)[:m], atol=1.e-11)
+
+        # An invariant top block with a positive diagonal gap can still
+        # miss an occupied state in a coupled virtual block.
+        f = np.diag(diag)
+        f[m, m+1] = f[m+1, m] = 2.
+        self.assertIsNone(_host_occupied_eig(cp.asarray(f), ref, m))
+        self.assertIsNone(_host_occupied_eig(ref, ref, m))
+        self.assertIsNone(_host_occupied_eig(ref, ref, n))
+
+    def test_virtual_block_bound(self):
+        from gpu4pyscf.dft._omol25_scf import _positive_shift
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+        n = 291
+        a = np.diag(np.linspace(.1, 1.3, n))
+        a[0, 1] = a[1, 0] = .01
+        available = hasattr(libonemkl, 'onemkl_positive_shift')
+        self.assertEqual(_positive_shift(cp.asarray(a), .01), available)
+        self.assertFalse(_positive_shift(cp.asarray(a), .1))
+        self.assertFalse(_positive_shift(cp.asarray(a).T, .01))
+        # This block has a positive diagonal but a negative eigenvalue.
+        a[0, 1] = a[1, 0] = .2
+        self.assertFalse(_positive_shift(cp.asarray(a), .01))
+        a[0, 1] = a[1, 0] = np.nan
+        self.assertFalse(_positive_shift(cp.asarray(a), .01))
+
+    def test_occupied_ritz(self):
+        from gpu4pyscf.dft._omol25_scf import _host_ritz
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+        n, m = 113, 31
+        rng = np.random.default_rng(1938)
+        u = rng.normal(scale=.025, size=(n-m, m))
+        h = rng.normal(size=(n, n))
+        f = .5*(h+h.T)
+        g = np.vstack((np.eye(m), u))
+        fg = f @ g
+        args = [cp.asarray(x) for x in (u, fg[:m], fg[m:])]
+        if not hasattr(libonemkl, 'onemkl_occupied_ritz'):
+            self.assertIsNone(_host_ritz(*args))
+            return
+        w, q, a, b = (x.get() for x in _host_ritz(*args))
+        occ = g @ q
+        vir = np.eye(n)[:, m:] - np.vstack((a, u @ b)) @ u.T
+        c = np.hstack((occ, vir))
+        np.testing.assert_allclose(c.T @ c, np.eye(n), atol=2e-12)
+        np.testing.assert_allclose(occ.T @ f @ occ, np.diag(w), atol=2e-11)
+        self.assertTrue(np.all(np.diff(w) >= 0.))
+        self.assertIsNone(_host_ritz(args[0], args[1].T, args[2]))
+        self.assertIsNone(_host_ritz(args[0], args[1], args[2][:-1]))
+
     def test_graph_residual(self):
         from gpu4pyscf.dft._omol25_scf import _occupied_eig
         from gpu4pyscf.lib.onemkl_lapack import libonemkl
@@ -406,7 +574,7 @@ class DeviceKernels(unittest.TestCase):
             self.assertIsNone(predict.delta)
             self.assertIsNone(predict.fine_reference)
 
-    def test_spherical_first_derivatives(self):
+    def test_spherical_derivatives(self):
         from pyscf import gto
 
         rng = np.random.default_rng(937)
@@ -416,9 +584,11 @@ class DeviceKernels(unittest.TestCase):
         xyz = np.vstack([mol.atom_coords(), rng.normal(size=(517, 3))])
         for cart in (False, True):
             mol.cart = cart
-            ref = cpu_numint.eval_ao(mol, xyz, deriv=1)
-            out = numint.eval_ao(mol, cp.asarray(xyz), deriv=1)
-            np.testing.assert_allclose(out.get(), ref, rtol=2.e-12, atol=5.e-12)
+            for deriv in (1, 2):
+                with self.subTest(cart=cart, deriv=deriv):
+                    ref = cpu_numint.eval_ao(mol, xyz, deriv=deriv)
+                    out = numint.eval_ao(mol, cp.asarray(xyz), deriv=deriv)
+                    np.testing.assert_allclose(out.get(), ref, rtol=2.e-12, atol=5.e-12)
 
     def test_private_grid_batches(self):
         from pyscf import gto
@@ -737,6 +907,23 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_allclose(shift.sum(axis=0), 0., atol=1.e-10)
         np.testing.assert_allclose(response.weight.get()[2*points],
                                    rho[points] * (beta + f.sum(axis=1)), atol=1.e-11, rtol=1.e-11)
+
+    def test_vv10_denominator_bounds(self):
+        """A quartet can overflow or underflow while every pair is finite."""
+        n = 8201
+        xyz = cp.zeros((n, 3), dtype=np.float64)
+        rw = cp.ones(n, dtype=np.float64)
+        omega = cp.ones_like(rw)
+        out = [cp.empty_like(rw) for _ in range(3)]
+        row = numint.libgdft.VXC_vv10_pair_workspace(n)
+        for k in (2.**90, 1., 2.**-92):
+            # The integrals at coincident points simplify to powers of k.
+            kappa = cp.asarray(np.full(n, k))
+            with self.subTest(kappa=k):
+                self.assertTrue(numint._vv10_pairs(*out, xyz, rw, omega, kappa, row * 17))
+                np.testing.assert_allclose(out[0].get(), 1.125*n/k**4, rtol=1e-12, atol=0.)
+                np.testing.assert_array_equal(out[1].get(), 0.)
+                np.testing.assert_allclose(out[2].get(), -.75*n/k**3, rtol=1e-12, atol=0.)
 
     def test_symmetric_vv10(self):
         """Check both sides of diagonal, stripe and ragged column boundaries."""
@@ -1358,11 +1545,17 @@ class DeviceKernels(unittest.TestCase):
 
     def test_mgga_signed_tau(self):
         """The high/low cross term must include the sign on both sides."""
+        # An odd row length exercises the scalar path. The other two
+        # include a tail of fewer than four AO rows and a partial group.
+        for ng in (259, 260, 1024):
+            with self.subTest(ngrids=ng):
+                self._check_signed_tau(ng)
+
+    def _check_signed_tau(self, ng):
         import ctypes
         from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
-
         rng = np.random.default_rng(721)
-        n, ng = 23, 259
+        n = 23
         ao = rng.standard_normal((4, n, ng))
         w = rng.standard_normal((5, ng))
         w[4, ::9] = 0.

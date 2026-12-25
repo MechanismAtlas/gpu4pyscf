@@ -323,13 +323,12 @@ def evaluate_omol25(
         if conv_tol_grad is None:
             eff_conv_tol_grad = 5.e-6
     if rks and conv_tol_grad is None:
-        # In ions, even with light elements, the force can lag the energy.
-        if precise or (compact and mol.charge != 0):
+        # Diffuse neutral molecules can also reach the energy tolerance
+        # a cycle or two before the forces agree with the FP64 control.
+        if precise or compact:
             eff_conv_tol_grad = 1e-4
-        elif mol.nao < 1200 or compact:
-            # With diffuse valence functions a small energy change can
-            # precede convergence of the nuclear gradient by a cycle.
-            eff_conv_tol_grad = 3.5e-4 if compact else 4e-4
+        elif mol.nao < 1200:
+            eff_conv_tol_grad = 4e-4
     if relax_grid:
         if conv_tol is None:
             eff_conv_tol = 1.e-10
@@ -338,7 +337,7 @@ def evaluate_omol25(
     large = (rks and mol.nao >= 2048 and eff_level_shift == 0. and
              eff_conv_tol_grad >= 2e-3 and cderi_compute_dtype == np.float32)
     if compact or precise:
-        capture_threshold = 4.5e-4 if precise else 1.6e-3
+        capture_threshold = 4.5e-4 if precise else min(1.6e-3, 5.*eff_conv_tol_grad)
     else:
         capture_threshold = 6.e-3 if warm else 2.6e-3
     if large and compute_forces:
@@ -396,6 +395,18 @@ def evaluate_omol25(
             has_mm = False
             is_pbc = False
 
+    # The Coulomb operator for the nuclei uses the same point-charge
+    # integrals as the MM field. Keep their plans separate so only the MM
+    # coefficients change in a fixed-geometry calculation.
+    if (molecular and compute_forces and 128 <= mol.nao <= 4096 and mol.omega == 0
+            and not mol._pseudo and not mol.nucmod and mol._bas[:, 1].max() <= 3):
+        plan = _workspace.nuclear_plan if warm else None
+        if plan is None or plan.mol is not mol:
+            plan = gpu_qmmm._PointChargeIntegrals(mol, mol)
+        mf._nuclear_plan = plan
+        if retain:
+            _workspace.nuclear_plan = plan
+
     # With a compact basis, submit fewer batches to each PVC tile.
     # The mask, integration buffers and gradient must use the same
     # partition. Only change private grids before building their masks.
@@ -443,11 +454,67 @@ def evaluate_omol25(
     had_nlc = 'nr_nlc_vxc' in vars(mf._numint)
     had_rks = 'nr_rks' in vars(mf._numint)
 
+    # The first fine-grid integration gives the correction for the
+    # coarse Fock matrix at the same density. Transfer two recent
+    # densities to this model when only the XC quadrature changes.
+    transfer = (compact and 768 <= mol.nao and mol.charge == 0 and use_coarse
+                and level_shift is None and coarse_j_auxbasis is None
+                and not grid_response and not warm and switch_cycle == 5)
+    if transfer:
+        from gpu4pyscf.lib.cupy_helper import get_avail_mem
+        transfer = 64 * mol.nao**2 < get_avail_mem(exclude_memory_pool=True) // 8
     live_diis = [None]
     class _TrackDIIS(orig_DIIS):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             live_diis[0] = self
+
+        _device = None
+        _general = False
+
+        def get_num_vec(self):
+            if self._device is None:
+                return super().get_num_vec()
+            return self._device.count
+
+        def update(self, s, d, f, *args, **kwargs):
+            if transfer:
+                source = st.get('shell_input')
+                if not st['fine'] and source is not None:
+                    history = st.setdefault('coarse_history', [])
+                    history.append((source, f.copy()))
+                    del history[:-2]
+                elif st['fine_steps'] == 1:
+                    history = st.pop('coarse_history', [])
+                    if history and source is not None and correction.delta is not None:
+                        # Use the same linearized grid potential and frozen
+                        # nonlocal term as the new history. Recompute the
+                        # commutators, discarding all coarse DIIS errors.
+                        shift = correction.delta[2]
+                        if st['cached_nlc'] is not None:
+                            shift = shift + st['cached_nlc'][2]
+                        for dm, coarse in history:
+                            st['shell_input'] = dm
+                            self._mix(s, dm, coarse + shift, *args, **kwargs)
+                        st['shell_input'] = source
+            return self._mix(s, d, f, *args, **kwargs)
+
+        def _mix(self, s, d, f, *args, **kwargs):
+            # Keep one representation per history. Losing the occupied
+            # factors starts a fresh history with the general CDIIS.
+            if not self._general and (compact or precise):
+                source = st.get('shell_input')
+                if self._device is None:
+                    from gpu4pyscf.dft._omol25_scf import _DevicePulay
+                    self._device = _DevicePulay.create(self, s, d, f, source)
+                if self._device is not None:
+                    v = self._device.update(s, d, f, self.Corth, source)
+                    if v is not None:
+                        st.pop('shell_input', None)
+                        return v
+                self._device = None
+                self._general = True
+            return super().update(s, d, f, *args, **kwargs)
 
         def _sdf_err_vec(self, s, d, f):
             source = st.pop('shell_input', None)
@@ -517,6 +584,8 @@ def evaluate_omol25(
             st['cached_nlc'] = orig_nlc(mol, mf.nlcgrids, mf.xc, dm_cur)
         if live_diis[0] is not None:
             d = live_diis[0]
+            d._device = None
+            d._general = False
             d._buffer = {}
             d._bookkeep = []
             d._head = 0
@@ -538,7 +607,7 @@ def evaluate_omol25(
 
     def _adapt_veff(mol_=None, dm_=None, dm_last=0, vhf_last=0, hermi=1, **kwargs):
         st['cyc'] += 1
-        if large:
+        if large or compact or precise:
             st['shell_input'] = dm_ if getattr(dm_, '_closed_shell', None) else None
         ddm_max = 1e9
         if st['dm_prev'] is not None:
@@ -649,8 +718,8 @@ def evaluate_omol25(
                     obj._exchange_prediction = st.get('exchange')
         # Keep the last full K as a reference. Later FP64 contractions
         # need only its action on the current occupied subspace.
-        if (precise and mol.nao >= 768 and not warm and dm0 is None
-                and st['fine_steps'] >= 2 and st['cyc'] >= 9):
+        if ((transfer or (precise and mol.nao >= 768 and st['cyc'] >= 9))
+                and not warm and dm0 is None and st['fine_steps'] >= 2):
             from gpu4pyscf.dft._omol25_scf import OccupiedPotential
             if 'occupied_k' not in st:
                 st['occupied_k'] = OccupiedPotential(overlap)
@@ -700,12 +769,13 @@ def evaluate_omol25(
     if rks and dm0 is None and mol.nao <= 1536:
         from gpu4pyscf.dft._omol25_scf import atomic_guess
         mf.init_guess_by_minao = atomic_guess
+    host_solve = small and 128 <= mol.nao <= 512
     if molecular:
         from gpu4pyscf.dft._omol25_scf import _checked_overlap, _checked_fock
         mf.check_linear_dependency = _checked_overlap
         if is_uks:
             mf._eigh = _checked_fock
-        elif small and 128 <= mol.nao <= 512:
+        elif host_solve:
             from functools import partial
             from gpu4pyscf.dft._omol25_scf import _host_eigh
             mf.eig = partial(_checked_fock, solver=_host_eigh)
@@ -719,9 +789,9 @@ def evaluate_omol25(
         mf.get_occ = shell.get_occ
         mf.make_rdm1 = shell.make_rdm1
         mf.get_grad = shell.get_grad
-    if large or ((compact or precise) and mol.nao >= 768):
+    if large or host_solve or ((compact or precise) and mol.nao >= 768):
         from gpu4pyscf.dft._omol25_scf import OccupiedSolver
-        mf.eig = OccupiedSolver(mf, _workspace.coeff if warm else None)
+        mf.eig = OccupiedSolver(mf, _workspace.coeff if warm else None, host=host_solve)
     predictor = None
     correction = None
     if (large or compact or precise) and use_coarse and level_shift is None:
@@ -742,7 +812,7 @@ def evaluate_omol25(
 
         def _initial_fock(h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, *args, **kw):
             if cycle == 1 and not st['fine'] and not precise:
-                kw['level_shift_factor'] = .4 if large else .1
+                kw['level_shift_factor'] = .4 if large else (0.25 if transfer else .1)
             return original_fock(h1e, s1e, vhf, dm, cycle, *args, **kw)
         mf.get_fock = _initial_fock
 

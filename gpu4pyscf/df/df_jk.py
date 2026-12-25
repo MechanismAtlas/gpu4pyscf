@@ -728,12 +728,12 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         _use_u16_pair = (_use_split_bf16 or _use_split_fp16)
         _max_blk = 64 if (_use_u16_pair or _use_split_tf32) else 128
         sparse = None
-        if _use_split_fp16 and getattr(dfobj, '_fixed_geometry', False) and nao >= 1024:
+        if _use_split_fp16 and getattr(dfobj, '_fixed_geometry', False) and nao >= 704:
             if nao >= 2048:
                 _max_blk = 32
             # Packing pays off when enough occupied orbitals share the
             # screened AO pairs. Leave the smaller dense builds unchanged.
-            direct = _raw_dt == numpy.float32 and nao < 2048 and nocc >= 80
+            direct = _raw_dt == numpy.float32 and nao < 2048 and nocc >= 56
             quantized = _raw_dt == numpy.int16 and nao >= 2048
             if (multi_gpu.num_devices == 1 and not with_j and hermi == 1
                     and nspin == n_dm == 1 and (quantized or direct)

@@ -15,7 +15,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-add_library(onemkl_helper SHARED onemkl_lapack.cpp)
+add_library(onemkl_helper SHARED onemkl_lapack.cpp pulay.cpp md_pairs.cpp)
 
 set_target_properties(onemkl_helper PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
@@ -26,3 +26,8 @@ set_target_properties(onemkl_helper PROPERTIES
 find_package(MKL REQUIRED CONFIG PATHS "$ENV{MKLROOT}")
 
 target_link_libraries(onemkl_helper PRIVATE sycl_compat gsycl MKL::MKL_SYCL)
+
+# The small host solver uses the TBB arena already linked by oneMKL.
+if(MKL_SYCL_THREADING STREQUAL "tbb_thread")
+  target_sources(onemkl_helper PRIVATE occupied.cpp)
+endif()

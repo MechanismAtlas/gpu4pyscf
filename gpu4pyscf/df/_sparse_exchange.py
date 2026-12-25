@@ -145,7 +145,7 @@ class Exchange:
         if nao > 6144 or not _supported():
             return None
         if direct:
-            if (len(source) * 3 > nao**2 or available < 2.e9
+            if (len(source) * 2 > nao**2 or available < 2.e9
                     or not hasattr(libdpnp_helper, 'spk_pack_f32')):
                 return None
             pitch = shift = None

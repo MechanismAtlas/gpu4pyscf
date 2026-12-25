@@ -60,7 +60,10 @@ class Int3c2eOpt:
         _env = cp.array(_scale_sp_ctr_coeff(mol))
         ao_loc = cp.array(mol.ao_loc)
         rys_envs = RysIntEnvVars.new(mol.natm, mol.nbas, _atm, _bas, _env, ao_loc)
-        self.bas_pair_cache = _cache_q_cond_and_non0pairs(mol, rys_envs, cutoff)
+        # The Hermite offsets are built on the host. Avoid a round trip
+        # through device memory for each angular class on SYCL.
+        host = getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+        self.bas_pair_cache = _cache_q_cond_and_non0pairs(mol, rys_envs, cutoff, host=host)
         log.timer('Initialize q_cond', *cput0)
 
         auxmol = self.auxmol = SortedGTO.from_mol(
@@ -84,8 +87,11 @@ class Int3c2eOpt:
         self.int3c2e_envs = RysIntEnvVars.new(
             mol.natm, mol.nbas, _atm, _bas, _env, ao_loc)
 
-        shl_pair_idx = [x[0].get() for x in self.bas_pair_cache.values()]
-        q_cond_list = [x[1].get() for x in self.bas_pair_cache.values()]
+        def host_array(x):
+            return x if isinstance(x, np.ndarray) else x.get()
+
+        shl_pair_idx = [host_array(x[0]) for x in self.bas_pair_cache.values()]
+        q_cond_list = [host_array(x[1]) for x in self.bas_pair_cache.values()]
         # Shorter blocks expose more parallel work for small FP64 Coulomb
         # contractions. Keep the same class boundaries and screening mask.
         small = (getattr(cp, '__gpu4pyscf_cupy_facade__', False)
@@ -109,8 +115,10 @@ class Int3c2eOpt:
         self._q_cond_all = np.hstack(q_cond_list).astype(np.float32)
         self._pair_class_spans = pair_class_spans
         ls = np.asarray(mol._bas[:,ANG_OF], dtype=np.int32)
-        ll = ls[:,None] + ls
-        ll = ll.ravel()[shl_pair_idx]
+        li, lj = np.divmod(shl_pair_idx, mol.nbas)
+        ll = ls[li] + ls[lj]
+        self._md_ranges = np.asarray([(i, j, ll[i]) for i, j in pair_class_spans],
+                                     dtype=np.int32)
         self._ll_all = ll
         xyz_size = (ll+1)*(ll+2)*(ll+3)//6
         self._xyz_size_all = xyz_size
@@ -170,6 +178,32 @@ class Int3c2eOpt:
             return 'empty'
         if n_act > int(0.95 * n_tot):
             return None
+        if (getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                and self.shl_pair_idx.dtype == np.uint32
+                and self.shl_pair_idx.shape == (n_tot,) and n_tot < 2**31
+                and self.shl_pair_idx.flags.c_contiguous
+                and keep_mask.dtype == np.bool_ and keep_mask.ndim == 1
+                and keep_mask.flags.c_contiguous):
+            from gpu4pyscf.lib.onemkl_lapack import libonemkl
+            compact = getattr(libonemkl, 'md_compact_pairs', None)
+            if compact is not None:
+                nclasses = len(self._md_ranges)
+                # Each class contributes at most one partial block.
+                capacity = n_act // self._pair_chunk + nclasses
+                ids = np.empty(n_act+1, dtype=np.int32)
+                offsets = np.empty(capacity+1, dtype=np.int32)
+                loc = np.empty(n_act+1, dtype=np.int32)
+                cdf = np.empty(capacity, dtype=np.float64)
+
+                def pointers(*args):
+                    return [ctypes.c_void_p(a.ctypes.data) for a in args]
+
+                blocks = compact(
+                    *pointers(self.shl_pair_idx, keep_mask, self._md_ranges),
+                    n_tot, nclasses, self._pair_chunk, n_act, capacity,
+                    *pointers(ids, offsets, loc, cdf))
+                if blocks > 0:
+                    return ids[:n_act], offsets[:blocks+1], loc, cdf[:blocks]
         idx_parts = []
         ll_parts = []
         xyz_parts = []

@@ -344,7 +344,15 @@ def _hcore_energy(mf_grad, dm0, dme0):
         raise NotImplementedError("Pseudopotential gradient not supported for molecular system yet")
 
     # dh = (\nabla i | hcore | j) + (i | \nabla Vnuc | j)
-    dh = _grad_nuc_without_ecp(mol, dm0)
+    plan = getattr(mf_grad.base, '_nuclear_plan', None)
+    if plan is not None and plan.mol is mol:
+        from gpu4pyscf.pbc.gto.int1e import int1e_ipkin
+        # Both the orbital centers and the charges follow the nuclei.
+        centers, charges = plan.gradient(dm0)
+        dh = centers + charges
+        dh -= contract_h1e_dm(mol, int1e_ipkin(mol), dm0, hermi=1)
+    else:
+        dh = _grad_nuc_without_ecp(mol, dm0)
 
     # Calculate ECP contributions in (i | \nabla hcore | j) and
     # (\nabla i | hcore | j) simultaneously
