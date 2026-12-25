@@ -1181,8 +1181,29 @@ class DeviceKernels(unittest.TestCase):
             grid.weights = cp.asarray(weights)
             args = (ni, smol, grid, c, occ, 2000)
             with patch.object(numint, 'get_avail_mem', return_value=40.e9):
-                ref, coeff, saved = numint._nlc_projection(*args, keep=True, compact=True)
+                ref, coeff, saved = numint._nlc_projection(*args, keep=True)
+                _, _, compact = numint._nlc_projection(*args, keep=True, compact=True)
             self.assertEqual(saved.shape, (4 * 4 * size,))
+            self.assertIsInstance(compact, numint._NLCCompact)
+            self.assertEqual(compact.values.nbytes, saved.nbytes // 2)
+            # Another worker can claim the space between the estimate and
+            # either optional allocation. The one-block path must still work.
+            empty = cp.empty
+            for use_compact in (False, True):
+                rejected = []
+                def limited(shape, *args, **kwargs):
+                    if isinstance(shape, int) and shape == (8 if use_compact else 16) * size:
+                        rejected.append(shape)
+                        raise MemoryError('occupied samples')
+                    return empty(shape, *args, **kwargs)
+                with patch.object(numint, 'get_avail_mem', return_value=40.e9), \
+                        patch.object(cp, 'empty', limited):
+                    uncached, fc, store = numint._nlc_projection(*args, keep=True,
+                                                                  compact=use_compact)
+                self.assertEqual(len(rejected), 1)
+                self.assertIsNone(store)
+                np.testing.assert_allclose(fc.get(), coeff.get(), rtol=2.e-14)
+                np.testing.assert_allclose(uncached.get(), ref.get(), rtol=1.e-12, atol=1.e-12)
             with patch.object(numint, 'get_avail_mem', return_value=2.e9):
                 self.assertIsNone(numint._nlc_projection(*args, keep=True, compact=True)[2])
                 with patch.object(numint._NLCCompact, 'budget', return_value=2**20):
@@ -1199,6 +1220,8 @@ class DeviceKernels(unittest.TestCase):
             vv[1:] *= 2 * sigma
             vv = cp.asarray(vv)
             expected = numint._nlc_assembly(ni, grid, vv, coeff, saved)
+            rebuilt = numint._nlc_assembly(ni, grid, vv, fc)
+            np.testing.assert_allclose(rebuilt.get(), expected.get(), rtol=2.e-11, atol=1.e-13)
             got = numint._nlc_assembly(ni, grid, vv, factor, compact=cache, vsigma=cp.asarray(sigma))
             np.testing.assert_allclose(got.get(), expected.get(), rtol=2.e-11, atol=1.e-13)
             self.assertIsNone(numint._nlc_assembly(ni, grid, vv, coeff, compact=cache))
@@ -1206,6 +1229,80 @@ class DeviceKernels(unittest.TestCase):
                                                     vsigma=cp.asarray(sigma[:-1])))
             self.assertIsNone(numint._nlc_assembly(ni, grid, vv, coeff, saved, compact=cache,
                                                     vsigma=cp.asarray(sigma)))
+
+    def test_vv10_optional_workspace(self):
+        """Only an allocation refusal may divert a pair launch to the ordered sum."""
+        from unittest.mock import Mock, patch
+        stub = Mock()
+        stub.VXC_vv10_pair_workspace.return_value = 1024
+        args = (None, None, None, range(65536), None, None, None, 1 << 20)
+        with patch.object(numint, 'libgdft', stub):
+            with patch.object(cp, 'empty', side_effect=MemoryError) as empty:
+                self.assertFalse(numint._vv10_pairs(*args))
+                empty.assert_called_once_with(128 * 1024, dtype=np.uint8)
+            with patch.object(cp, 'empty', side_effect=RuntimeError('device')):
+                with self.assertRaisesRegex(RuntimeError, 'device'):
+                    numint._vv10_pairs(*args)
+            stub.VXC_vv10_pairs.assert_not_called()
+
+    def test_nlc_fused_panels(self):
+        """Match occupied samples and GGA weights at offsets and ragged edges."""
+        import ctypes
+        ptr = ctypes.c_void_p
+        stream = ptr(cp.cuda.get_current_stream().ptr)
+        density = numint.libgdft.GDFTnlc_density
+        apply = numint.libgdft.GDFTnlc_weights
+        rng = np.random.default_rng(30811)
+        for n, g in ((1, 1), (5, 17), (16, 63), (33, 64), (108, 129), (288, 255)):
+            ld, start = g + 15, 7
+            sl = slice(start, start + g)
+            phi = rng.standard_normal((4, n, g)) / np.sqrt(n)
+            ref = (phi * phi[0]).sum(axis=1)
+            ref[1:] *= 2.
+            dot = (phi[1:] * ref[1:, None, :]).sum(axis=0)
+            weights = rng.uniform(-1., 1., g)
+            sigma = rng.normal(size=g)
+            weights[::7] = 0.
+            sigma[::11] = 0.
+            v = rng.normal(size=(4, ld))
+            v[1:, sl] = 2. * sigma * ref[1:]
+            w = v[:, sl] * weights
+            w[0] *= .5
+            expected = (phi * w[:, None, :]).sum(axis=0)
+            wt, sig, potential = map(cp.asarray, (weights, sigma, v))
+            for keep in (0, 1):
+                px = cp.asarray(phi[:2].copy())
+                yz = cp.asarray(phi[2:].copy())
+                rho = cp.asarray(np.full((4, ld), -117.))
+                self.assertEqual(density(keep, ptr(int(rho.data.ptr) + 8*start), ld,
+                                         ptr(px.data.ptr), ptr(yz.data.ptr), n, g, stream), 0)
+                actual = rho.get()
+                np.testing.assert_allclose(actual[:, sl], ref, rtol=2.e-13, atol=2.e-14)
+                self.assertTrue((actual[:, :start] == -117.).all())
+                self.assertTrue((actual[:, start+g:] == -117.).all())
+                np.testing.assert_array_equal(px[0].get(), phi[0])
+                np.testing.assert_array_equal(yz.get(), phi[2:])
+                np.testing.assert_allclose(px[1].get(), dot if keep else phi[1],
+                                           rtol=2.e-13, atol=2.e-14)
+                work = cp.asarray(np.full(n*g+1, -117.))
+                wv = cp.asarray(np.full(4*g+1, -117.))
+                self.assertEqual(apply(ptr(wv.data.ptr), ptr(work.data.ptr) if keep else None,
+                                       ptr(px.data.ptr) if keep else None,
+                                       ptr(int(potential.data.ptr) + 8*start),
+                                       ptr(sig.data.ptr) if keep else None, ptr(wt.data.ptr),
+                                       n if keep else 0, g, ld, stream), 0)
+                scaled = work.get()
+                out = wv.get()
+                self.assertEqual(out[-1], -117.)
+                self.assertEqual(scaled[-1], -117.)
+                np.testing.assert_allclose(out[:-1].reshape(4, g), w, rtol=2.e-14, atol=1.e-14)
+                if keep:
+                    np.testing.assert_allclose(scaled[:-1].reshape(n, g), expected,
+                                               rtol=2.e-13, atol=2.e-14)
+                else:
+                    self.assertTrue((scaled == -117.).all())
+        self.assertNotEqual(density(1, None, 1, None, None, 1, 1, stream), 0)
+        self.assertNotEqual(apply(None, None, None, None, None, None, 1, 1, 1, stream), 0)
 
     def test_nlc_orbital_samples(self):
         from unittest.mock import patch
@@ -3018,7 +3115,7 @@ class DeviceKernels(unittest.TestCase):
         gemm = cp.cuda.cublas._onemkl().onemkl_hgemm_f32
         rng = np.random.default_rng(123)
         op = Exchange()
-        for n in (512, 537):
+        for n in (512, 537, 3072, 3073, 3456):
             op.nao = n
             # Integers make the product and all partial sums exact.
             x = rng.integers(-8, 9, (n, 192)).astype(np.float32)

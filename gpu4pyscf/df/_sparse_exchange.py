@@ -489,11 +489,17 @@ class Exchange:
     def add_gram(self, gemm, src, dest, stride, step, alpha):
         """Accumulate the lower triangle of the high product in row-major order."""
         n = self.nao
-        # Use two rectangles instead of many small rank updates. Keep the
-        # trailing square a multiple of 128 for the matrix engine. oneMKL
-        # views the row-major destination as column-major, hence m <= n.
-        cut = n - ((n + 128) // 256) * 128
-        for lo, hi in ((0, cut), (cut, n)):
+        # oneMKL sees the row-major destination as column-major. Each
+        # column panel starts on its diagonal, so only the square on
+        # that diagonal covers any upper triangle. Three rectangles save
+        # work on large matrices. Round the leading widths up for XMX.
+        if n >= 3072:
+            width = ((n + 767) // 768) * 256
+            cuts = (0, width, 2 * width, n)
+        else:
+            cut = n - ((n + 128) // 256) * 128
+            cuts = (0, cut, n)
+        for lo, hi in zip(cuts, cuts[1:]):
             x = src + 2 * lo * stride  # FP16 input
             y = dest + 4 * lo * (n + 1)  # FP32 diagonal offset
             if gemm(1, 0, hi-lo, n-lo, step, alpha, x, stride, x, stride, 1., y, n):

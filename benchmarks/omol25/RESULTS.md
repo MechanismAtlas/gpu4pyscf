@@ -10,7 +10,7 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [eighteenth PVC checkpoint](#eighteenth-pvc-checkpoint) for the latest
+See the [nineteenth PVC checkpoint](#nineteenth-pvc-checkpoint) for the latest
 throughput, verification and timing breakdown.
 
 ## Starting point
@@ -3093,3 +3093,156 @@ did not record the factors, so its cause remains uncertain. We retained
 both reconstruction checks on every run. These 576 instrumented checks
 used PBS 9263456 with suffixes `343zjl9449z3n83htzfclzt0_Safe395`
 and `343zjl9449z3n83htzfclzt1_Safe395`.
+
+## Nineteenth PVC checkpoint
+
+Pane420 completed 48 consecutive enzyme evaluations in 124.93 s
+on one Aurora node. That gives **1,383.1 frames per node-hour**.
+All 61 cold and sustained evaluations took 11 SCF cycles. The six-system
+reference is the project's FP64 calculation. The
+[comparison with published labels](COMPATIBILITY.md) remains a separate
+test of dataset compatibility.
+
+| 136-atom QM/MM | Starting build | Eighteenth | Nineteenth | Speedup from start |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 30.34 | 30.10 | 5.30× |
+| Twelve cold workers, wall, s | 198.22 | 39.80 | 39.45 | 5.02× |
+| Twelve cold workers, mean evaluation, s | 173.91 | 33.18 | 32.81 | 5.30× |
+| Cold wall rate, frames per node-hour | 217.9 | 1,085.3 | 1,095.0 | 5.02× |
+| Mean evaluation rate, frames per node-hour | 248.4 | 1,301.8 | 1,316.6 | 5.30× |
+| Sustained wall rate, frames per node-hour | — | 1,373.3 | 1,383.1 | — |
+
+The single evaluation used 23.58 s for SCF and 5.70 s and
+0.06 s for the QM and MM gradients. The measured single-process
+wall was 31.39 s. The 12-worker wall includes the original staggered
+launches. Mean evaluation time across the sustained run was
+30.94 s. Each evaluation used the default settings.
+
+The fixed-geometry test passed 72/72. On the 60 changed fields, SCF and
+gradients averaged 18.40 s, with a range of 13.47 to 24.71 s.
+Including setup, the incremental mean was 18.44 s.
+
+### Changes in the nineteenth build
+
+* The restricted fixed-grid VV10 calculation can store two FP64 planes per
+  occupied orbital in place of four. It keeps the orbital value and a
+  weighted derivative for reuse within a single density. The original
+  memory checks still apply. An optional cache allocation failure
+  triggers recomputation. If optional pair scratch is unavailable, the
+  ordered FP64 pair calculation runs instead.
+* The large exchange update covers the lower triangle with three
+  rectangles. Aligning the first two widths to 256 reduces unused work
+  above the diagonal. The exchange fit, screened products, quadrature
+  and SCF acceptance tests are unchanged.
+
+The two builds ran once on each of the 12 tiles with order reversed
+on alternate tiles. All 24 instrumented calculations passed. Pane420
+was faster on 11 tiles. The paired median reduction was
+0.298 s overall, 0.179 s for exchange and 0.098 s for
+nonlocal integration excluding pair accumulation. These medians
+describe individual phases and need not sum to the overall reduction.
+
+### Packed throughput on the nineteenth build
+
+| Atoms | Workers per tile | Timed / all | Wall, s | Eighteenth per tile-hour | Per tile-hour | Per node-hour | Speedup from start |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 19.357 | 5,573.9 | 5,579.3 | 66,951 | 6.20× |
+| 42 | 4 | 192 / 240 | 36.459 | 1,585.0 | 1,579.9 | 18,958 | 3.94× |
+| 63 | 2 | 96 / 120 | 49.477 | 584.3 | 582.1 | 6,985 | 3.48× |
+| 63 | 3 | 144 / 180 | 75.323 | 576.9 | 573.5 | 6,882 | 3.43× |
+
+All 972 evaluations passed including warmups, with no device memory
+failures. The largest differences from FP64 were
+0.001827 meV/atom and 2.2436 meV/Å. Each rate changed by less than
+1% from the previous build. Two workers per tile remained faster than
+three on the 63-atom molecule.
+
+### Numerical checks for the nineteenth build
+
+The certification scripts passed 10/10 and 12/12. The core SYCL suite
+passed 69 tests. The additional suite passed 131 tests and 44 subtests.
+The table lists maximum absolute differences from FP64.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1691 | — |
+| Iodomethane | 0.057115 | 0.7741 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2433 | — |
+| Zinc complex | 0.017076 | 0.3595 | — |
+| Iron quintet | 0.001793 | 0.0687 | — |
+| Enzyme, one cold evaluation | 0.002149 | 0.8447 | — |
+| Enzyme, twelve cold workers | 0.002443 | 0.8872 | — |
+| Enzyme, sustained | 0.002652 | 1.0651 | 0.2080 |
+| Enzyme, 24 displaced geometries | 0.007420 | 2.1395 | 0.4245 |
+| Native and changed charges | 0.006637 | 3.5059 | 0.4410 |
+| Small systems, 60 evaluations | 0.057115 | 0.8525 | — |
+
+The independent CPU comparison used 20 geometries from the five small
+systems and included auxiliary-basis response.
+
+| Aurora result vs CPU | Passed | Max energy, meV/atom | Max force, meV/Å |
+|---|---:|---:|---:|
+| FP64 | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001772 | 0.42249 |
+| i16 | 20/20 | 0.056665 | 0.86225 |
+| f32 | 20/20 | 0.001984 | 0.83075 |
+
+### Component times for the nineteenth build
+
+Mean exclusive seconds per frame from synchronized profiles. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 54 microseconds per frame.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.200 | 0.434 | 1.054 | 7.388 |
+| Coulomb builds and solves | 0.229 | 0.718 | 1.154 | 3.182 |
+| Density-fitting construction | 0.426 | 0.831 | 0.929 | 5.770 |
+| Integral setup | 0.102 | 0.123 | 0.143 | 0.532 |
+| Semilocal potential and grid setup | 0.350 | 0.763 | 1.676 | 6.265 |
+| VV10 potential and gradient | 0.105 | 0.258 | 0.715 | 2.485 |
+| Overlap and orbital solves | 0.175 | 0.284 | 0.466 | 1.386 |
+| SCF updates and initial density | 0.358 | 0.355 | 1.352 | 1.067 |
+| Core Hamiltonian and embedding | 0.034 | 0.047 | 0.074 | 0.244 |
+| Semilocal gradient | 0.002 | 0.002 | 0.002 | 0.004 |
+| Occupied fitting for forces | 0.050 | 0.016 | 0.040 | 0.842 |
+| Rys derivatives including embedding | 0.035 | 0.089 | 0.209 | 1.532 |
+| Other Coulomb and exchange forces | 0.239 | 0.300 | 0.782 | 2.321 |
+| Other gradient and evaluation | 0.415 | 0.494 | 0.432 | 0.102 |
+| Total | 2.720 | 4.712 | 9.029 | 33.120 |
+| Mean cycles | 10.000 | 11.000 | 13.000 | 11.000 |
+
+### Training panel results for the nineteenth build
+
+All 446 distinct geometries passed against independent FP64 controls.
+Only 2 met both limits against their published labels. The inputs
+contained geometry, charge and spin only. These are the three
+additional training panels in the [label audit](COMPATIBILITY.md).
+
+| Panel | FP64 passes | Max energy, meV/atom | Max force, meV/Å | Evaluation wall, s | End to end, s |
+|---|---:|---:|---:|---:|---:|
+| First neutral | 144/144 | 0.001571 | 1.6954 | 41.965 | 44.128 |
+| Second neutral | 192/192 | 0.001812 | 1.9140 | 58.879 | 61.073 |
+| Charged | 110/110 | 0.004052 | 3.3750 | 35.126 | 37.289 |
+
+### Reproducing the nineteenth build
+
+All runs used one node under PBS 9263456. The run prefix for the
+certification was `022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm0ezw`. The gate,
+single and full-node tests used `a`, `b` and `c`. Packing used `d`, `e`,
+`f` and `ga`. Changed fields used `g`, sustained throughput `h`, small
+systems `i`, profiles `j` and `k`, CPU comparisons `l` and displacements
+`m0` and `m1`. Two standalone compiles on separate cores overlapped
+the small-system and CPU comparisons. The throughput runs were isolated.
+Training used one worker per tile with the last prefix character
+changed from `w` to `x`, followed by `0_Pane420`, `1_Pane420` or
+`2_Pane420`. The paired profiles ended in `343zjl9449z3n83htzfcm0dzzze0_Compare420`
+and `343zjl9449z3n83htzfcm0dzzze1_Compare420`.
+
+The staged source archive had SHA-256
+`f1e0fefd8e49528ae5d51ffa66042a6e648f24ef08f32724e9b75f003de341b7`.
+All 65 implementation and test files matched the checkout, with
+sorted manifest SHA-256
+`3c97286104adb2a90a5e225405e5c125810f7b5d4df2cf9896273faec5641bed`.
+All 14 libraries matched the clean ahead-of-time build.

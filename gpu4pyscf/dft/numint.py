@@ -384,7 +384,11 @@ def _vv10_pairs(u, w, e, coords, rho_weight, omega, kappa, budget):
     stripe = min(128, int(budget) // row)
     if stripe < 16:
         return False
-    scratch = cupy.empty(row * stripe, dtype=np.uint8)
+    try:
+        scratch = cupy.empty(row * stripe, dtype=np.uint8)
+    except cupy.cuda.memory.OutOfMemoryError:
+        # No output has been touched. Use the ordinary ordered FP64 sum.
+        return False
     err = libgdft.VXC_vv10_pairs(
         *(ctypes.c_void_p(x.data.ptr) for x in (u, w, e, coords, rho_weight, omega, kappa)),
         ctypes.c_int(n), ctypes.c_void_p(scratch.data.ptr), ctypes.c_int(stripe),
@@ -2693,51 +2697,94 @@ def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False, *, compa
         return None
     length = len(grids.coords)
     step = min(getattr(grids, '_rks_block_size', MIN_BLK_SIZE), length)
+    if not 0 < step <= length < 2**31 or 4*o*step >= 2**31:
+        return None
+    project = getattr(libgdft, 'GDFTnlc_density', None)
+    if keep and not compact:
+        project = None
     store = 0
     cache = None
     if keep:
         # Reserve a margin before the Hessian pass. Never retain orbital
         # samples outside the two passes of this one gradient.
+        budget = 0
         amount = 32 * o * length
         free = get_avail_mem(exclude_memory_pool=True)
+        eligible = (compact and hasattr(libgdft, 'GDFTnlc_panel') and not mol.cart
+                    and not getattr(ni, '_return_nlc_matrix', False)
+                    and mol._bas[:, 1].max(initial=0) <= 3
+                    and len(blocks) == (length + step - 1) // step
+                    and all(not b[0] for b in blocks))
         if amount < min(5.e9, free - 20.e9):
-            store = length
-        elif (compact and hasattr(libgdft, 'GDFTnlc_panel') and not mol.cart
-              and not getattr(ni, '_return_nlc_matrix', False)
-              and mol._bas[:, 1].max(initial=0) <= 3 and step > 0
-              and len(blocks) == (length + step - 1) // step
-              and all(not b[0] for b in blocks)):
+            if eligible and project is not None:
+                # Two retained planes plus two temporary planes for one
+                # block cannot exceed the old four-plane allocation.
+                budget = 2 << 30
+            else:
+                store = length
+        elif eligible:
             width = max(len(b[1]) for b in blocks)
             budget = _NLCCompact.budget(n, o, width, length,
                                         int(getattr(grids, '_rks_block_size', MIN_BLK_SIZE)), free)
-            if budget:
+        if budget:
+            try:
                 cache = _NLCCompact(o, length, budget)
-    orbitals = cupy.empty(4*o*(store or step))
+            except cupy.cuda.memory.OutOfMemoryError:
+                # Free memory can change between workers. Reproject at assembly.
+                pass
+    direct = project is not None and cache is not None
+    if store > step:
+        try:
+            orbitals = cupy.empty(4 * o * store)
+        except cupy.cuda.memory.OutOfMemoryError:
+            store = 0
+    if store <= step:
+        # Mandatory block storage and any kernel failures must remain visible.
+        orbitals = cupy.empty((2 if direct else 4) * o * step)
     block = cupy.empty_like(c)
     mkl = cupy.cuda.cublas._onemkl()
-    parts = []
+    if project is not None:
+        ptr = ctypes.c_void_p
+        stream = ptr(cupy.cuda.get_current_stream().ptr)
+        rho = cupy.zeros((4, length))
+    else:
+        parts = []
     start = 0
     for ao, idx, weight, _ in ni.block_loop(mol, grids, n, 1, max_memory=max_memory):
         g, width = weight.size, len(idx)
+        if not 0 < g <= step or start + g > length or width > n:
+            raise RuntimeError('Invalid NLC orbital panel')
         if not width:
-            parts.append(cupy.zeros((4, g)))
+            if project is None:
+                parts.append(cupy.zeros((4, g)))
             start += g
             continue
         ao = cupy.ascontiguousarray(ao)
         _occupied_rows(rows, block[:width], c, idx)
         p = start*4*o if store else 0
-        phi = orbitals[p:p+4*o*g].reshape(4, o, g)
+        # Project into phi, d_x phi, d_y phi, d_z phi. In the compact
+        # case the first two destinations are inside the cache.
+        px = int(cache.values.data.ptr) + 16*o*start if direct else int(orbitals.data.ptr) + 8*p
+        yz = int(orbitals.data.ptr) if direct else px + 16*o*g
         for k in range(4):
             mkl.onemkl_dgemm(0, 1, g, o, width, 1.,
                                int(ao.data.ptr) + k*width*g*8, g,
                                int(block.data.ptr), o, 0.,
-                               int(phi.data.ptr) + k*o*g*8, g)
-        parts.append(_contract_rho_gga(phi, phi))
-        if cache is not None:
-            cache.store(start, phi, parts[-1])
+                               (px if k < 2 else yz) + 8*(k % 2)*o*g, g)
+        if project is not None:
+            if project(int(direct), ptr(int(rho.data.ptr) + 8*start), length,
+                       ptr(px), ptr(yz), o, g, stream):
+                raise RuntimeError('SYCL NLC density failed')
+        else:
+            phi = orbitals[p:p+4*o*g].reshape(4, o, g)
+            parts.append(_contract_rho_gga(phi, phi))
+            if cache is not None:
+                cache.store(start, phi, parts[-1])
         start += g
     assert start == length
-    return cupy.hstack(parts), c, orbitals if store else cache
+    if project is None:
+        rho = cupy.hstack(parts)
+    return rho, c, orbitals if store else cache
 
 
 def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma=None):
@@ -2816,6 +2863,12 @@ def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma
     else:
         out = cupy.zeros((nao, nao))
         size = 2 * largest * step
+    scale = getattr(libgdft, 'GDFTnlc_weights', None)
+    if (not vv.flags.c_contiguous or not grids.weights.flags.c_contiguous
+            or grad and (compact is None or not vsigma.flags.c_contiguous)):
+        scale = None
+    if scale is not None:
+        wv = cupy.empty(4 * step)
     buf = cupy.empty(size)
     ptr = ctypes.c_void_p
     stream = ptr(cupy.cuda.get_current_stream().ptr)
@@ -2827,8 +2880,17 @@ def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma
         end = min(length, start + step)
         g = end - start
         coords = grids.coords[start:end]
-        wv = cupy.ascontiguousarray(vv[:, start:end] * grids.weights[start:end])
-        wv[0] *= .5
+        if scale is not None:
+            phi_ptr = ptr(int(compact.values.data.ptr) + 16*nocc*start) if grad else None
+            if scale(ptr(wv.data.ptr), ptr(work.data.ptr) if grad else None, phi_ptr,
+                     ptr(int(vv.data.ptr) + 8*start),
+                     ptr(int(vsigma.data.ptr) + 8*start) if grad else None,
+                     ptr(int(grids.weights.data.ptr) + 8*start), nocc if grad else 0,
+                     g, length, stream):
+                raise RuntimeError('SYCL NLC weights failed')
+        else:
+            wv = cupy.ascontiguousarray(vv[:, start:end] * grids.weights[start:end])
+            wv[0] *= .5
         args = (ptr(coords.data.ptr), g, int(coords.strides[0] // 8), int(coords.strides[1] // 8),
                 ptr(sh.data.ptr), ptr(loc.data.ptr), width, ptr(off.ctypes.data), len(off) - 1,
                 ptr(local.ctypes.data), ptr(bas.ctypes.data), ctypes.byref(opt.envs_cache),
@@ -2853,7 +2915,9 @@ def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma
             for k in range(4):
                 mkl.onemkl_dgemm(0, 1, g, nocc, width, 1., int(ao.data.ptr) + 8*k*plane, g,
                                  int(c.data.ptr), nocc, 0., int(phi.data.ptr) + 8*k*nocc*g, g)
-        if compact is not None:
+        if scale is not None:
+            w0 = work
+        elif compact is not None:
             # w.grad(phi) = 2 * weight * V_sigma * grad(rho).grad(phi).
             # wv retains all four weights for the Hessian pass.
             combined = cupy.empty((2, g))

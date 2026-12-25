@@ -285,6 +285,133 @@ extern "C" int GDFTnlc_panel(int gradient, double *out, double *coords, int poin
     }
 }
 
+// On the fixed-grid NLC path, the four occupied orbital panels are
+// phi, d_x phi, d_y phi, d_z phi. The first two can be the final
+// destination. Keep only phi and grad(rho).grad(phi) for the next pass.
+namespace nlc {
+template<bool keep>
+static void project(sycl::queue &queue, double *rho, int ld, double *px, const double *yz,
+                    int occupied, int points)
+{
+    constexpr int width = 4, height = 16, threads = width * height;
+    size_t groups = (points + width - 1) / width;
+    queue.submit([&](sycl::handler &h) {
+        sycl::local_accessor<double, 1> sums(sycl::range<1>(4 * threads), h);
+        h.parallel_for(sycl::nd_range<1>(groups * threads, threads),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                int id = item.get_local_linear_id(), x = id % width, y = id / width;
+                int p = item.get_group_linear_id() * width + x;
+                int plane = occupied * points;
+                double v[4] = {};
+                if (p < points) {
+                    for (int i = y; i < occupied; i += height) {
+                        int z = i * points + p;
+                        double phi = px[z], dx = px[plane + z], dy = yz[z], dz = yz[plane + z];
+                        // Match the bra and ket terms and reduction order of contract_rho_gga.
+                        v[0] += phi * phi;
+                        v[1] += phi * dx;
+                        v[1] += phi * dx;
+                        v[2] += phi * dy;
+                        v[2] += phi * dy;
+                        v[3] += phi * dz;
+                        v[3] += phi * dz;
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) sums[id + threads*k] = v[k];
+                item.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                for (int stride = height / 2; stride; stride >>= 1) {
+                    if (y < stride) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            sums[id + threads*k] += sums[id + threads*k + width*stride];
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+                }
+                if (p >= points) return;
+                if (!y) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) rho[size_t(k)*ld + p] = sums[threads*k + x];
+                }
+                if constexpr (keep) {
+                    double a = sums[threads + x], b = sums[2*threads + x], c = sums[3*threads + x];
+                    // Each work-item alone reads and overwrites its d_x samples.
+                    for (int i = y; i < occupied; i += height) {
+                        int z = i * points + p;
+                        px[plane + z] = (px[plane + z] * a + yz[z] * b) + yz[plane + z] * c;
+                    }
+                }
+            });
+    });
+}
+
+template<int rows>
+static void weight_panel(sycl::queue &queue, double *wv, double *work, const double *phi,
+                         const double *v, const double *vsigma, const double *weights,
+                         int occupied, int points, int ld)
+{
+    constexpr int width = 16;
+    size_t groups = (points + width - 1) / width;
+    queue.parallel_for(sycl::nd_range<1>(groups * width * rows, width * rows),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            int id = item.get_local_linear_id(), p = item.get_group_linear_id() * width + id % width;
+            if (p >= points) return;
+            int y = id / width;
+            double b = weights[p];
+            double t0 = v[p] * b * .5;
+            if (y == 0) {
+                wv[p] = t0;
+#pragma unroll
+                for (int k = 1; k < 4; ++k) wv[points*k + p] = v[size_t(ld)*k + p] * b;
+            }
+            if constexpr (rows > 1) {
+                double t1 = vsigma[p] * b * 2.;
+                for (int j = y; j < occupied; j += rows) {
+                    int z = j * points + p;
+                    work[z] = phi[z] * t0 + phi[occupied*points + z] * t1;
+                }
+            }
+        });
+}
+} // namespace nlc
+
+extern "C" int GDFTnlc_density(int keep, double *rho, int ld, double *px, const double *yz,
+                               int occupied, int points, void *stream)
+{
+    if (!rho || !px || !yz || !stream || occupied <= 0 || points <= 0 || ld < points
+            || size_t(occupied)*points >= (1u<<29) || (keep != 0 && keep != 1))
+        return 1;
+    try {
+        auto &q = *static_cast<sycl::queue *>(stream);
+        auto f = keep ? nlc::project<true> : nlc::project<false>;
+        f(q, rho, ld, px, yz, occupied, points);
+        return 0;
+    } catch (const sycl::exception &err) {
+        fprintf(stderr, "SYCL NLC density failed: %s\n", err.what());
+        return 2;
+    }
+}
+
+extern "C" int GDFTnlc_weights(double *wv, double *work, const double *phi, const double *v,
+                               const double *vsigma, const double *weights, int occupied,
+                               int points, int ld, void *stream)
+{
+    if (!wv || !v || !weights || !stream || occupied < 0 || points <= 0 || ld < points
+            || points >= (1<<29) || size_t(occupied)*points >= (1u<<29)
+            || (occupied && (!phi || !vsigma || !work)))
+        return 1;
+    try {
+        auto &q = *static_cast<sycl::queue *>(stream);
+        auto f = occupied ? nlc::weight_panel<4> : nlc::weight_panel<1>;
+        f(q, wv, work, phi, v, vsigma, weights, occupied, points, ld);
+        return 0;
+    } catch (const sycl::exception &err) {
+        fprintf(stderr, "SYCL NLC weights failed: %s\n", err.what());
+        return 2;
+    }
+}
+
 #include "rks_panels.cuh"
 
 // Use one work-group per (grid block, shell). A thread per shell leaves
