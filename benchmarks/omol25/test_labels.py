@@ -144,6 +144,47 @@ class LabelAudit(unittest.TestCase):
         self.assertAlmostEqual(info['force_mae_meV_A'], 4. / 7)
         self.assertEqual(info['force_p99_meV_A'], 2.)
 
+    def test_relative_limit_counts_ties_and_equality(self):
+        d = labels.Diagnostics()
+        g = dict(numbers=[1, 1], charge=0, multiplicity=1)
+        offsets = [0., 0., -.5, .5, -.5, 1./8., 0., 1.]
+        for x in offsets:
+            d.update(g, dict(signed_energy_meV_atom=x), [[0., 0., 0.]] * 2)
+        d.update(g, None)
+        report = d.report()
+        expected = sum(abs(y - x) >= .5 for i, y in enumerate(offsets) for x in offsets[:i])
+        self.assertEqual(report['pairs_outside_limit'], expected)
+        self.assertEqual(report['compared_pairs'], 28)
+        self.assertEqual(report['total_pairs'], 36)
+
+    def test_fp64_audit_multiple_panels(self):
+        second = self.target.with_name('second.jsonl')
+        alt = dict(self.row, id='alt', energy_eV=-self.h + .002,
+                   positions_A=[[0, 0, 0], [0, 0, .9]])
+        triplet = dict(self.row, id='triplet', multiplicity=3)
+        failed = dict(triplet, id='missing', positions_A=alt['positions_A'])
+        second.write_text(''.join(json.dumps(r) + '\n' for r in (alt, triplet, failed)))
+        entries = [dict(self.pred, id=r['id'], method='fp64', converged=r is not failed,
+                        geometry_sha256=labels.fingerprint(labels.geometry(r)))
+                   for r in (triplet, alt, failed, self.row)]
+        args = SimpleNamespace(labels=[self.target, second], control=[self.inputs],
+                               grid_response=False, units='ase2014')
+        self.inputs.write_text(''.join(json.dumps(r) + '\n' for r in entries))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(labels.audit(args))
+        data = json.loads(out.getvalue())
+        total = data['all']
+        self.assertEqual((total['total'], total['compared'], total['passed']), (4, 3, 2))
+        self.assertEqual(total['diagnostics']['total_pairs'], 2)
+        self.assertEqual(total['diagnostics']['pairs_outside_limit'], 1)
+        self.assertEqual(total['diagnostics']['force_components'], 18)
+        self.assertEqual(data['singlets']['diagnostics']['compared_pairs'], 1)
+        self.assertEqual(data['non_singlets']['diagnostics']['compared_pairs'], 0)
+        with self.assertRaises(ValueError):
+            labels.audit(SimpleNamespace(**dict(vars(args), labels=[second])))
+        with self.assertRaises(ValueError):
+            labels.audit(SimpleNamespace(**dict(vars(args), grid_response=True)))
+
     def test_stale_or_invalid_input(self):
         for wrong in (dict(charge=1, multiplicity=2), dict(numbers=[1, 3]),
                       dict(positions_A=self.row['positions_A'][::-1]),

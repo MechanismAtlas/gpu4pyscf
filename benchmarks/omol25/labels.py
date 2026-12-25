@@ -26,6 +26,7 @@ UNITS = {
 }
 ENERGY_LIMIT = 0.15  # meV per atom
 FORCE_LIMIT = 5.0    # meV per angstrom
+RELATIVE_LIMIT = 0.5  # meV per atom for a pair
 
 
 def scalar(x):
@@ -327,7 +328,7 @@ class Diagnostics:
             self.components.append(np.abs(forces).ravel() * 1000.)
 
     def report(self):
-        count = total = valid = 0
+        count = total = valid = outside = 0
         absolute = maximum = 0.
         for group in self.groups.values():
             if len(group) < 2:
@@ -339,13 +340,21 @@ class Diagnostics:
             if n >= 2:
                 valid += math.comb(n, 2)
                 maximum = max(maximum, values[-1] - values[0])
+                # All earlier elements below the sliding window differ
+                # from the current value by at least the pair limit.
+                first = 0
+                for v in values:
+                    while v - values[first] >= RELATIVE_LIMIT:
+                        first += 1
+                    outside += first
                 # Each sorted error is the larger term i times and the
                 # smaller term n - 1 - i times in the sum over all pairs.
                 absolute += math.fsum((2*i + 1 - n) * (v - values[0])
                                       for i, v in enumerate(values))
         out = dict(groups=count, total_pairs=total, compared_pairs=valid)
         if valid:
-            out.update(relative_mae_meV_atom=absolute / valid, relative_max_meV_atom=maximum)
+            out.update(relative_mae_meV_atom=absolute / valid, relative_max_meV_atom=maximum,
+                       pairs_outside_limit=outside, pair_limit_meV_atom=RELATIVE_LIMIT)
         if self.components:
             f = np.concatenate(self.components)
             out.update(force_components=int(f.size), force_mae_meV_A=float(f.mean()),
@@ -417,6 +426,40 @@ def summary(rows, field):
     return result
 
 
+def audit(args):
+    """Compare independent FP64 controls to published labels across panels."""
+    controls = {r['id']: r for r in records(args.control)}
+    expected = method(True, args.grid_response)
+    rows = defaultdict(list)
+    groups = defaultdict(lambda: defaultdict(Diagnostics))
+    for target in records(args.labels):
+        key = target['id']
+        base = controls.pop(key, None)
+        if base is None or base['method'] != expected:
+            raise ValueError(f'Missing or unexpected FP64 control for {key}')
+        part = 'singlets' if target['multiplicity'] == 1 else 'non_singlets'
+        err = compare(target, base, args.units, diagnostics=groups[part])['labels']
+        if err is not None:
+            err['disjoint_limits'] = disjoint_limits(err, args.units)
+        rows[part].append(dict(fp64_labels=err))
+    if controls:
+        raise ValueError('Controls without labels')
+    # Multiplicity is part of the key. A group cannot span the two strata.
+    overall = Diagnostics()
+    stats = {}
+    for part, entries in rows.items():
+        info = groups[part]['labels']
+        overall.groups.update(info.groups)
+        overall.components.extend(info.components)
+        stats[part] = summary(entries, 'fp64_labels')
+        stats[part]['diagnostics'] = info.report()
+    total = summary([r for part in rows.values() for r in part], 'fp64_labels')
+    total['diagnostics'] = overall.report()
+    print(json.dumps(dict(external_units=args.units, method=expected, all=total, **stats),
+                     indent=2, allow_nan=False))
+    return total['passed'] != total['total']
+
+
 def score(args):
     pred = {r['id']: r for r in records(args.predictions)}
     ref = {r['id']: r for r in records(args.control)} if args.control else {}
@@ -468,6 +511,11 @@ def main():
     p.add_argument('--minao', type=Path, nargs='+', required=True)
     p.add_argument('--atom', type=Path, nargs='+', required=True)
     p.add_argument('--grid-response', action='store_true')
+    p = cmds.add_parser('audit', help='Compare FP64 controls and published labels by multiplicity')
+    p.add_argument('--labels', type=Path, nargs='+', required=True)
+    p.add_argument('--control', type=Path, nargs='+', required=True)
+    p.add_argument('--grid-response', action='store_true')
+    p.add_argument('--units', choices=UNITS, default='ase2014')
     p = cmds.add_parser('score')
     p.add_argument('labels', type=Path)
     p.add_argument('predictions', type=Path, nargs='+')
@@ -487,6 +535,8 @@ def main():
         return bool(predict(args))
     elif args.command == 'controls':
         return controls(args)
+    elif args.command == 'audit':
+        return audit(args)
     else:
         return score(args)
 

@@ -56,6 +56,38 @@ PBS 9258105 ran all three additional FP64 panels with the prefix
 | `33a_NeuRef` | `c873df2deeb7bdc4026ac2a9b70e8d5e91bda78a477aabdf05f8bc512d8baacd` |
 | `33z0_NewRef` | `5fad4ca4780c7ea136765f9c072abf3a542833246a358345e6b7429bffb13f6b` |
 
+### Relative energy and component errors
+
+We grouped the same nine panels by atomic composition, charge and
+multiplicity. Every distinct pair in a group contributed the absolute
+difference of the two signed energy errors per atom. A group of size
+three contributed three pairs. Each Cartesian force component
+contributed one absolute error, including for unpaired geometries.
+Singlets include both restricted and unrestricted calculations.
+
+| Subset | Structures | Groups with pairs | Pairs | Energy MAE | Largest error | Pairs ≥ 0.5 | Force components | Force MAE | Force p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| All | 1,388 | 227 | 1,201 | 0.20460 | 65.46948 | 21 | 87,393 | 4.49507 | 40.90171 |
+| Singlets | 1,137 | 180 | 1,117 | 0.05310 | 0.29045 | 0 | 74,034 | 1.61002 | 6.26849 |
+| Higher multiplicities | 251 | 47 | 84 | 2.21921 | 65.46948 | 21 | 13,359 | 20.48369 | 432.21576 |
+
+Energy errors are in meV/atom and force errors in meV/Å. All 21 pairs at
+or above 0.5 meV/atom involved higher multiplicities. Together those pairs
+contained 28 distinct structures. Excluding the 139 singlet pairs that mixed
+restricted and unrestricted treatments left the same 21 misses. The singlet
+averages can conceal large absolute offsets. Only two singlets met both
+per-geometry limits against published values.
+
+To repeat this check, use the nine label files and their corresponding
+FP64 controls. The scorer joins by ID, validates the geometry fingerprint,
+and includes unconverged records in the attempted counts. It returns a
+nonzero status if any record fails the absolute test.
+
+```bash
+python benchmarks/omol25/labels.py audit --labels labels/*.jsonl --control controls/*.jsonl
+```
+
+
 ### Independent checks of the two singlet solutions
 
 The [sixth checkpoint](RESULTS.md#broader-tests-beyond-the-six-reference-systems)
