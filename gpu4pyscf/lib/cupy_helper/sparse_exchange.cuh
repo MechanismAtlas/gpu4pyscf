@@ -294,11 +294,21 @@ extern "C" int spk_centered_gemm(const sp_k::F *ah, const sp_k::F *al, const sp_
     return 0;
 }
 
+#ifdef GPU4PYSCF_PVC_EXCHANGE
+bool pvc_project_exchange(sycl::queue &, const void *, const void *, const void *, const void *,
+                          const int *, float *, uint16_t *, uint16_t *, int, int, int, float, float);
+#endif
+
 extern "C" int spk_split_gemm(const sp_k::F *ah, const sp_k::F *al,
                                const sp_k::F *bh, const sp_k::F *bl, const int *meta,
                                float *out, uint16_t *high, uint16_t *low, int n,
                                int nocc, int nl, float alpha, float scale, cudaStream_t stream) {
     try {
+#ifdef GPU4PYSCF_PVC_EXCHANGE
+        if (pvc_project_exchange(stream, ah, al, bh, bl, meta, out, high, low,
+                                 n, nocc, nl, alpha, scale))
+            return 0;
+#endif
         if (!low) {
             sp_k::multiply<true, true>(stream, ah, al, bh, bl, meta, nullptr,
                                        n, nocc, nl, alpha, high, nullptr, scale);

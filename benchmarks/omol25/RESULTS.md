@@ -10,7 +10,7 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [sixteenth PVC checkpoint](#sixteenth-pvc-checkpoint) for the latest
+See the [seventeenth PVC checkpoint](#seventeenth-pvc-checkpoint) for the latest
 throughput, verification and timing breakdown.
 
 ## Starting point
@@ -2700,3 +2700,201 @@ Each panel ran once with 12 workers on PBS 9261700. The suffixes
 were `343zjl9449z3n83htn0_Pivot323`, `343zjl9449z3n83htn1_Pivot323` and `343zjl9449z3n83htn2_Pivot323`. These runs used
 one worker per tile. The timings include the imbalance in work
 among tiles and are separate from the packed throughput measurements.
+
+## Seventeenth PVC checkpoint
+
+On the enzyme the 12-tile node completed 12 cold evaluations in
+40.83 s and 48 consecutive evaluations in 132.43 s. Each evaluation
+starts from its own initial density. All comparisons here use the
+project reference. The [independent label audit](COMPATIBILITY.md)
+still rules out treating these calculations as interchangeable with
+the published OMol25 labels.
+
+| Measurement | Original | Sixteenth | Seventeenth | Speedup over original |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 33.51 | 32.07 | 4.97× |
+| Twelve cold workers, wall, s | 198.22 | 42.98 | 40.83 | 4.85× |
+| Twelve cold workers, mean evaluation, s | 173.91 | 36.54 | 34.39 | 5.06× |
+| Cold wall rate, frames per node-hour | 217.9 | 1005.2 | 1058.0 | 4.85× |
+| Mean evaluation rate, frames per node-hour | 248.4 | 1182.3 | 1256.3 | 5.06× |
+| Sustained wall rate, frames per node-hour | — | 1177.7 | 1304.9 | — |
+
+The single-tile time includes 25.20 s in SCF, 6.05 s in the QM
+gradient and 0.05 s in the MM gradient. The single evaluation took 11 cycles.
+The 12 cold workers took 11 cycles on 12 frames.
+On the 48-frame run the counts were 11 cycles on 48 frames.
+Mean evaluation time on the 48-frame run was 32.55 s.
+The full-node measurement uses the same 0.5 s interval between worker
+starts as the original certification. The first and last workers start
+about 5.5 s apart. The single-tile measurement excludes interpreter startup.
+
+For fixed geometry all 12 native fields and 60 charge changes passed.
+On changed fields, SCF and gradients averaged 18.82 s, with a range of
+13.83 to 25.58 s. Including setup, they averaged 18.86 s. Half charge,
+vacuum, random, local and quadrupole changes needed 6, 7, 5, 4 and
+2 cycles respectively on each tile.
+
+### Packed throughput on the seventeenth build
+
+| Atoms | Workers per tile | Timed / total | Wall, s | Sixteenth per tile-hour | Seventeenth per tile-hour | Seventeenth per node-hour | Speedup over original |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 19.592 | 5,528.4 | 5,512.5 | 66,150 | 6.12× |
+| 42 | 4 | 192 / 240 | 36.996 | 1,552.5 | 1,556.9 | 18,683 | 3.88× |
+| 63 | 2 | 96 / 120 | 50.048 | 571.4 | 575.4 | 6,905 | 3.44× |
+| 63 | 3 | 144 / 180 | 76.387 | 564.9 | 565.5 | 6,787 | 3.38× |
+
+All 972 packed evaluations passed, including warmups. No worker ran out
+of HBM. The largest absolute differences were 0.001768 meV/atom
+and 2.263 meV/Å.
+
+Each row covers one run with one warmup per worker. The 21-atom
+comparison in the preceding column pooled five runs. The 21- and
+42-atom rates changed by less than 1%. The difference between two and
+three workers per tile on 63 atoms still favors two workers.
+
+### Changes in the seventeenth build
+
+* A C++ spatial partition groups nearby quadrature points into panels
+  for large restricted calculations. It permutes the existing points
+  and weights together, including those for VV10.
+* The sparse exchange projection on PVC uses matrix instructions
+  directly. It keeps independent accumulators for the leading term and
+  scaled residuals. The optional unrounded projection feeds the gradient.
+* Two Python reference cycles could keep earlier SCF and density-fitting
+  allocations alive. The DIIS class now releases its inputs at the end
+  of the calculation. Exchange retries run after the previous contraction
+  has released its buffers.
+
+In a separate diagnostic with cyclic collection disabled, the 63-atom
+calculation retained 18.06 GB until collection. With both fixes the free
+HBM reading stayed unchanged to 0.001 GB across collection on 42, 63 and
+136 atoms. All five monitored objects per calculation had expired. A
+96-run diagnostic on earlier builds found 12 evaluations with insufficient
+memory for the charge preconditioner. Each took 12 cycles. Three of the
+remaining 84 also took 12 cycles. These checks used the original memory
+reserve and do not assume every frame will take 11 cycles.
+
+### Numerical checks for the seventeenth build
+
+The two certification scripts passed 10/10 and 12/12. The core
+SYCL suite passed 69 tests and the additional suite passed 122, with 28 subtests.
+The table shows maximum absolute differences from FP64.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1737 | — |
+| Iodomethane | 0.057115 | 0.7832 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2271 | — |
+| Zinc complex | 0.017076 | 0.3568 | — |
+| Iron quintet | 0.001793 | 0.0685 | — |
+| Enzyme, one cold evaluation | 0.002313 | 0.8865 | — |
+| Enzyme, twelve cold workers | 0.002723 | 0.9272 | — |
+| Enzyme, sustained | 0.003014 | 1.0575 | 0.2147 |
+| Enzyme, 24 displaced geometries | 0.007342 | 2.1843 | 0.4372 |
+| Native and changed charges | 0.007468 | 3.4970 | 0.4168 |
+| Small systems, 60 evaluations | 0.057115 | 0.8395 | — |
+
+An independent PySCF calculation on CPU compared the same 20
+small-system geometries with fixed quadrature weights and full
+auxiliary-basis response for each path.
+
+| Aurora result vs CPU | Passed | Max energy, meV/atom | Max force, meV/Å |
+|---|---:|---:|---:|
+| FP64 | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001772 | 0.42224 |
+| i16 | 20/20 | 0.056665 | 0.84574 |
+| f32 | 20/20 | 0.001984 | 0.83362 |
+
+### Component times for the seventeenth build
+
+Instrumented wall times in seconds use the same categories as the
+sixteenth build. On the seventeenth build all 24 profiles passed and the
+largest unassigned interval was below 59 microseconds. The original
+63-atom profiles failed the force test. Their timings only describe
+the original cost. See the [original profile details](#fourth-pvc-checkpoint)
+for the evaluation boundaries. The semilocal potential includes the
+fused portion of its gradient. Scheduled exchange derivatives contribute
+to the Rys row. A separate build ran on a subset of host cores during
+some diagnostics after the sustained run. The cold, packed and sustained
+measurements preceded it.
+
+| Work | 21 original | 21 seventeenth | 42 original | 42 seventeenth | 63 original | 63 seventeenth | 136 original | 136 seventeenth |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 | 0.200 | 0.823 | 0.440 | 1.662 | 1.088 | 40.020 | 7.614 |
+| Coulomb builds and solves | 0.560 | 0.320 | 0.943 | 0.711 | 2.631 | 1.163 | 23.321 | 2.950 |
+| Density-fitting construction | 0.799 | 0.433 | 0.975 | 0.868 | 1.489 | 0.935 | 18.822 | 6.245 |
+| Integral setup | 1.131 | 0.104 | 1.157 | 0.128 | 1.252 | 0.155 | 8.013 | 0.552 |
+| Semilocal potential and grid setup | 2.532 | 0.350 | 2.391 | 0.802 | 5.038 | 1.758 | 17.793 | 6.770 |
+| VV10 potential and gradient | 0.216 | 0.121 | 0.579 | 0.378 | 0.919 | 0.921 | 5.157 | 3.205 |
+| Overlap and orbital solves | 0.718 | 0.173 | 1.166 | 0.288 | 1.930 | 0.538 | 14.915 | 1.579 |
+| SCF updates and initial density | 0.285 | 0.318 | 0.307 | 0.373 | 0.439 | 1.482 | 1.013 | 1.096 |
+| Core Hamiltonian and embedding | 0.177 | 0.034 | 0.172 | 0.051 | 0.236 | 0.079 | 1.759 | 0.265 |
+| Semilocal gradient | 0.180 | 0.002 | 0.548 | 0.002 | 0.913 | 0.003 | 4.405 | 0.005 |
+| Occupied fitting for forces | 0.083 | 0.051 | 0.147 | 0.016 | 0.513 | 0.039 | 8.429 | 0.848 |
+| Rys derivatives including embedding | 0.162 | 0.035 | 0.451 | 0.091 | 1.057 | 0.211 | 13.723 | 1.577 |
+| Other Coulomb and exchange forces | 0.473 | 0.237 | 0.630 | 0.353 | 0.985 | 0.866 | 9.859 | 2.333 |
+| Other gradient and evaluation | 0.385 | 0.418 | 0.465 | 0.457 | 0.390 | 0.452 | 0.590 | 0.110 |
+| Total | 8.619 | 2.796 | 10.752 | 4.959 | 19.454 | 9.691 | 167.818 | 35.148 |
+| Mean cycles | 10.500 | 10.000 | 8.000 | 11.000 | 12.500 | 13.000 | 14.500 | 11.000 |
+
+PBS 9261700 ran these checks on one node. The run prefix was
+`022mja9z00fj1d807lk638qf343zjl9449z3n83htzfa`. The gate, cold and
+full-node runs used `a`, `b` and `c`. Packing used `d`, `e`, `f` and
+`ga`. The counterfactual, sustained and small-system checks used
+`g`, `h` and `i`. The two profiles used `j` and `k`. The CPU comparison
+used `l` and displacements used `m0` and `m1`. The memory diagnostics
+used suffixes `343zjl9449z3n83htzaz0_Watch336` and
+`343zjl9449z3n83htzec0_Trace342`.
+
+The `Release342` archive has SHA-256
+`166f722007176c51e47c0529c350a3a693f7e4fde2016f25729d8ad46fb6592c`.
+All 63 implementation and test files matched the local checkout.
+The sorted manifest hash was
+`c742699eef9ebb22e8b0d95b096e9a6c0c52ed74b85db4d6914d4d4741bc3e42`.
+All 14 libraries matched `CleanPilot334`. Only Python code and tests
+changed between that build and this checkpoint.
+
+### Training panel results for the seventeenth build
+
+We also ran 446 distinct structures from the three additional panels in the
+[label audit](COMPATIBILITY.md#expanded-comparison-with-published-labels).
+Only geometry, charge and spin inputs were available to the workers.
+All passed against independent FP64 controls. Only 2 met both limits
+against the published labels. The training split supplied the inputs.
+
+| Panel | FP64 passes | Max energy, meV/atom | Max force, meV/Å | Evaluation wall, s | End to end, s |
+|---|---:|---:|---:|---:|---:|
+| First neutral | 144/144 | 0.001571 | 1.6984 | 42.772 | 44.975 |
+| Second neutral | 192/192 | 0.001812 | 1.8662 | 60.118 | 62.407 |
+| Charged | 110/110 | 0.004052 | 3.3752 | 36.804 | 39.133 |
+
+Each panel ran once with 12 workers on PBS 9261700. The suffixes
+were `343zjl9449z3n83htzfb0_Release342`, `343zjl9449z3n83htzfb1_Release342`
+and `343zjl9449z3n83htzfb2_Release342`. These runs used
+one worker per tile. The timings include the imbalance in work
+among tiles and are separate from the packed throughput measurements.
+
+### Effect of launch timing
+
+We repeated the cold test on the same node using the unmodified
+`cert_12tile_worker.py`. Each row shows an entire launch, including
+startup. The first row repeats the result from the comparison above.
+All 60 worker results below passed in 11 cycles apiece.
+
+| Delay between launches, s | First to last start, s | Mean evaluation, s | Wall, s | Frames per node-hour |
+|---:|---:|---:|---:|---:|
+| 0.50 | 5.525 | 34.39 | 40.83 | 1058.0 |
+| 0.00 | 0.004 | 35.46 | 37.46 | 1153.1 |
+| 0.04 | 0.466 | 35.02 | 36.97 | 1168.7 |
+| 0.50 | 5.529 | 34.47 | 40.85 | 1057.6 |
+| 0.00 | 0.004 | 35.29 | 37.12 | 1163.7 |
+
+With no deliberate delay, the two runs together reached
+1158.4 frames per node-hour. Relative
+to the two launches with the original 0.5 s spacing, the rate increased
+by 9.5%.
+The individual evaluations took longer with simultaneous starts.
+The gain comes from reducing the time between launches. A separate
+one-tile repeat took 32.16 s for the evaluation and 33.33 s
+including startup. The five repeats used PBS 9261700 with prefix
+`022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcc` and suffixes `0` through `4`.

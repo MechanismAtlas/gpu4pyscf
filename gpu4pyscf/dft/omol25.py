@@ -417,6 +417,13 @@ def evaluate_omol25(
     if small and mol.nao <= 512 and not grid_response and _workspace is None:
         from gpu4pyscf.dft import numint
         wide_grid = numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
+    # Preserve all quadrature points and their weights. Spatially compact
+    # blocks reduce the number of active shells in the AO screening step.
+    spatial = False
+    if large and sycl and not grid_response and _workspace is None:
+        from gpu4pyscf.dft import numint
+        spatial = (numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
+                   and hasattr(gen_grid.libgdft, 'GDFT_grid_order'))
     if warm:
         grids_fine = _workspace.grids
     else:
@@ -424,6 +431,8 @@ def evaluate_omol25(
         grids_fine.level = fine_grid_level
         if wide_grid:
             grids_fine._rks_block_size = 24576
+        if spatial:
+            grids_fine._spatial_block = grids_fine._rks_block_size = 8192
         grids_fine.build()
 
     use_coarse = (not (singlet_start or high_spin) and dm0 is None
@@ -444,6 +453,8 @@ def evaluate_omol25(
         grids_coarse.level = coarse_grid_level
         if wide_grid:
             grids_coarse._rks_block_size = 24576
+        if spatial:
+            grids_coarse._spatial_block = grids_coarse._rks_block_size = 4096
         grids_coarse.build()
         mf.grids = grids_coarse
         if coarse_j_auxbasis:
@@ -456,6 +467,8 @@ def evaluate_omol25(
         mf.nlcgrids.level = nlc_grid_level
         if wide_grid:
             mf.nlcgrids._rks_block_size = 24576
+        if spatial:
+            mf.nlcgrids._spatial_block = mf.nlcgrids._rks_block_size = 16384
         mf.nlcgrids.build()
 
     orig_nlc = mf._numint.nr_nlc_vxc
@@ -1333,6 +1346,10 @@ def evaluate_omol25(
         res['observables'] = observables
     if return_dm:
         res['dm'] = dm.get() if hasattr(dm, 'get') else np.asarray(dm)
+    # The local DIIS subclass has a reference cycle through its methods.
+    # Release the closed-over inputs now so the next independent frame
+    # can use the same HBM budget even before cyclic collection runs.
+    del mf, st, mol
     return res
 
 

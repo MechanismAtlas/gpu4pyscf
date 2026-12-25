@@ -13,6 +13,61 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_evaluation_releases_scf_reference(self):
+        import gc
+        import weakref
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft.omol25 import evaluate_omol25
+        from gpu4pyscf.scf import hf
+
+        mol = gto.M(atom='O 0 0 0; H 0.768 0.594 0; H -0.768 0.594 0',
+                    basis='def2-tzvpd', verbose=0)
+        kernel = hf._kernel
+        calls = []
+
+        def track(mf, *args, **kwargs):
+            calls.append(weakref.ref(mf))
+            result = kernel(mf, *args, **kwargs)
+            calls.extend(weakref.ref(df) for df in mf.with_df._rsh_df.values())
+            return result
+
+        # Collection of the local DIIS type must not be necessary for
+        # releasing SCF buffers before an independent evaluation.
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with patch.object(hf, '_kernel', track):
+                result = evaluate_omol25(mol, return_dm=True)
+            self.assertTrue(result['converged'])
+            self.assertEqual(result['dm'].shape, (mol.nao, mol.nao))
+            self.assertGreater(len(calls), 1)
+            self.assertTrue(all(ref() is None for ref in calls))
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_balanced_grid_order(self):
+        from gpu4pyscf.dft import gen_grid
+
+        if not hasattr(gen_grid.libgdft, 'GDFT_grid_order_bytes'):
+            self.skipTest('PVC grid kernel unavailable')
+        order = gen_grid._balanced_order
+        rng = np.random.default_rng(729)
+        for n in (1, 255, 256, 4096, 6145, 18432, 107329):
+            data = rng.normal(size=(n, 3))
+            data[:n//2] = 0.
+            x = cp.asarray(data)
+            idx = order(x, 2048).get()
+            np.testing.assert_array_equal(np.sort(idx), np.arange(n))
+            np.testing.assert_array_equal(idx, order(cp.asarray(x, order='F'), 2048).get())
+            np.testing.assert_array_equal(x.get(), data)
+        # With a single tied key every point keeps its original rank.
+        identical = cp.ones((13*2048+1, 3))
+        np.testing.assert_array_equal(order(identical, 2048).get(), np.arange(len(identical)))
+        self.assertIsNone(order(identical, 4095))
+        self.assertIsNone(order(identical[:, :2], 4096))
+
     def test_sycl_occupied_factors(self):
         from gpu4pyscf.lib.dpnp_helper import _occupied_factors
 
@@ -2824,6 +2879,42 @@ class DeviceKernels(unittest.TestCase):
         state['fine_steps'] = 1
         df._cderi[0] = cp.zeros_like(df._cderi[0])
         self.assertIsNone(plan.select(df, 64, 2, 2**31))
+
+    def test_exchange_occupied_tails(self):
+        from gpu4pyscf.df._sparse_exchange import Exchange, _supported
+        from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair
+        if not _supported():
+            self.skipTest('PVC only')
+        # A sparse pattern with shared rows, an incomplete auxiliary panel
+        # and an empty row. Use both sides of the FP16 normal boundary.
+        n, nl = 67, 51
+        i, j = np.tril_indices(n - 1)
+        keep = (i + j) % 5 == 0
+        pairs = cp.asarray(i[keep]*n + j[keep], dtype=np.int32)
+        rng = np.random.default_rng(730)
+        integrals = rng.uniform(-.25, .25, (nl, len(pairs))).astype(np.float32)
+        for o in (1, 16, 17, 31, 32, 33, 63):
+            df = SimpleNamespace(_cderi_idx=(pairs, None), _cderi=[cp.asarray(integrals)])
+            op = Exchange.plan(df, n, o, 4 * 2**30)
+            self.assertIsNotNone(op)
+            c = cp.asarray(rng.uniform(-1., 1., (n, o)).astype(np.float32))
+            hi = cp.empty(c.shape, dtype=np.uint16)
+            lo = cp.empty_like(hi)
+            split_to_fp16_pair(c, hi, lo, pre_scale=16.)
+            for _ in op.blocks(df, (hi, lo), 16.):
+                original = cp.empty((n, o, 64), dtype=np.float32)
+                saved = cp.empty_like(original)
+                ref_hi = cp.empty(original.shape, dtype=np.uint16)
+                ref_lo = cp.empty_like(ref_hi)
+                got_hi, got_lo = cp.empty_like(ref_hi), cp.empty_like(ref_hi)
+                alpha = 1. / 256.
+                op.contract(original, alpha)
+                for scale in (2.**-11, 128.):
+                    split_to_fp16_pair(original, ref_hi, ref_lo, pre_scale=scale)
+                    op.contract_split(got_hi, got_lo, alpha, scale, out=saved)
+                    np.testing.assert_array_equal(saved.get(), original.get())
+                    np.testing.assert_array_equal(got_hi.get(), ref_hi.get())
+                    np.testing.assert_array_equal(got_lo.get(), ref_lo.get())
 
     def test_sparse_exchange(self):
         for groups in (1, 4, 16):

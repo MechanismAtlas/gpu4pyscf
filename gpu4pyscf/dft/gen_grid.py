@@ -399,6 +399,32 @@ def argsort_group(group_ids, ngroup):
         groups.append(cupy.where(group_ids == i)[0])
     return cupy.hstack(groups)
 
+def _balanced_order(coords, block):
+    """Stable spatial grouping for the private single-tile RKS grids."""
+    if (block is None or not getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+            or not hasattr(libgdft, 'GDFT_grid_order_bytes')
+            or not hasattr(libgdft, 'GDFT_grid_order')
+            or coords.ndim != 2 or coords.shape[1] != 3 or coords.dtype != np.float64
+            or len(coords) > 2**23 or not 2048 <= block <= 65536):
+        return None
+    n = len(coords)
+    size = libgdft.GDFT_grid_order_bytes(n, block)
+    if size <= 0:
+        return None
+    try:
+        points = cp.asarray(coords, order='F')
+        idx = cp.empty(n, dtype=np.int32)
+        scratch = cp.empty(size, dtype=np.uint8)
+    except cp.cuda.memory.OutOfMemoryError:
+        return None
+    err = libgdft.GDFT_grid_order(
+        n, block, ctypes.c_void_p(points.data.ptr), ctypes.c_void_p(idx.data.ptr),
+        ctypes.c_void_p(scratch.data.ptr), size, ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError(f'PVC grid partition failed ({err})')
+    return idx
+
+
 def atomic_group_grids(mol, coords):
     '''
     partition the entire space based on atomic position
@@ -634,8 +660,9 @@ class Grids(lib.StreamObject):
                     self.atm_idx = cupy.hstack([self.atm_idx, cupy.full(padding, -1, dtype=numpy.int32)])
 
             if sort_grids:
-                #idx = arg_group_grids(mol, self.coords)
-                idx = atomic_group_grids(mol, self.coords)
+                idx = _balanced_order(self.coords, getattr(self, '_spatial_block', None))
+                if idx is None:
+                    idx = atomic_group_grids(mol, self.coords)
                 self.coords = self.coords[idx]
                 self.weights = self.weights[idx]
                 self.quadrature_weights = self.quadrature_weights[idx]

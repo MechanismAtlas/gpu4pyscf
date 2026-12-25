@@ -669,7 +669,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             dm_factor_r_host = numpy.ascontiguousarray(dm_factor_r_host, dtype=numpy.float32)
     dm_sparse_host = dm_sparse.get() if (_is_sycl_multi and with_j) else None
 
-    def proc():
+    def contract_once():
         dev_id = cp.cuda.Device().id
         # Cross-device copies require C- or F-contiguous factors; staging once
         # on host for SYCL multi-tile prevents Device d from syncing Device 0.
@@ -1241,7 +1241,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     if not bool(cp.all(cp.isfinite(vk_cross))):
                         dfobj._gram_overlap = None
                         vars(dfobj).pop('_centered_gram', None)
-                        return proc()
+                        return None
                     vk = center.gram.copy()
                     _used_syrk = True
                     if occupied_fit is not None:
@@ -1263,6 +1263,13 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         if occupied_fit is not None and occ_start == naux:
             dfobj._occupied_fit = (occupied_fit, dm_factor_l.reshape(nao, nocc).copy())
         return vj, vk
+
+    def proc():
+        # Only the centered Gram update can request a retry. It disables
+        # itself first. Unwind its buffers before retrying and avoid a
+        # self-referencing closure retaining every fit until cyclic GC.
+        result = contract_once()
+        return contract_once() if result is None else result
 
     results = multi_gpu.run(proc, non_blocking=True)
 
