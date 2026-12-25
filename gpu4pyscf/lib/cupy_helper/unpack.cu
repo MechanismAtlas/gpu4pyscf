@@ -316,70 +316,89 @@ void d_t_kernel_f32_to_f64(double *out, size_t out_stride,
 }
 
 #ifdef USE_SYCL
-// Each lane loads an entire 16-pair scale group. Adjacent lanes read
-// adjacent auxiliary indices, then exchange packed words in local
-// memory to write contiguous pairs. The ninth word holds the scale
-// and makes the row pitch odd to avoid bank conflicts.
-constexpr int PACK_AUX = 32;
-constexpr int PACK_GROUPS = 8;
-
+// Read adjacent auxiliary indices. Each lane computes one complete
+// scale group before the workgroup transposes the packed values in
+// local memory. The scale gives each row an odd pitch in 32-bit words.
+template<int width>
 __global__ static
 void quantize_transpose_i16(int16_t *q, float *scales, const double *src,
                             int stride, int aux_off, int naux, int npairs,
                             int nscale, int b0, int nb, int start, int nsrc)
 {
     setup_context();
-    constexpr int threads = PACK_AUX * PACK_GROUPS;
-    DECLARE_SHARED(uint32_t, tile, [threads][9]);
+    static_assert(width == 4 || width == 16);
+    constexpr int groups = CBLKSIZE / width;
+    constexpr int cols = width == 4 ? 16 : 32;
+    constexpr int rows = 256 / cols;
+    constexpr int threads = cols * rows;
+    constexpr int words = width / 2;
+    DECLARE_SHARED(uint32_t, tile, [threads][words + 1]);
     int t = threadIdx_x;
-    int aux0 = blockIdx_x * PACK_AUX;
-    int group0 = blockIdx_y * PACK_GROUPS;
-    int l = aux0 + t % PACK_AUX;
-    int g = group0 + t / PACK_AUX;
-    int pair = b0 * CBLKSIZE + g * 16;
-    int row = start + g * 16;
-    double values[16], mx = 0.;
+    int aux0 = blockIdx_x * cols;
+    int group0 = blockIdx_y * rows;
+    int l = aux0 + t % cols;
+    int g = group0 + t / cols;
+    int pair = b0 * CBLKSIZE + g * width;
+    int row = start + g * width;
+    double values[width], mx = 0.;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < width; ++i) {
         double v = 0.;
-        if (l < naux && g < 4 * nb && pair + i < npairs && row + i < nsrc)
+        if (l < naux && g < groups * nb && pair + i < npairs && row + i < nsrc)
             v = src[size_t(row + i) * stride + aux_off + l];
         values[i] = v;
         mx = sycl::fmax(mx, sycl::fabs(v));
     }
     float scale = mx > 0. ? float(mx / 32767.) : 1.f;
     double inv = mx > 0. ? 1. / double(scale) : 0.;
-    sycl::vec<int16_t, 16> a;
+    sycl::vec<int16_t, width> a;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < width; ++i) {
         double z = values[i] * inv;
         int d = int(z + (z >= 0. ? .5 : -.5));
         a[i] = int16_t(sycl::max(-32767, sycl::min(32767, d)));
     }
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < words; ++i)
         tile[t][i] = uint16_t(a[2*i]) | (uint32_t(uint16_t(a[2*i+1])) << 16);
-    tile[t][8] = sycl::bit_cast<uint32_t>(scale);
+    tile[t][words] = sycl::bit_cast<uint32_t>(scale);
     __syncthreads();
 
-    l = aux0 + t / PACK_GROUPS;
-    g = group0 + t % PACK_GROUPS;
-    if (l < naux && g < 4 * nb) {
-        int s = (t % PACK_GROUPS) * PACK_AUX + t / PACK_GROUPS;
-        scales[size_t(l) * nscale + 4*b0 + g] = sycl::bit_cast<float>(tile[s][8]);
-    }
+    l = aux0 + t / rows;
+    g = group0 + t % rows;
+    if (l < naux && g < groups * nb) {
+        int s = (t % rows) * cols + t / rows;
+        scales[size_t(l) * nscale + groups*b0 + g] = sycl::bit_cast<float>(tile[s][words]);
+        if constexpr (width == 4) {
+            int p = b0 * CBLKSIZE + g * width;
+            if (p >= npairs) return;
+            auto out = q + size_t(l) * npairs + p;
+            sycl::vec<uint32_t, 2> pair(tile[s][0], tile[s][1]);
+            auto values = pair.template as<sycl::vec<int16_t, 4>>();
+            // A slice or an odd row stride can leave the first pair unaligned.
+            if ((reinterpret_cast<uintptr_t>(out) & 7) == 0 && p + 4 <= npairs) {
+                *reinterpret_cast<sycl::vec<int16_t, 4>*>(out) = values;
+            } else {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int k = t + i * threads;
-        int x = k / 8 % PACK_GROUPS, y = k / (8 * PACK_GROUPS);
-        int offset = k % 8;
-        uint32_t word = tile[x * PACK_AUX + y][offset];
-        int p = b0 * CBLKSIZE + (group0 + x) * 16 + 2 * offset;
-        if (aux0 + y < naux && group0 + x < 4 * nb && p < npairs) {
-            // A row may have an odd number of pairs.
-            auto out = q + size_t(aux0 + y) * npairs + p;
-            out[0] = int16_t(word);
-            if (p + 1 < npairs) out[1] = int16_t(word >> 16);
+                for (int i = 0; i < 4; ++i)
+                    if (p + i < npairs) out[i] = values[i];
+            }
+        }
+    }
+    if constexpr (width == 16) {
+#pragma unroll
+        for (int i = 0; i < words; ++i) {
+            int k = t + i * threads;
+            int x = k / 8 % rows, y = k / (8 * rows);
+            int offset = k % 8;
+            uint32_t word = tile[x * cols + y][offset];
+            int p = b0 * CBLKSIZE + (group0 + x) * 16 + 2 * offset;
+            if (aux0 + y < naux && group0 + x < groups * nb && p < npairs) {
+                // A row may have an odd number of pairs.
+                auto out = q + size_t(aux0 + y) * npairs + p;
+                out[0] = int16_t(word);
+                if (p + 1 < npairs) out[1] = int16_t(word >> 16);
+            }
         }
     }
 }
@@ -1408,16 +1427,24 @@ int quantize_f64_to_i16_blk(int16_t *q_out, float *scales_out,
         return 1;
 #ifdef USE_SYCL
     // For partial source ranges preserve the legacy masked stores.
-    if (nblk_total == 4 * n && p_src_off >= 0 &&
-        p_src_len - p_src_off >= sycl::min(nblk_batch * CBLKSIZE,
-                                           npairs_total - b0 * CBLKSIZE)) {
-        auto threads = make_block(PACK_AUX * PACK_GROUPS);
-        auto blocks = make_grid((naux_d + PACK_AUX - 1) / PACK_AUX,
-                                (4 * nblk_batch + PACK_GROUPS - 1) / PACK_GROUPS);
-        LAUNCH_KERNEL(quantize_transpose_i16, blocks, threads, 0, stream,
-                      q_out, scales_out, src, src_stride, aux_off, naux_d,
-                      npairs_total, nblk_total, b0, nblk_batch, p_src_off, p_src_len);
-        return cudaGetLastError() != cudaSuccess;
+    if (p_src_off >= 0 && p_src_len - p_src_off >=
+        sycl::min(nblk_batch * CBLKSIZE, npairs_total - b0 * CBLKSIZE)) {
+        if (nblk_total == 16 * n) {
+            auto threads = make_block(256);
+            auto blocks = make_grid((naux_d + 15) / 16, (16 * nblk_batch + 15) / 16);
+            LAUNCH_KERNEL(quantize_transpose_i16<4>, blocks, threads, 0, stream,
+                          q_out, scales_out, src, src_stride, aux_off, naux_d,
+                          npairs_total, nblk_total, b0, nblk_batch, p_src_off, p_src_len);
+            return cudaGetLastError() != cudaSuccess;
+        }
+        if (nblk_total == 4 * n) {
+            auto threads = make_block(256);
+            auto blocks = make_grid((naux_d + 31) / 32, (4 * nblk_batch + 7) / 8);
+            LAUNCH_KERNEL(quantize_transpose_i16<16>, blocks, threads, 0, stream,
+                          q_out, scales_out, src, src_stride, aux_off, naux_d,
+                          npairs_total, nblk_total, b0, nblk_batch, p_src_off, p_src_len);
+            return cudaGetLastError() != cudaSuccess;
+        }
     }
 #endif
     auto threads = make_block(CBLKSIZE);

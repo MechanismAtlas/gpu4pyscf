@@ -458,7 +458,7 @@ def evaluate_omol25(
     orig_DIIS = mf.DIIS
     hooks = ('get_veff', 'get_k', 'get_fock', 'eig', '_eigh', 'get_ovlp', 'check_linear_dependency',
              'check_convergence', 'callback', 'DIIS', 'get_occ', 'make_rdm1', 'get_grad',
-             'init_guess_by_minao')
+             'init_guess_by_minao', 'energy_elec', '_restricted_energy')
     original = {name: vars(mf)[name] for name in hooks if name in vars(mf)}
     had_nlc = 'nr_nlc_vxc' in vars(mf._numint)
     had_rks = 'nr_rks' in vars(mf._numint)
@@ -839,6 +839,12 @@ def evaluate_omol25(
         mf.get_occ = shell.get_occ
         mf.make_rdm1 = shell.make_rdm1
         mf.get_grad = shell.get_grad
+        if sycl and compact and not has_mm and _workspace is None:
+            from gpu4pyscf.dft._omol25_scf import PotentialEnergy
+            kernel = getattr(cp.cuda.cublas._onemkl(), 'rks_assemble', None)
+            if kernel is not None:
+                mf._restricted_energy = PotentialEnergy(mf, kernel)
+                mf.energy_elec = mf._restricted_energy.energy
     if large or host_solve or ((compact or precise) and mol.nao >= 768):
         from gpu4pyscf.dft._omol25_scf import OccupiedSolver
         mf.eig = OccupiedSolver(mf, _workspace.coeff if warm else None, host=host_solve)

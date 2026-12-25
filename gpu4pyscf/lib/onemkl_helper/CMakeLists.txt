@@ -18,7 +18,7 @@
 add_library(onemkl_helper SHARED onemkl_lapack.cpp pulay.cpp md_pairs.cpp)
 
 if(SYCL_ARCHITECTURES STREQUAL "pvc")
-  target_sources(onemkl_helper PRIVATE exchange_metric.cpp)
+  target_sources(onemkl_helper PRIVATE exchange_metric.cpp rks.cpp)
 endif()
 
 set_target_properties(onemkl_helper PROPERTIES

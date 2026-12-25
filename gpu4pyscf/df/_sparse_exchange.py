@@ -53,6 +53,27 @@ def _rank_rows(scales):
     return np.argsort(-weight.get(), kind='stable')
 
 
+def project_occupied(panel, coeff, out, work):
+    """Form C.T @ (B C) without transposing the full AO tensor.
+
+    The sparse projection and C are already contiguous FP32. Treat the
+    occupied and auxiliary axes of B C as a single inner stride. Only
+    the smaller occupied square has to be reordered. The last panel
+    may include padding beyond the auxiliary basis.
+    """
+    nao, nocc, block = panel.shape
+    width = nocc * block
+    if work is None:
+        work = cp.empty((nocc, width), dtype=np.float32)
+    # Row-major C.T @ panel is column-major panel.T @ C. Keep FP32
+    # accumulation independent of the mode used for SCF predictors.
+    cp.cuda.cublas._onemkl().onemkl_sgemm(
+        0, 1, width, nocc, nao, 1., int(panel.data.ptr), width,
+        int(coeff.data.ptr), nocc, 0., int(work.data.ptr), width, 0)
+    out[:] = work.reshape(nocc, nocc, block).transpose(2, 1, 0)[:len(out)]
+    return work
+
+
 class CenteredGram:
     """Keep one rounded projection H and its leading Gram matrix during SCF.
 

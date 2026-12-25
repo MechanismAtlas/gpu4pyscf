@@ -1780,6 +1780,29 @@ class DeviceKernels(unittest.TestCase):
                     cp.cuda.cublas._onemkl())
                 np.testing.assert_allclose(out.get(), ref, atol=1e-11, rtol=2e-13)
 
+    def test_local_exchange_failure_cleanup(self):
+        from unittest.mock import patch
+        from gpu4pyscf.df import _exchange_metric as em, _sparse_exchange as sx
+
+        bas = np.zeros((1, 8), dtype=np.int32)
+        mol = SimpleNamespace(nao=4096, cart=False, _bas=bas)
+        aux = SimpleNamespace(mol=mol, nao=4600, recontract_bas=bas)
+        args = (aux, -.3, 1., .15, 64.e9, 1234, 64, 16)
+        kernel = SimpleNamespace(exchange_pack_inverse=True, exchange_project=True)
+        with patch.object(sx, '_supported', return_value=True), patch.object(
+                em, '_library', return_value=kernel):
+            plan = em.ExchangeMetric()
+            for error in (em._Unsupported, np.linalg.LinAlgError, MemoryError):
+                plan.panel = object()
+                with patch.object(em.ExchangeMetric, '_prepare', side_effect=error) as attempt:
+                    self.assertIsNone(plan.prepare(*args))
+                    attempt.assert_called_once()
+                self.assertFalse(plan.active)
+                self.assertFalse(vars(plan))
+            with patch.object(em.ExchangeMetric, '_prepare', side_effect=TypeError('unexpected')):
+                with self.assertRaisesRegex(TypeError, 'unexpected'):
+                    plan.prepare(*args)
+
     def test_local_exchange_metric(self):
         """Compare both the packed product and the unrotated gradient map."""
         from pyscf import gto
@@ -2255,6 +2278,93 @@ class DeviceKernels(unittest.TestCase):
             target = np.rint(vals/sc).clip(-32767, 32767)*sc
             np.testing.assert_allclose(out[i, j], target, atol=2e-12)
             np.testing.assert_array_equal(out[j, i], out[i, j])
+
+    def test_restricted_energy_traces(self):
+        from gpu4pyscf.dft._omol25_scf import PotentialEnergy
+
+        kernel = getattr(cp.cuda.cublas._onemkl(), 'rks_assemble', None)
+        if kernel is None:
+            self.skipTest('Requires the PVC energy kernel')
+        n = 73
+        mf = SimpleNamespace(mol=SimpleNamespace(nao=n), scf_summary={},
+                             energy_elec=lambda *args: 'fallback')
+        rng = np.random.default_rng(817)
+        d, j, k, v, core = rng.normal(size=(5, n, n))
+        one = np.sum(core * d.T)
+        coul = .5 * np.sum(j * d.T)
+        exx = -.25 * np.sum(k * d.T)
+        for flags in range(32):
+            plan = PotentialEnergy(mf, kernel)
+            dm, vj, vk, xc, h = [cp.asarray(a, order='F' if flags & (1 << i) else 'C')
+                                for i, a in enumerate((d, j, k, v, core))]
+            # No core matrix on the first call.
+            v0 = plan.assemble(dm, vj, vk, xc.copy(), 1., -.2)
+            self.assertAlmostEqual(v0.ecoul, coul, 10)
+            self.assertAlmostEqual(v0.exx, exx, 10)
+            self.assertEqual(plan.energy(dm, h, v0), 'fallback')
+            vhf = plan.assemble(dm, vj, vk, xc, 1., -.2)
+            np.testing.assert_allclose(vhf.get(), v + (j - .5*k), atol=3.e-14)
+            np.testing.assert_allclose(plan.energy(dm, h, vhf),
+                                       [one + coul + 1. + exx, coul + 1. + exx], atol=1.e-11)
+            self.assertAlmostEqual(mf.scf_summary['e1'], one, 10)
+            self.assertAlmostEqual(mf.scf_summary['exx'], exx, 10)
+            self.assertEqual(mf.scf_summary['enlc'], -.2)
+            self.assertEqual(plan.energy(dm, h, vhf), 'fallback')
+            self.assertIsNone(plan.assemble(dm, vj, vk, dm, 1., -.2))
+            self.assertIsNone(plan.assemble(dm, vj, vk, xc[:, ::2], 1., -.2))
+            vhf = plan.assemble(dm, vj, vk, xc, 1., -.2)
+            self.assertEqual(plan.energy(dm.copy(), h, vhf), 'fallback')
+            vhf = plan.assemble(dm, vj, vk, xc, 1., -.2)
+            self.assertEqual(plan.energy(dm, h.copy(), vhf), 'fallback')
+            vhf = plan.assemble(dm, vj, vk, xc, 1., -.2)
+            self.assertEqual(plan.energy(dm, h, v0), 'fallback')
+
+
+    def test_occupied_panel_projection(self):
+        from gpu4pyscf.df._sparse_exchange import project_occupied
+
+        rng = np.random.default_rng(815)
+        for n, m in ((37, 4), (129, 23), (256, 48)):
+            a = rng.normal(size=(n, m, 64)).astype(np.float32)
+            c = rng.normal(size=(n, m)).astype(np.float32)
+            ref = np.einsum('ikL,il->Lkl', a.astype(float), c.astype(float))
+            work = None
+            for size in (64, 61, 1):
+                out = cp.full((66, m, m), -77., dtype=np.float32)
+                buf = project_occupied(cp.asarray(a), cp.asarray(c), out[1:1+size], work)
+                if work is not None:
+                    self.assertIs(work, buf)
+                work = buf
+                got = out.get()
+                np.testing.assert_allclose(got[1:1+size], ref[:size], rtol=2.e-6, atol=5.e-5)
+                np.testing.assert_array_equal(got[0], -77.)
+                np.testing.assert_array_equal(got[size+1:], -77.)
+
+    def test_four_pair_scales_with_offsets(self):
+        from gpu4pyscf.lib.dpnp_helper import quantize_f64_to_i16_blk
+
+        rng = np.random.default_rng(811)
+        for n in (65, 124, 128, 259):
+            rows = 33
+            values = rng.normal(size=(n-64, rows))
+            values[8:12] = 0.
+            src = cp.asarray(np.pad(values, ((3, 0), (5, 2))))
+            blocks = (n + 63) // 64
+            storage = cp.full(rows*n + 2, -32768, dtype=np.int16)
+            q = storage[1:-1].reshape(rows, n)
+            scales = cp.full((rows, 16*blocks), -2., dtype=np.float32)
+            quantize_f64_to_i16_blk(q, scales, src, 5, rows, 1, blocks-1, 3)
+            a = np.pad(values, ((0, blocks*64 - n), (0, 0)))
+            mx = np.max(np.abs(a.reshape(-1, 4, rows)), axis=1)
+            factor = np.where(mx > 0, mx / 32767., 1.).astype(np.float32)
+            x = values / factor.repeat(4, axis=0)[:len(values)]
+            target = np.copysign(np.floor(np.abs(x) + .5), x).clip(-32767, 32767)
+            np.testing.assert_array_equal(q.get()[:, 64:], target.T)
+            np.testing.assert_array_equal(q.get()[:, :64], -32768)
+            np.testing.assert_array_equal(storage.get()[[0, -1]], -32768)
+            np.testing.assert_array_equal(scales.get()[:, :16], -2.)
+            np.testing.assert_array_equal(scales.get()[:, 16:], factor.T)
+
 
     def test_quantization_panel_boundaries(self):
         from gpu4pyscf.df.df import _pack_auxiliary_block

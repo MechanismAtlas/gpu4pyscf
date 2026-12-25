@@ -249,6 +249,68 @@ class ChargeResponse:
         return fock + .91 * corr.astype(np.float64)
 
 
+class PotentialEnergy:
+    """Assemble the restricted hybrid potential and energy traces together.
+
+    The direct SCF loop holds the core matrix fixed. Use its trace once,
+    only in the energy call following that same potential construction.
+    Keep strong references to the original arguments, including the
+    density before any internal views or tagging.
+    """
+
+    def __init__(self, mf, kernel):
+        self.n = n = mf.mol.nao
+        self.kernel = kernel
+        self.scratch = cp.empty(3*((n*n+2047)//2048) + 3, dtype=np.float64)
+        self.sums = np.empty(3, dtype=np.float64)
+        self.summary = mf.scf_summary
+        self.original = mf.energy_elec
+        self.core = self.pending = None
+
+    def energy(self, dm=None, h1e=None, vhf=None):
+        pending, self.pending = self.pending, None
+        if (pending is not None and self.core is h1e and dm is pending[0]
+                and vhf is pending[1]):
+            e1 = pending[2]
+            coul, exc = vhf.ecoul.real, vhf.exc.real
+            e2 = coul + exc
+            self.summary.update(e1=e1, e2=e2, coul=coul, exc=exc, exx=vhf.exx, enlc=vhf.enlc)
+            return e1 + e2, e2
+        self.core = h1e if isinstance(h1e, cp.ndarray) else None
+        return self.original(dm, h1e, vhf)
+
+    def assemble(self, dm, j, k, xc, exc, enlc):
+        from ctypes import c_void_p
+
+        self.pending = None
+        args = (dm, j, k, xc)
+        if self.core is not None:
+            args += (self.core,)
+        ptr, flags = [], 0
+        for i, a in enumerate(args):
+            if (not isinstance(a, cp.ndarray) or a.shape != (self.n, self.n)
+                    or a.dtype != np.float64
+                    or not (a.flags.c_contiguous or a.flags.f_contiguous)):
+                return None
+            flags |= int(a.flags.f_contiguous) << i
+            ptr.append(int(a.data.ptr))
+        if any(i != 3 and abs(p-ptr[3]) < xc.nbytes for i, p in enumerate(ptr)):
+            return None
+        core = c_void_p(ptr[4]) if self.core is not None else None
+        rc = self.kernel(c_void_p(ptr[3]), c_void_p(ptr[1]), c_void_p(ptr[2]), c_void_p(ptr[0]),
+                         core, c_void_p(self.scratch.data.ptr), c_void_p(self.sums.ctypes.data),
+                         self.n, self.scratch.size, flags)
+        if rc:
+            raise RuntimeError(f'Restricted potential assembly failed ({rc})')
+        coul = .5 * float(self.sums[0])
+        exchange = .5 * float(self.sums[1]) - coul
+        result = tag_array(xc, ecoul=coul, exc=exc+exchange, exx=exchange, enlc=enlc)
+        if core is not None:
+            self.pending = dm, result, float(self.sums[2])
+        return result
+
+
+
 class ClosedShell:
     """Reuse the occupied prefix during a single closed-shell SCF.
 

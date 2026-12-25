@@ -167,14 +167,18 @@ class ExchangeMetric:
             return None
         try:
             coef = self._prepare(lib, aux, omega, lr, sr)
-        except (MemoryError, cp.cuda.memory.OutOfMemoryError, _Unsupported,
-                np.linalg.LinAlgError):
-            # Nothing has been packed into the persistent fit. Fall back
-            # with the original metric and with no altered predictor state.
-            self.__dict__.clear()
-            return None
-        self.active = True
-        return coef
+        except (MemoryError, _Unsupported, np.linalg.LinAlgError):
+            pass
+        except cp.cuda.memory.OutOfMemoryError:
+            # On SYCL this alias is itself a tuple of exception classes.
+            pass
+        else:
+            self.active = True
+            return coef
+        # Nothing has been packed into the persistent fit. Fall back
+        # with the original metric and with no altered predictor state.
+        self.__dict__.clear()
+        return None
 
     def _prepare(self, lib, aux, omega, lr, sr):
         from gpu4pyscf.df.df import (_auxiliary_columns, cholesky, int3c2e_bdiv,

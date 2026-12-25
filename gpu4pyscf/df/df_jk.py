@@ -459,6 +459,11 @@ class _DFHF:
                     else: # omega == 0
                         vj, vk = self.get_jk(mol, dm_eval, hermi)
                         vk *= hyb
+                    energy = getattr(self, '_restricted_energy', None)
+                    if energy is not None and not store_inc:
+                        result = energy.assemble(_dm_in, vj, vk, vxc, exc, enlc)
+                        if result is not None:
+                            return result
                     ecoul = hf._trace_ecoul(vj, dm_eval, dm_last_arr, vhf_last) if use_inc else float(cupy.einsum('ij,ji->', dm_orig, vj).real.get()) * .5
                     vhf = vj - vk * .5
                     if use_inc:
@@ -811,7 +816,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         # A near-converged RKS exchange build already forms B_L C_occ.
         # Contract its small occupied projection before forming the Gram matrix.
         # The gradient consumes it only for *identical* occupied factors.
-        occupied_fit = None
+        occupied_fit = fit_work = None
         if (with_k and getattr(dfobj, '_capture_occupied_fit', False) and
                 multi_gpu.num_devices == 1 and dm_factor_mode == 0 and
                 (_use_split_fp16 or cderi_dt == numpy.float64) and
@@ -993,8 +998,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     # Gradients need the original auxiliary order.
                                     start = offsets[ib]
                                     stop = start + len(cderi_tril)
-                                    contract('ikL,il->Lkl', rhok[:, :, :len(cderi_tril)], fl_c,
-                                             out=occupied_fit[start:stop])
+                                    from gpu4pyscf.df._sparse_exchange import project_occupied
+                                    fit_work = project_occupied(
+                                        rhok, fl_c, occupied_fit[start:stop], fit_work)
                                     occ_start += len(cderi_tril)
                             else:
                                 gemm_u16(0, 1, nocc, n_iL, nao, a1, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)
