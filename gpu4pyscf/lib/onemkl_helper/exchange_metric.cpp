@@ -63,6 +63,7 @@ void pack_inverse(sycl::queue &q, const double *u, double *packed, double *bound
 // C is stored by column with a negative terminator. Lanes visit columns in
 // increasing length and source address order, then scatter the 8-row results
 // into the order used by the Cholesky decomposition. Zero-fill both edges.
+template<bool full>
 void gather(sycl::queue &q, const double *raw, const int *ix, const double *wt,
             const int *perm, int width, int cart, double *packed, double *peak,
             int rows, int n, int pitch) {
@@ -83,7 +84,7 @@ void gather(sycl::queue &q, const double *raw, const int *ix, const double *wt,
                     double t = wt[b*n+c];
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        if (row+j < rows) u[j] += t * raw[size_t(row+j)*cart+a];
+                        if (full || row+j < rows) u[j] += t * raw[size_t(row+j)*cart+a];
                     }
                 }
 #pragma unroll
@@ -412,6 +413,80 @@ extern "C" int exchange_pack_terms(const double *u, double *packed, double *boun
     }
 }
 
+// Same-support auxiliary coordinates. All index tables are private to a
+// single fit and are consumed synchronously before their storage is reused.
+extern "C" int exchange_coordinate_gram(const double *u, const int *pairs, double *g,
+                                         int n, int count, int ucap, int pcap, int gcap) {
+    if (!u || !pairs || !g || !aligned(u) || !aligned(pairs) || !aligned(g) ||
+        n <= 0 || n > max_aux || count <= 0 || count > 16*n || ucap < n*n ||
+        pcap < 2*count || gcap < count || u == g) return 1;
+    try {
+        auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        constexpr int wg = 128;
+        q->parallel_for(sycl::nd_range<1>(size_t(count)*wg, wg),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int t = it.get_group_linear_id(), lane = it.get_local_linear_id();
+                int i = pairs[2*t], j = pairs[2*t+1];
+                if (i < 0 || i >= n || j < 0 || j >= n) {
+                    if (!lane) g[t] = std::numeric_limits<double>::quiet_NaN();
+                    return;
+                }
+                int start = i > j ? i : j;
+                double sum = 0.;
+                for (int k = start/16*16 + lane; k < n; k += wg) {
+                    if (k >= start) sum = sycl::fma(u[i*n+k], u[j*n+k], sum);
+                }
+                sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<double>());
+                if (!lane) g[t] = sum;
+            });
+        q->wait_and_throw();
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Exchange coordinate Gram matrix failed: %s\n", e.what());
+        return 3;
+    }
+}
+
+extern "C" int exchange_coordinate_mix(const double *u, const int *idx, const double *wt,
+                                        double *dst, int n, int width, int ucap, int icap,
+                                        int wcap, int dcap) {
+    if (!u || !idx || !wt || !dst || u == dst || !aligned(u) || !aligned(idx) ||
+        !aligned(wt) || !aligned(dst) || n <= 0 || n > max_aux || width <= 0 ||
+        width > 16 || ucap < n*n || icap < width*n || wcap < width*n || dcap < n*n)
+        return 1;
+    try {
+        auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        constexpr int wg = 128;
+        int blocks = (n+wg-1)/wg;
+        q->parallel_for(sycl::nd_range<1>(size_t(n)*blocks*wg, wg),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int id = it.get_group_linear_id();
+                int i = id/blocks, j = id%blocks*wg + it.get_local_linear_id();
+                if (j >= n) return;
+                double x = 0.;
+                if (j >= i) {
+                    for (int d = 0; d < width; ++d) {
+                        int h = idx[d*n+i];
+                        if (h == -1) break;
+                        if (h < i || h >= n) {
+                            x = std::numeric_limits<double>::quiet_NaN();
+                            break;
+                        }
+                        if (h <= j) x = sycl::fma(wt[d*n+i], u[h*n+j], x);
+                    }
+                }
+                dst[i*n+j] = x;
+            });
+        q->wait_and_throw();
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Exchange coordinate product failed: %s\n", e.what());
+        return 3;
+    }
+}
+
 enum class Screening { individual, aggregate, terms };
 
 static int project(const double *raw, const int *ix, const double *wt,
@@ -426,7 +501,12 @@ static int project(const double *raw, const int *ix, const double *wt,
     try {
         auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
         if (!q || !q->is_in_order()) return 2;
-        gather(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
+        // For a whole number of vectors the outer row check also
+        // covers the last load. Keep that check for the 32-row padding.
+        if (rows % 8 == 0)
+            gather<true>(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
+        else
+            gather<false>(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
         if (mode == Screening::terms) {
             term_peaks(*q, peak, magnitudes, rows, pitch);
             select_terms(*q, bound, magnitudes, masks, rows, n, pitch);

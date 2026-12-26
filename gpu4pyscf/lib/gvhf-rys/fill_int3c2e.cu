@@ -112,8 +112,24 @@ while (1) {
     }
     __syncthreads();
 #ifdef USE_SYCL
-    if (direct && direct_fill::Kernels::handles(li, lj, lk)) {
-        continue;
+    if (direct) {
+        if (direct_fill::Kernels::handles(li, lj, lk)) {
+            // The specialized kernel assigns every entry of this rectangle.
+            continue;
+        }
+        // Only fallback tasks can accumulate Cartesian contributions into
+        // an existing spherical output. Each task owns disjoint pair rows
+        // and auxiliary columns. Initialize them before any accumulation.
+        const int row0 = ao_pair_loc[shl_pair0] - ao_pair_offset;
+        const int rows = ao_pair_loc[shl_pair1] - ao_pair_loc[shl_pair0];
+        const int cols = (ksh1 - ksh0) * c_nf[lk];
+        for (int r = thread_id / 16; r < rows; r += THREADS / 16) {
+            double *dst = out + size_t(row0 + r) * naux + aux_start;
+            for (int c = thread_id % 16; c < cols; c += 16) {
+                dst[c] = 0.;
+            }
+        }
+        __syncthreads();
     }
 #endif
     if (int3c2e_unrolled(out, envs, rys, pool,
@@ -1598,6 +1614,15 @@ void cart2sph_kernel(double *out, double *input, PBCIntEnvVars envs,
 }
 
 extern "C" {
+#ifdef USE_SYCL
+// Use the same predicate for dispatch and for the caller's initialization
+// contract. Older libraries still receive a zero-initialized buffer.
+int fill_int3c2e_overwrites(const RysDesc *rys, int naux, int reorder_aux, int to_sph)
+{
+    return rys->type == RYS_MIXED && to_sph && !reorder_aux && naux >= 1536;
+}
+#endif
+
 int fill_int3c2e(double *out, RysIntEnvVars *envs, const RysDesc *rys, double *pool,
                  int shm_size, int nbatches_shl_pair, int nbatches_ksh,
                  int *shl_pair_offsets, uint32_t *bas_ij_idx,
@@ -1608,7 +1633,7 @@ int fill_int3c2e(double *out, RysIntEnvVars *envs, const RysDesc *rys, double *p
     bool direct = false;
 #ifdef USE_SYCL
     // Extra launches pay off only for substantial auxiliary bases.
-    direct = rys->type == RYS_MIXED && to_sph && !reorder_aux && naux >= 1536;
+    direct = fill_int3c2e_overwrites(rys, naux, reorder_aux, to_sph);
     if (direct) {
         direct_fill::Work w = {out, bas_ij_idx, shl_pair_offsets, ksh_offsets,
                                ao_pair_loc, aux_offset, naux, ao_pair_offset};

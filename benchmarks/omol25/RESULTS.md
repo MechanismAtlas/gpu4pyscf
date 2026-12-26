@@ -10,7 +10,7 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [nineteenth PVC checkpoint](#nineteenth-pvc-checkpoint) for the latest
+See the [twentieth PVC checkpoint](#twentieth-pvc-checkpoint) for the latest
 throughput, verification and timing breakdown.
 
 ## Starting point
@@ -3245,4 +3245,199 @@ The staged source archive had SHA-256
 All 65 implementation and test files matched the checkout, with
 sorted manifest SHA-256
 `3c97286104adb2a90a5e225405e5c125810f7b5d4df2cf9896273faec5641bed`.
+All 14 libraries matched the clean ahead-of-time build.
+
+## Twentieth PVC checkpoint
+
+Cairn486 completed 48 consecutive enzyme evaluations in 119.85 s
+on one Aurora node. That gives **1,441.8 frames per node-hour**.
+All 61 cold and sustained evaluations took 11 SCF cycles. The six-system
+reference is the project's FP64 calculation. The
+[comparison with published labels](COMPATIBILITY.md) remains a separate
+test of dataset compatibility.
+
+| 136-atom QM/MM | Starting build | Nineteenth | Twentieth | Speedup from start |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 30.10 | 29.02 | 5.49× |
+| Twelve cold workers, wall, s | 198.22 | 39.45 | 37.86 | 5.24× |
+| Twelve cold workers, mean evaluation, s | 173.91 | 32.81 | 31.28 | 5.56× |
+| Cold wall rate, frames per node-hour | 217.9 | 1,095.0 | 1,141.0 | 5.24× |
+| Mean evaluation rate, frames per node-hour | 248.4 | 1,316.6 | 1,381.1 | 5.56× |
+| Sustained wall rate, frames per node-hour | — | 1,383.1 | 1,441.8 | — |
+
+The single evaluation used 22.51 s for SCF and 5.68 s and
+0.05 s for the QM and MM gradients. The measured single-process
+wall was 30.24 s. The 12-worker wall includes the original staggered
+launches. Mean evaluation time across the sustained run was
+29.51 s. Each evaluation used the default settings.
+
+The fixed-geometry test passed 72/72. On the 60 changed fields, SCF and
+gradients averaged 18.47 s, with a range of 13.42 to 25.14 s.
+Including setup, the incremental mean was 18.51 s.
+
+### Changes in the twentieth build
+
+* The SYCL integration kernels project the four AO components together
+  for large occupied spaces. Short projections use a separate FP64
+  kernel when the grid and orbital dimensions fit. Large full matrix
+  builds group nine products into four calls, retaining all residual terms.
+  Density accumulation uses fewer barriers and preserves the order of
+  the FP64 reduction. VV10 processes more rows per stripe as the remaining
+  pair count falls, using the same scratch space.
+* The exchange gradient contracts the fitted density in FP64 and writes
+  active AO pairs directly in Rys order. Smaller eligible fits can use the existing single
+  precision path. The large rotated fit uses a wider gather.
+* The integral fill clears only ranges that require accumulation. A
+  CPU worker prepares radial data for the large rotated fit. A checked
+  change of coordinates reduces work in the triangular product. If the
+  transformation is ill-conditioned the original coordinates stay in use.
+* The coarse exchange preconditioner for the rotated fit uses leading
+  products on a suffix covering at most 40% of rows and 2% of the sum of
+  squared scales. This weight is a selection heuristic. Fine-grid
+  prediction uses the standard four-step schedule. Convergence still
+  requires consecutive full builds.
+* The restricted solver checks how far the density has moved since it
+  formed the VV10 potential. When needed it refreshes the potential
+  before accepting convergence. After a refresh, the acceptance check
+  uses a tighter density threshold. This reduced the maximum force
+  error on a triply charged test molecule from 5.495 to 2.404 meV/Å
+  across 12 replays. The functional, basis and grids are unchanged.
+
+The two builds ran once on each of the 12 tiles with order reversed
+on alternate tiles. All 24 instrumented calculations passed. Cairn486
+was faster on 12 tiles. The paired median reduction was
+1.685 s overall, 0.185 s for exchange and 1.117 s for
+semilocal integration. These medians
+describe individual phases and need not sum to the overall reduction.
+
+### Packed throughput on the twentieth build
+
+| Atoms | Workers per tile | Timed / all | Wall, s | Nineteenth per tile-hour | Per tile-hour | Per node-hour | Speedup from start |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 19.153 | 5,579.3 | 5,638.9 | 67,667 | 6.26× |
+| 42 | 4 | 192 / 240 | 35.166 | 1,579.9 | 1,638.0 | 19,655 | 4.08× |
+| 63 | 2 | 96 / 120 | 48.173 | 582.1 | 597.8 | 7,174 | 3.58× |
+| 63 | 3 | 144 / 180 | 74.413 | 573.5 | 580.5 | 6,967 | 3.47× |
+
+All 972 evaluations passed including warmups, with no device memory
+failures. The largest differences from FP64 were
+0.001780 meV/atom and 2.4092 meV/Å. Two workers per tile were faster than three on the 63-atom molecule.
+
+The packed rates omit one warmup per worker. The following estimates
+include worker startup, warmup and shutdown. Timestamps have one-second
+resolution. Only frames after warmup count toward useful throughput.
+Longer jobs can amortize startup over more frames.
+
+| Atoms | Workers per tile | Timed frames | Driver wall, s | Useful frames per node-hour |
+|---|---:|---:|---:|---:|
+| 21 | 6 | 360 | 37 | 35,027 |
+| 42 | 4 | 192 | 53 | 13,042 |
+| 63 | 2 | 96 | 67 | 5,158 |
+| 63 | 3 | 144 | 102 | 5,082 |
+
+### Numerical checks for the twentieth build
+
+The certification scripts passed 10/10 and 12/12. The core SYCL suite
+passed 69 tests. The additional suite passed 143 tests and 60 subtests.
+The table lists maximum absolute differences from FP64.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1677 | — |
+| Iodomethane | 0.057115 | 0.7869 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2433 | — |
+| Zinc complex | 0.017076 | 0.3665 | — |
+| Iron quintet | 0.001793 | 0.0687 | — |
+| Enzyme, one cold evaluation | 0.002883 | 0.9944 | — |
+| Enzyme, twelve cold workers | 0.003802 | 1.0176 | — |
+| Enzyme, sustained | 0.004096 | 1.1385 | 0.2255 |
+| Enzyme, 24 displaced geometries | 0.009092 | 2.4719 | 0.4242 |
+| Native and changed charges | 0.006911 | 3.5337 | 0.4409 |
+| Small systems, 60 evaluations | 0.057115 | 0.8701 | — |
+
+The independent CPU comparison used 20 geometries from the five small
+systems and included auxiliary-basis response.
+
+| Aurora result vs CPU | Passed | Max energy, meV/atom | Max force, meV/Å |
+|---|---:|---:|---:|
+| FP64 | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001772 | 0.42214 |
+| i16 | 20/20 | 0.056665 | 0.85625 |
+| f32 | 20/20 | 0.001984 | 0.82048 |
+
+### Component times for the twentieth build
+
+Mean exclusive seconds per frame from synchronized profiles. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 58 microseconds per frame.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.207 | 0.434 | 1.050 | 7.139 |
+| Coulomb builds and solves | 0.233 | 0.742 | 1.206 | 3.223 |
+| Density-fitting construction | 0.432 | 0.842 | 0.916 | 5.213 |
+| Integral setup | 0.107 | 0.126 | 0.146 | 0.544 |
+| Semilocal potential and grid setup | 0.352 | 0.670 | 1.816 | 5.298 |
+| VV10 potential and gradient | 0.109 | 0.258 | 0.703 | 2.475 |
+| Overlap and orbital solves | 0.184 | 0.290 | 0.494 | 1.426 |
+| SCF updates and initial density | 0.376 | 0.379 | 1.448 | 1.113 |
+| Core Hamiltonian and embedding | 0.035 | 0.051 | 0.076 | 0.249 |
+| Semilocal gradient | 0.002 | 0.002 | 0.002 | 0.004 |
+| Occupied fitting for forces | 0.050 | 0.015 | 0.040 | 0.871 |
+| Rys derivatives including embedding | 0.036 | 0.090 | 0.210 | 1.544 |
+| Other Coulomb and exchange forces | 0.133 | 0.224 | 0.392 | 2.330 |
+| Other gradient and evaluation | 0.406 | 0.487 | 0.449 | 0.107 |
+| Total | 2.663 | 4.611 | 8.947 | 31.536 |
+| Mean cycles | 10.000 | 11.000 | 13.500 | 11.000 |
+
+### Training panel results for the twentieth build
+
+All 446 distinct geometries passed against independent FP64 controls.
+Only 2 met both limits against their published labels. The inputs
+contained geometry, charge and spin only. These are the three
+additional training panels in the [label audit](COMPATIBILITY.md).
+
+| Panel | FP64 passes | Max energy, meV/atom | Max force, meV/Å | Evaluation wall, s | End to end, s |
+|---|---:|---:|---:|---:|---:|
+| First neutral | 144/144 | 0.001571 | 1.6952 | 40.456 | 42.593 |
+| Second neutral | 192/192 | 0.001812 | 1.8850 | 56.502 | 58.642 |
+| Charged | 110/110 | 0.004052 | 2.9887 | 34.478 | 36.639 |
+
+The additional [768-singlet panel](COMPATIBILITY.md#fixed-grid-check-on-768-new-singlets)
+passed 768/768 against FP64. Maximum errors were
+0.009473 meV/atom and 2.4203 meV/Å.
+The previous 17.98 meV/Å outlier measured 1.310 meV/Å.
+This is development evidence because that outlier informed the VV10
+refresh criterion.
+
+The experimental mixed-size pool assigned up to six workers per tile,
+with 192 geometries at each memory limit. It took 210.009 s for
+evaluation and 212.486 s including startup and shutdown. That is
+13,012 verified frames per node-hour on this mix. The run ID was
+`022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1ziar_Observe486` on PBS 9263550.
+The pool and engine fingerprint was
+`091dca633e42974c8455aa893e86bd0ebff7212d03c42e9f19dbb1fb31f0fa40`.
+
+### Reproducing the twentieth build
+
+Each run used one node. PBS 9263456 ran certification and training.
+PBS 9263550 ran the additional timing and stress tests. The prefix for the
+certification was `022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1zef`. The gate,
+single and full-node tests used `a`, `b` and `c`. For the remaining
+benchmarks the prefix was `022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1zfb`. Packing used `d`, `e`,
+`f` and `ga`. Changed fields used `g`, sustained throughput `h`, small
+systems `i`, profiles `j` and `k`, CPU comparisons `l` and displacements
+`m0` and `m1`. The node ran only one GPU benchmark at a time.
+Compilations on reserved CPU cores overlapped parts of the gate,
+full-node, training and timing runs. Training used one worker per tile and prefix
+`022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1zeg`, followed by `0_Cairn486`, `1_Cairn486` or
+`2_Cairn486`. The paired profiles ended in `343zjl9449z3n83htzfcm1zfd0_Pair489`
+and `343zjl9449z3n83htzfcm1zfd1_Pair489`.
+
+The staged source archive had SHA-256
+`801663aebcbe401f1dcda126a223d23586cf29853777f4b0e6a41d7d03ab3d48`.
+All 66 implementation and test files matched the checkout, with
+sorted manifest SHA-256
+`a228f58f43a654d2e12f9942fc02975d8dd11437c997f76d380e58f28f7f4cd3`.
 All 14 libraries matched the clean ahead-of-time build.

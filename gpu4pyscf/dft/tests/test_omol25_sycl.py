@@ -648,6 +648,41 @@ class DeviceKernels(unittest.TestCase):
         self.assertIsNone(_host_ritz(args[0], args[1].T, args[2]))
         self.assertIsNone(_host_ritz(args[0], args[1], args[2][:-1]))
 
+    def test_double_exchange_gradient(self):
+        from gpu4pyscf.df._sparse_exchange import PackedDoubleGradient, _supported
+
+        if not _supported():
+            self.skipTest('The packed gradient requires PVC matrix support')
+        rng = np.random.default_rng(386)
+        for n, occ, k in ((33, 7, 1), (95, 18, 17), (193, 65, 61), (257, 28, 384)):
+            count = min(512, n*n//3)
+            addr = rng.choice(n*n, count, replace=False).astype(np.int64)
+            i, j = np.divmod(addr, n)
+            c = rng.normal(scale=.08, size=(n, occ))
+            a = cp.asarray(addr)
+            coeff = cp.asarray(c, order='F')
+            panel = PackedDoubleGradient.plan(a, coeff, k, 64)
+            self.assertIsNotNone(panel)
+            self.assertLess(panel.work.size, 64*n*n)
+            # The asymmetric operand detects an accidental transpose.
+            d = rng.normal(size=(k, occ, occ))
+            density = cp.asarray(d)
+            buf = cp.full(2 + count*k, 17., dtype=np.float64)
+            out = buf[1:-1].reshape(count, k)
+            with self.assertRaises(ValueError):
+                panel.project(density, .5, out[:-1])
+            panel.project(density, -.31, out)
+            got = buf.get()
+            self.assertEqual(got[0], 17.)
+            self.assertEqual(got[-1], 17.)
+            expected = np.einsum('pi,xip->px', c[i], d @ c[j].T)
+            np.testing.assert_allclose(got[1:-1].reshape(count, k), -.31*expected,
+                                       atol=2.e-13, rtol=2.e-12)
+        self.assertIsNone(PackedDoubleGradient.plan(a, coeff, k, 1))
+        self.assertIsNone(PackedDoubleGradient.plan(a, coeff, k+1, 64))
+        for bad in ([0, 0], [0, -1], [0, n*n]):
+            self.assertIsNone(PackedDoubleGradient.plan(cp.asarray(bad), coeff, k, 64))
+
     def test_packed_exchange_gradient(self):
         from gpu4pyscf.df._sparse_exchange import ExchangeGradient, _supported
 
@@ -973,21 +1008,64 @@ class DeviceKernels(unittest.TestCase):
         """Use a partial orbital tile, packed action and the full matrix."""
         self._check_rks_panels(19, True)
 
-    def _check_rks_panels(self, occ, gradient):
+    def test_rks_short_projection(self):
+        """One or two orbital tiles, including padded rows and grid tails."""
+        for occ, gradient in ((34, False), (36, True), (69, True), (72, False)):
+            with self.subTest(occ=occ, gradient=gradient):
+                self._check_rks_panels(occ, gradient)
+
+    def test_rks_density_tree(self):
+        """Cross both lane-count thresholds with signed weights and a grid tail."""
+        cases = ((80, False, 0), (81, True, 0), (160, True, 20),
+                 (161, False, 20), (287, True, 30))
+        for occ, gradient, clusters in cases:
+            with self.subTest(occ=occ, gradient=gradient, clusters=clusters):
+                self._check_rks_panels(occ, gradient, clusters=clusters)
+
+    def test_rks_interleaved_panels(self):
+        """Interleaved AO values, dense products and six Hessian planes."""
+        for clusters in (20, 30):
+            with self.subTest(clusters=clusters):
+                self._check_rks_panels(101, True, clusters=clusters)
+
+    def test_rks_stacked_panels(self):
+        """Check signed, screened large-basis panels and the scalar tail."""
+        self._check_rks_panels(19, True, clusters=30)
+
+    def _check_rks_panels(self, occ, gradient, clusters=0):
         from pyscf import gto
         from gpu4pyscf.dft import gen_grid
         if numint.num_devices != 1:
             self.skipTest('single tile')
-        mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0', basis='def2-tzvpd', verbose=0)
+        if clusters:
+            # Two distant clusters support disjoint sets of active rows.
+            # The first panel can use wide products. The 125-point tail
+            # needs the ordinary products. Compare both with dense FP64.
+            water = [('O', (0., 0., 0.)), ('H', (1., 0., 0.)), ('H', (0., 1., 0.))]
+            atoms = [(z, (40. * i + x, y, t)) for i in range(clusters) for z, (x, y, t) in water]
+        elif occ > 32:
+            atoms = 'O 0 0 0; H 1 0 0; H 0 1 0; O 3 0 0; H 4 0 0; H 3 1 0'
+        else:
+            atoms = 'O 0 0 0; H 1 0 0; H 0 1 0'
+        mol = gto.M(atom=atoms, basis='def2-tzvpd', verbose=0)
         ni = numint.NumInt()
         rng = np.random.default_rng(945)
-        block = 4096
+        block = 512 if clusters else 4096
+        if not clusters and 32 < occ <= 36:
+            block = 20480 if gradient else 8192
         count = block + 125
         xyz = rng.normal(size=(count, 3))
+        if clusters:
+            xyz[block:] += mol.atom_coord(mol.natm - 3)
         weights = rng.uniform(-.1, .7, count) / count
         ni.build(mol, cp.asarray(xyz))
         opt = ni.gdftopt
         n = opt._sorted_mol.nao
+        if clusters:
+            if clusters == 30:
+                self.assertTrue(1600 < n <= 4096)
+            else:
+                self.assertTrue(1024 <= n <= 1600)
         coeff = rng.normal(size=(n, occ)) / np.sqrt(n)
         from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
         device = cp.asarray(coeff)
@@ -1041,7 +1119,7 @@ class DeviceKernels(unittest.TestCase):
                 out = cp.zeros((n, occ if occupied else n))
                 den, exc = cp.empty(count), cp.empty(count)
                 orbitals = cp.empty((4, occ, block))
-                width = 32 if gradient else occ
+                width = (occ + 15) // 16 * 16 if gradient else occ
                 action = cp.empty((4, width, block)) if occupied else None
                 if occupied:
                     work = (None,) * 5
@@ -1052,10 +1130,16 @@ class DeviceKernels(unittest.TestCase):
                 force = None
                 if gradient:
                     first = action if occupied else cp.empty_like(orbitals)
-                    second = cp.empty((4, n, block))
+                    # A screened projection needs only the largest active
+                    # AO width. Test that exact capacity and a one-word shortage.
+                    active = max(len(row[1]) for row in grid.get_non0ao_idx(opt))
+                    if clusters:
+                        self.assertLess(active, n)
+                    second = cp.empty((4, active, block))
                     result = cp.zeros((n, 3))
                     force = (first, second, result)
-                    for invalid in ((first, second[:3], result), (first, second, first)):
+                    short = second.reshape(-1)[:-1]
+                    for invalid in ((first, short, result), (first, second, first)):
                         self.assertFalse(numint._mgga_panels(
                             opt, grid, block, device, out, den, exc, cp.empty_like(device),
                             orbitals, cp.empty(5 * block), action, work, invalid))
@@ -1078,6 +1162,53 @@ class DeviceKernels(unittest.TestCase):
             self.assertFalse(numint._mgga_panels(
                 opt, grid, block, strided, out, den, exc, cp.empty_like(device),
                 orbitals, cp.empty(5 * block), action, work))
+
+    def test_frozen_nlc_motion(self):
+        from gpu4pyscf.dft.omol25 import _NLCReference
+
+        s = cp.diag(cp.asarray([1., .01, 4., .25]))
+        c = cp.asarray([[1., 0.], [0., 10.], [0., 0.], [0., 0.]])
+        ref = _NLCReference()
+        for tagged in (True, False):
+            src = SimpleNamespace(occ_coeff=c, _closed_shell=2) if tagged else None
+            ref.remember(7, src, 2. * c @ c.T)
+            self.assertFalse(ref.checked)
+            for angle in (0., .08, .1, 1.):
+                # Change the subspace, permute columns and reverse one sign.
+                test = cp.asarray([[0., -np.cos(angle)], [10., 0.],
+                                   [0., .5 * np.sin(angle)], [0., 0.]])
+                expected = 8. * np.sin(angle)**2 >= .25**2
+                dm = 2. * test @ test.T
+                source = SimpleNamespace(occ_coeff=test, _closed_shell=2)
+                self.assertEqual(ref.moved(source, dm, s), expected)
+                self.assertEqual(ref.moved(None, dm, s), expected)
+                self.assertTrue(ref.checked)
+            self.assertTrue(ref.moved(None, dm * np.nan, s))
+
+    def test_rebuilt_nlc_motion(self):
+        from gpu4pyscf.dft.omol25 import _NLCReference
+
+        s = cp.diag(cp.asarray([.25, 4.]))
+        c = cp.asarray([[2.], [0.]])
+        dm = 2. * c @ c.T
+        for tagged in (True, False):
+            original = SimpleNamespace(occ_coeff=c, _closed_shell=1) if tagged else None
+            ref = _NLCReference()
+            for cycle in (1, 8, 15):
+                ref.remember(cycle, original, dm)
+                self.assertEqual(ref.rebuilt, cycle > 1)
+                self.assertFalse(ref.checked)
+                for angle in (0., .009, .012, .07, .12):
+                    q = cp.asarray([[-2. * np.cos(angle)], [.5 * np.sin(angle)]])
+                    source = SimpleNamespace(occ_coeff=q, _closed_shell=1)
+                    density = 2. * q @ q.T
+                    change = 8. * np.sin(angle)**2
+                    for final in (False, True):
+                        limit = .03 if cycle > 1 and final else .25
+                        for obj in (None, source):
+                            self.assertEqual(ref.moved(obj, density, s, final=final),
+                                             change >= limit**2)
+                self.assertTrue(ref.moved(None, density * np.nan, s, final=True))
 
     def test_nlc_assembly(self):
         """All AO pairs and all derivative axes, with and without orbital storage."""
@@ -1731,6 +1862,52 @@ class DeviceKernels(unittest.TestCase):
                 np.testing.assert_array_equal(out[1].get(), 0.)
                 np.testing.assert_allclose(out[2].get(), -.75*n/k**3, rtol=1e-12, atol=0.)
 
+    def test_vv10_stripe_extent(self):
+        """Check both end guards and all three outputs on a ragged suffix."""
+        import ctypes
+        n = 8259
+        rng = np.random.default_rng(84297)
+        xyz = rng.normal(size=(n, 3))
+        xyz[-1] = xyz[1024]
+        rw = rng.uniform(-.02, .02, n)
+        omega = rng.uniform(.2, 6., n)
+        kappa = rng.uniform(.7, 4., n)
+        inputs = list(map(cp.asarray, (xyz, rw, omega, kappa)))
+        outputs = [cp.empty(n, dtype=np.float64) for _ in range(3)]
+        ptr = ctypes.c_void_p
+        stream = ptr(cp.cuda.get_current_stream().ptr)
+        row = numint.libgdft.VXC_vv10_pair_workspace(n)
+        self.assertEqual(row, 24 * (n + 64 * ((n + 1023) // 1024)))
+        reference = None
+        # The first suffix rounds up to eight doubles and the final stripe
+        # crosses a partial 64-point row. Reuse the exact advertised space.
+        for cap in (16, 31):
+            size = cap * row
+            space = cp.empty(size + 256, dtype=np.uint8)
+            space.fill(165)
+            for a in outputs:
+                a.fill(float('nan'))
+            status = numint.libgdft.VXC_vv10_pairs(
+                *(ptr(x.data.ptr) for x in (*outputs, *inputs)), ctypes.c_int(n),
+                ptr(int(space.data.ptr) + 128), ctypes.c_int(cap), stream)
+            self.assertEqual(status, 0)
+            result = np.asarray([a.get() for a in outputs])
+            self.assertTrue(np.isfinite(result).all())
+            self.assertTrue(np.all(space[:128].get() == 165))
+            self.assertTrue(np.all(space[-128:].get() == 165))
+            if reference is None:
+                reference = result
+            else:
+                np.testing.assert_allclose(result, reference, rtol=1.e-11, atol=1.e-14)
+            for i in (0, 63, 64, 959, 960, 1023, 1024, 8191, 8192, n-1):
+                r2 = np.sum((xyz - xyz[i])**2, axis=1)
+                g = omega[i] * r2 + kappa[i]
+                h = omega * r2 + kappa
+                e = rw / (g * h * (g + h))
+                u = e * (1./g + 1./(g + h))
+                direct = 1.5 * np.array([u.sum(), (u * r2).sum(), -e.sum()])
+                np.testing.assert_allclose(result[:, i], direct, rtol=1.e-11, atol=1.e-14)
+
     def test_vv10_weight_guards(self):
         """Recover both directions for signed, zero and extreme target weights."""
         n = 8201
@@ -1810,6 +1987,45 @@ class DeviceKernels(unittest.TestCase):
                 for i in range(len(pairs) - 1):
                     ref = np.hstack([pieces(i, j).get() for j in range(len(bounds) - 1)])
                     np.testing.assert_allclose(full(i).get(), ref, rtol=2e-11, atol=1e-12)
+
+    def test_mixed_rys_overwrites(self):
+        """Poison raw buffers, including nonzero offsets and fallback tasks."""
+        import ctypes
+        from pyscf import gto
+        from gpu4pyscf.df import df, int3c2e_bdiv as bd
+
+        overwrites = bd.libvhf_rys.fill_int3c2e_overwrites
+        rys = bd._get_rys_table(6, -.3, 1., .15)
+        ordinary = bd._get_rys_table(6, 0., 1., 1.)
+        for descriptor, n, reorder, sph, expected in (
+                (rys, 1535, 0, 1, 0), (rys, 1536, 0, 1, 1),
+                (rys, 2048, 1, 1, 0), (rys, 2048, 0, 0, 0),
+                (ordinary, 2048, 0, 1, 0)):
+            self.assertEqual(overwrites(ctypes.byref(descriptor), n, reorder, sph), expected)
+
+        basis = [[l, [1.1, .8], [.31, .3]] for l in (0, 2, 3)]
+        mol = gto.M(atom='H 0 0 0; H .4 .6 -.1', basis={'H': basis}, verbose=0)
+        aux = [[l, [.15 * 1.35**n, 1.]] for l in range(6) for n in range(15)]
+        obj = df.DF(mol, auxbasis={'H': aux})
+        obj.build(build_cderi=False)
+        opts = dict(ao_pair_batch_size=64, reorder_aux=False, omega=-.3,
+                    lr_factor=1., sr_factor=.15)
+        full, _, pairs, offsets = obj.intopt.int3c2e_evaluator(**opts)
+        parts, _, split, bounds = obj.intopt.int3c2e_evaluator(aux_batch_size=512, **opts)
+        np.testing.assert_array_equal(pairs, split)
+        self.assertGreater(len(pairs), 2)
+        self.assertGreaterEqual(offsets[-1], 1536)
+        self.assertLess(max(np.diff(bounds)), 1536)
+        for i, rows in enumerate(np.diff(pairs)):
+            n = int(rows) * int(offsets[-1])
+            buf = cp.empty(n+16, dtype=np.float64)
+            buf[:] = np.nan
+            got = full(i, out=buf[8:-8]).get()
+            self.assertTrue(np.isfinite(got).all())
+            self.assertTrue(np.isnan(buf[:8].get()).all())
+            self.assertTrue(np.isnan(buf[-8:].get()).all())
+            ref = np.hstack([parts(i, j).get() for j in range(len(bounds)-1)])
+            np.testing.assert_allclose(got, ref, rtol=2e-11, atol=1e-12)
 
     def test_exchange_gradient_plan(self):
         """Each admissible shell triple occurs once, including ragged tails."""
@@ -2288,6 +2504,54 @@ class DeviceKernels(unittest.TestCase):
                 with self.assertRaisesRegex(TypeError, 'unexpected'):
                     plan.prepare(*args)
 
+    def test_exchange_coordinates(self):
+        """Both triangular factors change while their product and support stay fixed."""
+        from gpu4pyscf.df import _exchange_metric as em
+
+        rng = np.random.default_rng(51028)
+        lib = em._library()
+        for n in (35, 129, 513):
+            with self.subTest(n=n):
+                weight = rng.normal(size=(3, n))
+                group = rng.permutation(n) // 7
+                index = (3*group + np.arange(3)[:, None]).astype(np.int32)
+                a = np.triu(rng.normal(size=(n, n)) / n**.5) + np.eye(n)
+                u = cp.asarray(a)
+                dest = cp.empty_like(u)
+                bounds = cp.empty(16*n, dtype=np.float64)
+
+                def matrix(w):
+                    dense = np.zeros((int(index.max())+1, n))
+                    dense[index, np.arange(n)] = w
+                    return dense
+
+                changed, new = em._exchange_coordinates(lib, u, dest, bounds, index, weight)
+                self.assertIs(changed, dest)
+                self.assertFalse(np.array_equal(weight, new))
+                np.testing.assert_array_equal(u.get(), a)
+                v = changed.get()
+                self.assertFalse(np.any(np.tril(v, -1)))
+                np.testing.assert_allclose(matrix(weight) @ a, matrix(new) @ v,
+                                           rtol=1.e-12, atol=1.e-12)
+                # Singular local Gram matrix, distinct supports, missing
+                # capability or insufficient scratch all keep the original.
+                singular = cp.zeros_like(u)
+                unique = np.arange(n, dtype=np.int32)[None, :]
+                for api, factor, space, idx, w in (
+                        (lib, singular, bounds, index, weight),
+                        (lib, u, bounds, unique, weight[:1]),
+                        (object(), u, bounds, index, weight),
+                        (lib, u, bounds[:1], index, weight)):
+                    unchanged, old = em._exchange_coordinates(api, factor, dest, space, idx, w)
+                    self.assertIs(unchanged, factor)
+                    self.assertIs(old, w)
+                with self.assertRaisesRegex(ValueError, 'coordinate layout'):
+                    em._exchange_coordinates(lib, u, dest[:, :-1], bounds, index, weight)
+        with self.assertRaisesRegex(RuntimeError, 'Gram matrix'):
+            broken = SimpleNamespace(exchange_coordinate_gram=lambda *args: 3,
+                                     exchange_coordinate_mix=None)
+            em._exchange_coordinates(broken, u, dest, bounds, index, weight)
+
     def test_exchange_term_bounds(self):
         """Check all omitted blocks against independently recomputed FP64 bounds."""
         from gpu4pyscf.df._exchange_metric import _library, _pointer
@@ -2297,7 +2561,7 @@ class DeviceKernels(unittest.TestCase):
         if not _supported() or not hasattr(lib, 'exchange_project_terms'):
             self.skipTest('PVC only')
         rng = np.random.default_rng(1103)
-        for m, n in ((1, 33), (63, 256), (129, 1025)):
+        for m, n in ((1, 33), (63, 256), (129, 1025), (72, 187), (128, 512)):
             with self.subTest(rows=m, auxiliaries=n):
                 nr, nb = (m+31)//32, (n+31)//32
                 pitch = 32*nb + 64
@@ -2347,6 +2611,59 @@ class DeviceKernels(unittest.TestCase):
                 budget = 1.25e-9*np.minimum(4*(np.arange(nb)+1), len(inner))
                 self.assertTrue((omitted <= budget).all())
                 self.assertTrue((abs(result[:m]-x@u) <= np.repeat(budget, 32)[:n]+1.e-11).all())
+
+    def test_exchange_radial_worker(self):
+        """A fresh host worker may compute local bases but may not change them."""
+        import threading
+        from unittest.mock import patch
+        from gpu4pyscf.df import _exchange_metric as em
+
+        main = threading.current_thread()
+        observed = []
+        radial = em._radial_basis
+
+        def track(symbol):
+            observed.append(threading.current_thread())
+            return radial(symbol)
+
+        with patch.object(em, 'pyscf_lib', SimpleNamespace(num_threads=lambda: 2)), \
+                patch.object(em, '_radial_basis', side_effect=track):
+            got = em._radial_blocks(('H', 'C'))
+        self.assertEqual(len(observed), 2)
+        self.assertIs(observed[0], observed[1])
+        self.assertIsNot(observed[0], main)
+        self.assertFalse(observed[0].is_alive())
+        for symbol, (mat, score, shells) in got.items():
+            ref = radial(symbol)
+            np.testing.assert_array_equal(mat.toarray(), ref[0])
+            np.testing.assert_array_equal(score, ref[1])
+            np.testing.assert_array_equal(shells, ref[2])
+
+        def tiny(symbol):
+            observed.append(threading.current_thread())
+            return np.eye(1), np.ones(1), np.zeros(1, dtype=int)
+
+        with patch.object(em, '_radial_basis', side_effect=tiny):
+            with patch.object(em, 'pyscf_lib', SimpleNamespace(num_threads=lambda: 1)):
+                em._radial_blocks(('H',))
+                self.assertIs(observed[-1], main)
+            threads = iter((4, 1))
+            with patch.object(em, 'pyscf_lib', SimpleNamespace(num_threads=lambda: next(threads))):
+                em._radial_blocks(('H',))
+                self.assertIs(observed[-1], main)
+            with patch.object(em, 'pyscf_lib', SimpleNamespace(num_threads=lambda: 2)):
+                with patch.object(em.ThreadPoolExecutor, 'submit', side_effect=RuntimeError):
+                    em._radial_blocks(('H',))
+                    self.assertIs(observed[-1], main)
+                with em.ThreadPoolExecutor(max_workers=1) as outer:
+                    worker = outer.submit(threading.current_thread).result()
+                    outer.submit(em._radial_blocks, ('H',)).result()
+                    self.assertIs(observed[-1], worker)
+        with patch.object(em, 'pyscf_lib', SimpleNamespace(num_threads=lambda: 2)), \
+                patch.object(em, '_radial_basis', side_effect=RuntimeError('failed')) as fail:
+            with self.assertRaisesRegex(RuntimeError, 'failed'):
+                em._radial_blocks(('H',))
+            fail.assert_called_once_with('H')
 
     def test_local_exchange_metric(self):
         """Compare both the packed product and the unrotated gradient map."""
@@ -3215,6 +3532,22 @@ class DeviceKernels(unittest.TestCase):
         x.direct = False
         df._cderi = [df._cderi[0][:8*block]]
         self.assertIsNone(x.coarse_rows(df))
+
+    def test_exchange_preconditioner_tail(self):
+        from gpu4pyscf.df._sparse_exchange import _leading_only_start
+        cut = _leading_only_start
+        self.assertEqual(cut(np.zeros(129), 64), 129)
+        self.assertEqual(cut(np.full(512, np.nan), 64), 512)
+        self.assertEqual(cut(np.ones(512), 64), 512)
+        self.assertEqual(cut(np.r_[1., np.zeros(510)], 64), 320)
+        self.assertEqual(cut(np.r_[np.ones(380), np.zeros(132)], 64), 384)
+        for n in (255, 512, 1027, 4097):
+            for alpha in (0., .5, 1., 1.5, 3.):
+                w = np.arange(1., n + 1)**(-alpha)
+                k = cut(w, 64)
+                self.assertTrue(k == n or k % 64 == 0)
+                self.assertGreaterEqual(5 * k, 3 * n)
+                self.assertLessEqual(w[k:].sum(), .02 * w.sum())
 
     def test_exchange_prediction(self):
         from gpu4pyscf.df._sparse_exchange import ExchangePrediction, _supported

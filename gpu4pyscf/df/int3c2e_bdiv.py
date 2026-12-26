@@ -310,6 +310,7 @@ class Int3c2eOpt:
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers * POOL_SIZE + 1)
         kern = libvhf_rys.fill_int3c2e
+        overwrites = getattr(libvhf_rys, 'fill_int3c2e_overwrites', None)
         int3c2e_envs = self.int3c2e_envs
         rys = _get_rys_table(lmax + laux // 2 + 1, omega, lr_factor, sr_factor)
 
@@ -326,7 +327,9 @@ class Int3c2eOpt:
             aux_ao_offset = aux_loc[ksh0]
             naux = aux_loc[ksh1] - aux_ao_offset
             out = ndarray((nao_pair, naux), buffer=out)
-            if not cart:
+            if not cart and not (overwrites is not None and overwrites(
+                    ctypes.byref(rys), ctypes.c_int(naux), ctypes.c_int(reorder_aux),
+                    ctypes.c_int(1))):
                 out[:] = 0.
             if out.size == 0:
                 return out

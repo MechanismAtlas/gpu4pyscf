@@ -8,10 +8,13 @@ metric itself is dense. The PVC kernel bounds *products* of blocks before
 skipping them. All linear algebra before the usual int16 pack is FP64.
 """
 import ctypes
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import cupy as cp
 import numpy as np
-from pyscf import gto
+from pyscf import gto, lib as pyscf_lib
 from scipy import linalg, sparse
 
 from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
@@ -84,20 +87,52 @@ def _radial_basis(symbol):
     return transform, score, shells
 
 
+def _radial_blocks(symbols):
+    """Evaluate host integrals away from the SYCL submission thread.
+
+    Only element names cross into the worker. It creates its own PySCF
+    objects, never touches a device queue and exits before we return.
+    Respect the caller's OpenMP team size, including thread-local changes.
+    """
+    def build():
+        blocks = {}
+        for symbol in symbols:
+            block, values, shells = _radial_basis(symbol)
+            blocks[symbol] = sparse.csc_matrix(block), values, shells
+        return blocks
+
+    if threading.current_thread() is not threading.main_thread() or sys.is_finalizing():
+        return build()
+    threads = pyscf_lib.num_threads()
+    if threads <= 1:
+        return build()
+
+    def isolated():
+        return build() if pyscf_lib.num_threads() == threads else None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            job = pool.submit(isolated)
+        except (RuntimeError, OSError):
+            # Thread creation unavailable. Never retry a numerical failure.
+            result = None
+        else:
+            result = job.result()
+    return build() if result is None else result
+
+
 def _rotation(aux):
     """Group local directions by strength, then by spatial proximity."""
-    basis = {}
     matrices = []
     slices = aux.aoslice_by_atom()
+    symbols = tuple(aux.atom_symbol(i) for i in range(len(slices)))
+    unique = tuple(dict.fromkeys(symbols))
+    if any(not 0 < gto.charge(s) <= 18 for s in unique):
+        raise _Unsupported('Unsupported atomic basis')
+    basis = _radial_blocks(unique)
     score = np.empty(aux.nao)
     for atom, (a, b, i, j) in enumerate(slices):
-        symbol = aux.atom_symbol(atom)
-        if not 0 < gto.charge(symbol) <= 18:
-            raise _Unsupported('Unsupported atomic basis')
-        if symbol not in basis:
-            block, values, shells = _radial_basis(symbol)
-            basis[symbol] = sparse.csc_matrix(block), values, shells
-        block, values, shells = basis[symbol]
+        block, values, shells = basis[symbols[atom]]
         if j-i != block.shape[0] or not np.array_equal(aux._bas[a:b, gto.ANG_OF], shells):
             raise _Unsupported('Auxiliary basis layout mismatch')
         matrices.append(block)
@@ -142,6 +177,124 @@ def _pointer(a):
 
 def _library():
     return cp.cuda.cublas._onemkl()
+
+
+def _support_groups(index):
+    """Group equal Cartesian source lists, in triangular factor order."""
+    n = index.shape[1]
+    order = np.lexsort((np.arange(n),) + tuple(index[::-1]))
+    a = index[:, order]
+    edges = np.r_[0, 1 + np.flatnonzero(np.any(a[:, 1:] != a[:, :-1], axis=0)), n]
+    sizes = np.diff(edges)
+    groups = []
+    pairs = []
+    for d in np.unique(sizes):
+        if not 2 <= d <= 16:
+            continue
+        starts = edges[:-1][sizes == d]
+        cols = order[starts[:, None] + np.arange(d)]
+        i, j = np.tril_indices(d)
+        # Reverse both axes to obtain an upper factor from a lower Cholesky.
+        rev = cols[:, ::-1]
+        pairs.append(np.stack((rev[:, i], rev[:, j]), axis=-1).reshape(-1, 2))
+        groups.append((cols, i, j))
+    if not groups:
+        return None, None
+    return groups, np.ascontiguousarray(np.vstack(pairs), dtype=np.int32)
+
+
+def _coordinate_maps(groups, products, weight):
+    """Use blocks B such that B B.T equals the corresponding block of U U.T.
+
+    (C B)(B^-1 U) = C U. B and B^-1 U remain upper triangular. Each
+    column of C B uses only the original Cartesian sources.
+    Only the intermediate coordinates change. No singular values are cut.
+    """
+    n = weight.shape[1]
+    width = max(c.shape[1] for c, _, _ in groups)
+    idx = np.full((width, n), -1, dtype=np.int32)
+    idx[0] = np.arange(n)
+    wt = np.zeros((width, n))
+    wt[0] = 1.
+    new = weight.copy()
+    off = 0
+    for cols, i, j in groups:
+        count, d = cols.shape
+        end = off + count * len(i)
+        gram = np.empty((count, d, d))
+        gram[:, i, j] = gram[:, j, i] = products[off:end].reshape(count, -1)
+        off = end
+        if not np.isfinite(gram).all():
+            raise _Unsupported('Invalid coordinate Gram matrix')
+        lower = np.linalg.cholesky(gram)
+        residual = lower @ lower.transpose(0, 2, 1) - gram
+        if not np.max(abs(residual)) <= 5.e-13:
+            raise _Unsupported('Inaccurate coordinate factorization')
+        upper = lower[:, ::-1, ::-1]
+        diag = upper.diagonal(axis1=1, axis2=2)
+        if not np.min(diag) >= 1.e-8:
+            raise _Unsupported('Small coordinate pivot')
+        # Invert the unit upper triangular part, balancing by powers of two.
+        b = upper / diag[:, None, :]
+        w = np.broadcast_to(np.eye(d), b.shape).copy()
+        for r in range(d-2, -1, -1):
+            w[:, r:r+1, r+1:] = -(b[:, r:r+1, r+1:] @ w[:, r+1:, r+1:])
+        scale = np.exp2(np.rint(np.log2(diag)))
+        b *= scale[:, None, :]
+        w /= scale[:, :, None]
+        cond = np.max(abs(b).sum(axis=2), axis=1) * np.max(abs(w).sum(axis=2), axis=1)
+        if not (np.max(cond) <= 1.e6 and np.max(abs(b @ w - np.eye(d))) <= 5.e-12):
+            raise _Unsupported('Ill-conditioned coordinate change')
+        original = weight[:, cols].transpose(1, 0, 2)
+        transformed = original @ b
+        err = np.max(abs(transformed @ w - original), axis=(1, 2))
+        if not np.all(err <= 5.e-12 * np.max(abs(original), axis=(1, 2))):
+            raise _Unsupported('Inaccurate Cartesian coordinate change')
+        new[:, cols] = transformed.transpose(1, 0, 2)
+        for r in range(d):
+            idx[:d-r, cols[:, r]] = cols[:, r:].T
+            wt[:d-r, cols[:, r]] = w[:, r, r:].T
+    return new, idx, wt
+
+
+def _exchange_coordinates(lib, u, scratch, bounds, index, weight):
+    """Reduce conservative inner-product bounds using same-support blocks."""
+    n = u.shape[0]
+    if (not 0 < n <= 7168 or u.shape != (n, n) or scratch.shape != u.shape or
+            any(a.dtype != np.float64 or not a.flags.c_contiguous for a in (u, scratch, bounds)) or
+            index.ndim != 2 or index.shape != weight.shape or index.shape[1] != n or
+            index.dtype != np.int32 or weight.dtype != np.float64):
+        raise ValueError('Invalid exchange coordinate layout')
+    if not (hasattr(lib, 'exchange_coordinate_gram') and hasattr(lib, 'exchange_coordinate_mix')):
+        return u, weight
+    try:
+        groups, pairs = _support_groups(index)
+        if not groups or len(pairs) > bounds.size:
+            return u, weight
+        ids = cp.asarray(pairs)
+        products = bounds.reshape(-1)[:len(pairs)]
+        rc = lib.exchange_coordinate_gram(
+            _pointer(u), _pointer(ids), _pointer(products), n, len(pairs),
+            u.size, ids.size, products.size)
+        if rc == 3:
+            raise RuntimeError('Exchange coordinate Gram matrix failed')
+        if rc:
+            return u, weight
+        new, idx, wt = _coordinate_maps(groups, products.get(), weight)
+        idx, wt = cp.asarray(idx), cp.asarray(wt)
+        rc = lib.exchange_coordinate_mix(
+            _pointer(u), _pointer(idx), _pointer(wt), _pointer(scratch), n, len(idx),
+            u.size, idx.size, wt.size, scratch.size)
+        if rc == 3:
+            raise RuntimeError('Exchange coordinate product failed')
+        if not rc:
+            return scratch, new
+    except (MemoryError, _Unsupported, np.linalg.LinAlgError):
+        pass
+    except cp.cuda.memory.OutOfMemoryError:
+        pass
+    # The upper factor and Cartesian coefficients are still untouched.
+    return u, weight
 
 
 class ExchangeMetric:
@@ -263,10 +416,14 @@ class ExchangeMetric:
             self.kernel = getattr(lib, 'exchange_project_bounded', lib.exchange_project)
             planes = peaks = 1
         self.bounds = cp.empty((planes, nb, nk), dtype=np.float64)
+        index, weight = _columns(cart @ (rotation @ sparse.diags(weights)))
+        if self.term_bounds:
+            # The gradient map is complete. Reuse its unscaled inverse
+            # and the not-yet-filled bound array instead of new matrices.
+            scaled, weight = _exchange_coordinates(lib, scaled, u, self.bounds, index, weight)
         rc = pack(_pointer(scaled), _pointer(self.inverse), _pointer(self.bounds), n, pitch)
         if rc:
             raise _Unsupported('Cannot pack the metric on this queue')
-        index, weight = _columns(cart @ (rotation @ sparse.diags(weights)))
         order = np.lexsort((index[0], (index >= 0).sum(axis=0)))
         self.perm = cp.asarray(order.astype(np.int32))
         self.index = cp.asarray(np.ascontiguousarray(index[:, order]))

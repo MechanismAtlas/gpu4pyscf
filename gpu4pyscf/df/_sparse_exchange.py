@@ -49,8 +49,21 @@ def _row_weights(scales):
 
 def _rank_rows(scales):
     """Rank complete auxiliary functions by the squared quantization scales."""
-    weight = _row_weights(scales)
-    return np.argsort(-weight.get(), kind='stable')
+    return np.argsort(-_row_weights(scales).get(), kind='stable')
+
+
+def _leading_only_start(ranked, block):
+    """Bound the low-weight suffix of a coarse exchange preconditioner."""
+    # A proxy for the size of the integrals, not an error bound on K.
+    # Keep both residuals for at least 60% of rows and 98% of the
+    # weight. Round the first eligible row up to an auxiliary boundary.
+    suffix = np.cumsum(ranked[::-1], dtype=np.float64)
+    if not (len(suffix) and np.isfinite(suffix[-1]) and suffix[-1] > 0):
+        return len(ranked)
+    n = len(ranked)
+    low = np.searchsorted(suffix, .02 * suffix[-1], side='right')
+    first = n - min(int(low), (2 * n) // 5)
+    return min(n, ((first + block - 1) // block) * block)
 
 
 def project_occupied(panel, coeff, out, work):
@@ -182,9 +195,13 @@ class ExchangePrediction:
                 or available < 64 * nao**2 + 1.e9
                 or not hasattr(libdpnp_helper, 'spk_decode_selected')):
             return None
-        indices = _rank_rows(df._cderi_scales[0])
-        self.source = q
         self.rotated = getattr(df, '_rotated_metric', False)
+        weights = _row_weights(df._cderi_scales[0]).get()
+        indices = np.argsort(-weights, kind='stable')
+        self.source = q
+        self.leading_only = len(q)
+        if self.rotated and step == 0 and nao >= 3072:
+            self.leading_only = _leading_only_start(weights[indices], block)
         self.cuts = tuple(block * max(1, round(f * len(q) / block)) for f in (.15, .25))
         self.cut = self.cuts[0]
         self.prefixes = {}
@@ -537,6 +554,64 @@ def _gradient_rows_numpy(addr, nao):
     if np.count_nonzero(slots >= 0) != len(addr):
         return None
     return np.column_stack((jobs % blocks * 32, jobs // blocks)), slots
+
+
+class PackedDoubleGradient:
+    """Form the selected Rys pairs from a whole auxiliary panel in FP64."""
+
+    @classmethod
+    def plan(cls, addr, coeff, batch_size, block_size):
+        n, occ = map(int, coeff.shape)
+        batch = int(batch_size)
+        if (not 0 < occ < n <= 2048 or occ > 192 or not 0 < batch <= 384
+                or coeff.dtype != np.float64 or not 0 < len(addr) <= n*n
+                or not _supported()):
+            return None
+        kernel = getattr(_index_library(), 'exchange_gradient_fp64', None)
+        if kernel is None:
+            return None
+        # Include a contiguous copy of the coefficients and 34 int32
+        # entries per job. Even this upper bound must fit inside just
+        # the old dense AO tensor. Two other work arrays disappear.
+        capacity = _align(n, 32)*occ + (n + occ)*occ*_align(batch, 32)
+        jobs = min(len(addr), n*((n+31)//32))
+        if capacity + n*occ + 17*jobs > int(block_size)*n*n:
+            return None
+        host = cp.asnumpy(addr)
+        if not _host_indices(host, n, 2048, host.dtype == np.int64):
+            return None
+        if host.min() < 0 or host.max() >= n*n:
+            return None
+        mapping = _gradient_rows(host, n)
+        if mapping is None:
+            return None
+        obj = cls()
+        obj.batch = batch
+        obj.count = len(addr)
+        obj.kernel = kernel
+        try:
+            obj.work = cp.empty(capacity, dtype=np.float64)
+            if obj.work.data.ptr % 64:
+                return None
+            obj.coeff = cp.ascontiguousarray(coeff)
+            obj.pairs, obj.slots = (cp.asarray(x, order='C') for x in mapping)
+        except cp.cuda.memory.OutOfMemoryError:
+            return None
+        return obj
+
+    def project(self, density, alpha, out):
+        n, occ = self.coeff.shape
+        k = len(density)
+        if (not 0 < k <= self.batch or density.shape != (k, occ, occ)
+                or out.shape != (self.count, k) or out.dtype != np.float64
+                or density.dtype != np.float64 or not out.flags.c_contiguous
+                or not density.flags.c_contiguous):
+            raise ValueError('Invalid FP64 exchange gradient panel')
+        err = self.kernel(_ptr(self.coeff), _ptr(density), _ptr(self.pairs), _ptr(self.slots),
+                          _ptr(self.work), _ptr(out), int(n), int(occ), k, len(self.pairs),
+                          int(self.work.size), ctypes.c_double(alpha))
+        if err:
+            raise RuntimeError(f'SYCL FP64 exchange gradient failed ({err})')
 
 
 class ExchangeGradient:

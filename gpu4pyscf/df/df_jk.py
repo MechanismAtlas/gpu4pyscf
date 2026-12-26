@@ -927,7 +927,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         else:
             prediction = getattr(dfobj, '_exchange_prediction', None)
             # Use only the leading products in the first coarse-grid K.
-            # Predictions and gradient intermediates need both residuals.
+            # A preconditioner can also use leading products for a
+            # low-weight suffix. Gradient intermediates need both residuals.
             coarse = (prediction is None and occupied_fit is None
                       and getattr(dfobj, '_coarse_exchange', False)
                       and sparse.supports_coarse())
@@ -949,7 +950,16 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 if panel_rows is not None:
                     offsets = None
             blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, panel_rows, offsets=offsets)
+        # On the coarse reference only, the small trailing Gram
+        # matrices need one product instead of the full split expansion.
+        # All convergence-eligible iterations use both residuals.
+        tail = None
+        if (selected is not None and prediction.state['fine_steps'] == 0
+                and _use_split_fp16 and with_k and center is None
+                and sparse.supports_coarse()):
+            tail = prediction.leading_only
         for ib, (cderi, cderi_tril) in enumerate(blocks):
+            leading = coarse or (tail is not None and ib * blksize >= tail)
             if selected is not None and ib * blksize == prediction.cut:
                 prediction.capture(vk, vk_cross, _used_syrk)
             if with_j:
@@ -989,10 +999,10 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     center.project(ib, r_hi, r_lo, a1,
                                                    out=rhok if occupied_fit is not None else None)
                                 elif scale is None:
-                                    sparse.contract(rhok, a1, coarse=coarse)
+                                    sparse.contract(rhok, a1, coarse=leading)
                                 else:
                                     sparse.contract_split(
-                                        r_hi, None if coarse else r_lo, a1, scale,
+                                        r_hi, None if leading else r_lo, a1, scale,
                                         out=rhok if occupied_fit is not None else None)
                                 if occupied_fit is not None:
                                     # Gradients need the original auxiliary order.
@@ -1054,7 +1064,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     _used_syrk = True
                                 else:
                                     gemm_u16(1, 0, nao, nao, step, a2, src, k_dim, src, k_dim, 1.0, vk_p, nao)
-                            if not coarse:
+                            if not leading:
                                 gemm_u16(1, 0, nao, nao, k_dim, a2 * inv_lo, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
                     rhok = None
                     continue

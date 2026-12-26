@@ -855,20 +855,30 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         # coefficients and pair map, in addition to the compressed buffer.
         padded = (nocc + 15) // 16 * 16
         sparse_bytes = 64 * (12 * nao * padded + 8 * padded**2) + 4 * nao**2
-        if (_use_kgrad_sbf16 and hermi == 1 and n_devs == 1 and nao >= 2048
+        if (_use_kgrad_sbf16 and hermi == 1 and n_devs == 1 and nao >= 768
                 and (blksize >= 64 or (blksize >= 16 and sparse_bytes < mem_avail * .20))
                 and getattr(dfobj_cache, '_fixed_geometry', False)):
             from gpu4pyscf.df._sparse_exchange import ExchangeGradient
             sparse = ExchangeGradient.plan(pair_addresses, dm_factor_r)
         if sparse is not None:
             blksize = 64
+        elif (can_reuse_cderi and shared and not _use_kgrad_f32 and j_factor == 0
+              and dm_factor_l is dm_factor_r and dm_oo.flags.c_contiguous
+              and dm_oo.dtype == np.float64):
+            # Keep the FP64 contraction on occupied indices. Its output
+            # is a complete auxiliary batch in the existing Rys ordering.
+            from gpu4pyscf.df._sparse_exchange import PackedDoubleGradient
+            sparse = PackedDoubleGradient.plan(pair_addresses, dm_factor_r, batch_size, blksize)
+            if sparse is not None:
+                blksize = batch_size
+        if sparse is not None:
             buf1 = buf2 = None
         else:
             buf1 = cp.empty((blksize, nao, nao), dtype=_kgrad_dt)
             # Non-Hermitian densities reuse this buffer for an AO-sized transpose.
             buf2 = cp.empty((blksize, nocc if hermi == 1 else nao, nao), dtype=_kgrad_dt)
         direct = (sparse is not None and dm_factor_l is dm_factor_r
-                  and sparse.prepare_projection())
+                  and (not _use_kgrad_f32 or sparse.prepare_projection()))
         if not direct:
             buf3 = cp.empty((blksize, nocc, nao), dtype=_kgrad_dt)
         if _use_kgrad_f32:
@@ -900,7 +910,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                     _split_tf32_k(dfr_k, dfr_hi, dfr_lo)
                 dmoo_hi_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)
                 dmoo_lo_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)
-        elif not direct:
+        elif not _use_kgrad_f32:
             dfl_k = dm_factor_l
             dfr_k = dm_factor_r
             dm_oo_rij = dm_oo if (dm_factor_l is dm_factor_r) else cp.ascontiguousarray(dm_oo.transpose(0, 2, 1))

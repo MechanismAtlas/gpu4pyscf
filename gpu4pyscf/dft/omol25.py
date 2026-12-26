@@ -80,6 +80,51 @@ class _SpinStall(Exception):
     """Leave the current DIIS subspace without declaring SCF convergence."""
 
 
+class _NLCReference:
+    """Monitor the closed-shell density used to build a frozen VV10 matrix."""
+
+    def __init__(self):
+        self.cycle = -1
+        self.rebuilt = False
+        self.occupied = self.dm = None
+        self.checked = False
+
+    def remember(self, cycle, source, dm):
+        self.rebuilt = self.cycle >= 0
+        self.cycle = cycle
+        self.checked = False
+        self.occupied = self.dm = None
+        occupied = getattr(source, 'occ_coeff', None)
+        if occupied is not None and getattr(source, '_closed_shell', 0) == occupied.shape[1]:
+            self.occupied = occupied.copy()
+        else:
+            self.dm = cp.asarray(dm).copy()
+
+    def moved(self, source, dm, s, final=False):
+        # For two closed-shell projectors, tr[((D-D0) S)^2] equals
+        # 8 (nocc - ||C0.T S C||_F^2). This removes sensitivity to AO
+        # conditioning, orbital signs and rotations within either subspace.
+        if self.occupied is not None:
+            occupied = getattr(source, 'occ_coeff', None)
+            c = self.occupied
+            if (occupied is not None and occupied.shape == c.shape
+                    and getattr(source, '_closed_shell', 0) == c.shape[1]):
+                cross = c.T @ (s @ occupied)
+                change = 8. * (c.shape[1] - float(cp.sum(cross * cross)))
+            else:
+                ds = (dm - 2. * (c @ c.T)) @ s
+                change = float(cp.sum(ds * ds.T))
+        else:
+            ds = (dm - self.dm) @ s
+            change = float(cp.sum(ds * ds.T))
+        self.checked = True
+        # After a large rotation the first replacement may itself be
+        # stale by convergence. Use the tighter charge-response threshold
+        # at acceptance on that path, keeping the looser early trigger.
+        limit = .03 if final and self.rebuilt else .25
+        return not -1.e-6 <= change < limit**2
+
+
 def _close_contact(mol):
     """Identify near-coincident nuclei whose forces amplify roundoff."""
     xyz = mol.atom_coords()
@@ -539,10 +584,6 @@ def evaluate_omol25(
                     models = [obj._exchange_response for obj in mf.with_df._rsh_df.values()
                               if getattr(obj, '_exchange_response', None) is not None]
                     st['fit_response'] = models[0] if len(models) == 1 else None
-                    if st['fit_response'] is not None:
-                        # Use the full fine grid one step earlier to remove
-                        # the grid predictor before the smaller residuals.
-                        correction.last = 3
                 model = st['fit_response']
                 if model is not None:
                     try:
@@ -648,6 +689,10 @@ def evaluate_omol25(
 
     _set_fast_flags(use_coarse)
 
+    watch_nlc = (compact and do_nlc and use_coarse and level_shift is None
+                 and cderi_dtype == 'auto' and not grid_response and _workspace is None)
+    nlc_ref = _NLCReference() if watch_nlc else None
+
     def _activate_fine(dm_cur):
         st['fine'] = True
         mf.grids = grids_fine
@@ -659,6 +704,8 @@ def evaluate_omol25(
             mf.with_df._inc_j_cache = None
         if do_nlc:
             st['cached_nlc'] = orig_nlc(mol, mf.nlcgrids, mf.xc, dm_cur)
+            if watch_nlc:
+                nlc_ref.remember(st['cyc'], st['shell_input'], dm_cur)
         if live_diis[0] is not None:
             d = live_diis[0]
             d._device = None
@@ -679,6 +726,8 @@ def evaluate_omol25(
                 return 0.0, 0.0, cp.zeros_like(dm_arg)
             if st['cached_nlc'] is None:
                 st['cached_nlc'] = orig_nlc(*args, **kwargs)
+                if watch_nlc:
+                    nlc_ref.remember(st['cyc'], st['shell_input'], args[3])
                 if screen_charge and st['refreshed']:
                     st['nlc_density'] = cp.asarray(args[3]).copy()
                     st['nlc_cycle'] = st['cyc']
@@ -1025,6 +1074,18 @@ def evaluate_omol25(
                         return False
             accepted = (abs(env['e_tot'] - env['last_hf_e']) < eff_conv_tol and
                         env['norm_gorb'] < eff_conv_tol_grad)
+            if watch_nlc:
+                # A small orbital residual can describe convergence on a
+                # stale VV10 surface after a large orbital rotation. Check
+                # once near convergence and again at acceptance. Require
+                # two energies on the new surface following any refresh.
+                if st['cyc'] <= nlc_ref.cycle or st['cached_nlc'] is None:
+                    return False
+                if accepted or (not nlc_ref.checked and env['norm_gorb'] < .004):
+                    if nlc_ref.moved(st['shell_input'], env['dm'], env['s1e'],
+                                     final=accepted):
+                        st['cached_nlc'] = None
+                        return False
             if accepted and (large or compact or precise) and compute_forces:
                 from gpu4pyscf.dft._omol25_scf import projected_pulay
                 st['pulay'] = projected_pulay(env['fock'], env['mo_coeff'], env['mo_occ'])

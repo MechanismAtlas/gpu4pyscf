@@ -87,30 +87,38 @@ static inline void check_bounds(sycl::queue &q, Grid grid, void *work) {
     });
 }
 
-// The caller bounds d between 1e-250 and 1e250. Form the reciprocal
-// on [1, 2), rescale by an exact power of two and recover FP64 with
-// two Newton corrections. The residual FMAs keep the low bits of 1 - d*x.
+// Scale the reciprocal estimate on [1, 2) by an exact power of two.
+// The unweighted path retains the original pair of Newton corrections.
+static inline double weighted_seed(double d) {
+    // PVC puts the high word of a double in element 1. The native
+    // reciprocal of a normalized input is a positive normal float.
+    // Combine the two exponents and retain its high 20 fraction bits.
+    // 2 * binary64_bias - binary32_bias = 1919.
+    auto hi = sycl::bit_cast<sycl::uint2>(d)[1];
+    float m = sycl::bit_cast<float>(((hi & 0xfffffu) << 3) | 0x3f800000u);
+    auto bits = sycl::bit_cast<std::uint32_t>(sycl::native::recip(m));
+    auto top = 0x77f00000u - (hi & 0x7ff00000u) + (bits >> 3);
+    return sycl::bit_cast<double>(sycl::uint2(0u, top));
+}
+
 template <bool weighted>
 static inline double reciprocal(double d) {
-    double x;
     if constexpr (weighted) {
-        // PVC stores the high word of a double in element 1. The upper
-        // 20 fraction bits seed the two Newton steps without a 64-bit shift.
-        auto words = sycl::bit_cast<sycl::uint2>(d);
-        std::uint32_t hi = words[1];
-        auto top = 0x7fe00000u - (hi & 0x7ff00000u);
-        float m = sycl::bit_cast<float>(((hi & 0xfffffu) << 3) | 0x3f800000u);
-        x = sycl::native::recip(m) * sycl::bit_cast<double>(sycl::uint2(0u, top));
+        // For a = 1 - d*x the updated relative residual is a^3
+        // before rounding. PVC seed residuals are below 2^-19.
+        double x = weighted_seed(d);
+        double a = sycl::fma(-d, x, 1.);
+        return sycl::fma(x, sycl::fma(a, a, a), x);
     } else {
         using U = std::uint64_t;
         U u = sycl::bit_cast<U>(d);
         U exponent = (U(2046) << 52) - (u & (U(2047) << 52));
         auto bits = static_cast<std::uint32_t>(u >> 29);
         float m = sycl::bit_cast<float>((bits & 0x7fffffu) | 0x3f800000u);
-        x = sycl::native::recip(m) * sycl::bit_cast<double>(exponent);
+        double x = sycl::native::recip(m) * sycl::bit_cast<double>(exponent);
+        x = sycl::fma(x, sycl::fma(-d, x, 1.), x);
+        return sycl::fma(x, sycl::fma(-d, x, 1.), x);
     }
-    x = sycl::fma(x, sycl::fma(-d, x, 1.), x);
-    return sycl::fma(x, sycl::fma(-d, x, 1.), x);
 }
 
 // The denominator is g_i g_j (g_i + g_j). Factor the product of
@@ -199,7 +207,9 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                      int stripe, double *shift = nullptr) {
     int n = grid.n;
     int nr = (n + rows - 1) / rows, nc = (n + columns - 1) / columns;
-    SumType *by_col = work, *by_row = work + size_t(stripe) * n;
+    const size_t capacity = size_t(stripe) * (size_t(n) + size_t(rows) * nc);
+    const bool adaptive = std::is_same_v<SumType, Sum> && n >= 8192 && n <= 2000000 &&
+                          stripe >= 16 && stripe <= 128;
     // No column gets a contribution from its own or a later row.
     // Column 0 of row 0 is therefore unused across all stripes. Keep
     // the scan flag there and select the kernel without a host wait.
@@ -208,11 +218,19 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
         bad = reinterpret_cast<unsigned *>(work);
         check_bounds(q, grid, bad);
     }
-    // Emit partial sums for one stripe at a time on the in-order queue.
-    // This bounds the workspace linearly in n and avoids global atomics.
-    for (int first = 0; first < nr; first += stripe) {
+    // Compact the live suffix of the triangle in the same allocation.
+    // Reuse the freed prefix for more rows in the later launches.
+    for (int first = 0; first < nr;) {
+        int begin = first * rows, c0 = begin / columns;
+        int pitch = adaptive ? ((n - begin + 7) / 8) * 8 : n;
         int height = std::min(nr - first, stripe);
-        int c0 = first * rows / columns, ng = height * (nc - c0);
+        if (adaptive) {
+            size_t size = size_t(pitch) + size_t(rows) * (nc - c0);
+            height = std::min(nr - first, int(std::min(size_t(256), capacity / size)));
+        }
+        auto planes = reinterpret_cast<double *>(work);
+        auto by_row = work + size_t(height) * pitch;
+        int ng = height * (nc - c0);
         int groups = (ng + subgroups - 1) / subgroups;
         sycl::nd_range<1> range{sycl::range<1>(groups * subgroups * lanes),
                                 sycl::range<1>(subgroups * lanes)};
@@ -250,12 +268,22 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                         if (lane == l)
                             right = x;
                     }
-                    if (j >= i0 + rows && j < n)
-                        by_col[size_t(row) * n + j] = right;
+                    if (j >= i0 + rows && j < n) {
+                        if constexpr (std::is_same_v<SumType, Sum>) {
+                            // Keep all three columns contiguous. Entry zero
+                            // of the first column is still the scan flag.
+                            size_t offset = size_t(3 * row) * pitch + (j - begin);
+                            planes[offset] = right.u;
+                            planes[offset + pitch] = right.w;
+                            planes[offset + 2 * pitch] = right.e;
+                        } else {
+                            work[size_t(row) * n + j] = right;
+                        }
+                    }
                 }
 #pragma unroll
                 for (int k = 0; k < 4; ++k)
-                    by_row[(size_t(col) * stripe + row) * rows + lane + k * lanes] = left[k];
+                    by_row[(size_t(col - c0) * height + row) * rows + lane + k * lanes] = left[k];
             });
         };
         if constexpr (std::is_same_v<SumType, Sum>) {
@@ -271,8 +299,14 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
             int i = first * rows + int(id[0]);
             SumType sum = {};
             int end = sycl::min(i / rows - first, height);
-            for (int row = 0; row < end; ++row)
-                sum.add(by_col[size_t(row) * n + i]);
+            for (int row = 0; row < end; ++row) {
+                if constexpr (std::is_same_v<SumType, Sum>) {
+                    size_t offset = size_t(3 * row) * pitch + (i - begin);
+                    sum.add({planes[offset], planes[offset + pitch], planes[offset + 2 * pitch]});
+                } else {
+                    sum.add(work[size_t(row) * n + i]);
+                }
+            }
             u[i] = (first ? u[i] : 0.) + 1.5 * sum.u;
             w[i] = (first ? w[i] : 0.) + 1.5 * sum.w;
             e[i] = (first ? e[i] : 0.) - 1.5 * sum.e;
@@ -290,7 +324,7 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                 return;
             SumType sum = {};
             for (int col = i / columns + lane; col < nc; col += lanes)
-                sum.add(by_row[size_t(col) * stripe * rows + idx]);
+                sum.add(by_row[size_t(col - c0) * height * rows + idx]);
             sum = sum.reduce(it.get_sub_group());
             if (lane == 0) {
                 u[i] += 1.5 * sum.u;
@@ -311,6 +345,7 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                 }
             }
         });
+        first += height;
     }
 }
 } // namespace vv10_pairs
