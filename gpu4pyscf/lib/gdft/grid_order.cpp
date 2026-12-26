@@ -247,3 +247,58 @@ extern "C" int GDFT_grid_order(int n, int step, const double *x, int *out, int *
         return 3;
     }
 }
+
+// Temporary coordinates for the existing balanced split. Pull the low-density
+// tails of the spatial distribution towards nearby atoms. A positive rational
+// weight with length scale 10 bohr approximates a Gaussian without exp. Keep a
+// fraction of each displacement to avoid collapsing points onto a center.
+// The returned array is a sort key only. No physical grid entry is replaced.
+extern "C" int GDFT_grid_center_keys(int n, const double *xyz, int step, int axis, size_t span,
+                                      int atoms, const double *centers, size_t words,
+                                      double *out, size_t count, void *queue_ptr) {
+    if (n < 1 || n > (1 << 23) || atoms < 1 || atoms > 512 ||
+        !((step == 1 && axis == n) || (step == 3 && axis == 1)) ||
+        !xyz || !centers || !out || !queue_ptr ||
+        span < size_t(n) * 3 || count < size_t(n) * 3 || words < size_t(atoms) * 3 ||
+        (uintptr_t(xyz) | uintptr_t(centers) | uintptr_t(out)) % alignof(double))
+        return 1;
+    auto overlaps = [&](const double *src, size_t len) {
+        uintptr_t a = uintptr_t(src), b = uintptr_t(out);
+        return a <= b ? b - a < len * sizeof(double) : a - b < size_t(n) * 3 * sizeof(double);
+    };
+    if (overlaps(xyz, size_t(n) * 3) || overlaps(centers, size_t(atoms) * 3))
+        return 1;
+    try {
+        auto &q = *static_cast<sycl::queue *>(queue_ptr);
+        if (!q.is_in_order()) return 1;
+        q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> item) {
+            int i = item[0];
+            const double *p = xyz + size_t(i) * step;
+            double a = p[0], b = p[axis], c = p[2 * axis];
+            double x = 0., y = 0., z = 0., norm = 0.;
+            for (int j = 0; j < atoms; ++j) {
+                double dx = centers[3 * j] - a;
+                double dy = centers[3 * j + 1] - b;
+                double dz = centers[3 * j + 2] - c;
+                double r = (dx * dx + dy * dy + dz * dz) * (1. / 100.);
+                double v = 1. + r * .125;
+                v *= v;
+                v *= v;
+                v *= v;
+                double w = 1. / v;
+                norm += w;
+                x += w * dx;
+                y += w * dy;
+                z += w * dz;
+            }
+            double factor = norm > 0x1p-120 ? (32. / 33.) / norm : 0.;
+            out[i] = a + x * factor;
+            out[n + i] = b + y * factor;
+            out[2 * n + i] = c + z * factor;
+        });
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Computing spatial keys failed: %s\n", e.what());
+        return 2;
+    }
+}

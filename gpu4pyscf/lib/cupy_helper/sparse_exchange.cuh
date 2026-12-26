@@ -228,6 +228,78 @@ static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, cons
     });
 }
 } // namespace sp_k
+// The CPU row plan reserves the low 24 bits for the destination.
+// A positive high byte names the partner lane (plus one) in this
+// 32-column input tile. It supplies the odd slot of an aligned pair.
+// An unpaired destination only writes its own half, including when
+// the two contributing input columns fall in different workgroups.
+extern "C" int spk_decode_adjacent(const int16_t *q, const float *scales, const int *loc,
+                                    uint16_t *bh, uint16_t *bl, int np, int dl, int valid,
+                                    int pitch, int shift, float scale, const int *rows,
+                                    int slots, cudaStream_t stream) {
+    if (!q || !scales || !loc || !bh || !bl || np < 1 || np > 16000000 ||
+        dl != 64 || valid < 1 || valid > dl || shift < 0 || shift > 16 ||
+        pitch < ((np + (1 << shift) - 1) >> shift) || slots <= 0 ||
+        slots > (1 << 24) || slots % 16 || ((uintptr_t(bh) | uintptr_t(bl)) & 3))
+        return 1;
+    try {
+        if (!stream.is_in_order()) return 1;
+        const size_t groups = 2 * ((np + 31) / 32);
+        stream.submit([&](sycl::handler &h) {
+            constexpr int stride = 34;
+            sycl::local_accessor<uint32_t, 1> buf(32 * stride, h);
+            h.parallel_for(sycl::nd_range<1>(groups * 128, 128),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                    int i = it.get_group(0), t = it.get_local_linear_id();
+                    int p0 = (i / 2) * 32, l0 = (i % 2) * 32;
+#pragma unroll
+                    for (int j = 0; j < 1024; j += 128) {
+                        int x = t % 32, y = (t + j) / 32;
+                        int p = p0 + x, l = l0 + y;
+                        float v = 0.f;
+                        if (p < np && l < valid) {
+                            size_t row = rows ? rows[l] : l;
+                            v = float(q[row * np + p]) * scales[row * pitch + (p >> shift)];
+                        }
+                        uint16_t hi, lo;
+                        _split_f32_to_fp16_pair_scaled(v, scale, hi, lo);
+                        buf[y * stride + x] = hi | (uint32_t(lo) << 16);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                    for (int j = 0; j < 1024; j += 128) {
+                        int x = t % 32, y = (t + j) / 32;
+                        int p = p0 + y, l = l0 + x;
+                        if (p >= np) continue;
+                        uint32_t a = buf[x * stride + y];
+#pragma unroll
+                        for (int d = 0; d < 2; ++d) {
+                            int code = loc[2 * p + d];
+                            if (code < 0) continue;
+                            int k = code & 0xffffff;
+                            int off = (k & ~1) * 64 + 2 * l;
+                            int partner = code >> 24;
+                            if (partner) {
+                                uint32_t b = buf[x * stride + partner - 1];
+                                uint32_t hi = (a & 65535u) | (b << 16);
+                                uint32_t lo = (a >> 16) | (b & 0xffff0000u);
+                                __builtin_memcpy(bh + off, &hi, sizeof(hi));
+                                __builtin_memcpy(bl + off, &lo, sizeof(lo));
+                            } else {
+                                bh[off + (k & 1)] = uint16_t(a);
+                                bl[off + (k & 1)] = uint16_t(a >> 16);
+                            }
+                        }
+                    }
+                });
+        });
+    } catch (const sycl::exception &ex) {
+        fprintf(stderr, "SYCL error unpacking exchange panels: %s\n", ex.what());
+        return 2;
+    }
+    return 0;
+}
+
 extern "C" int spk_decode_selected(const int16_t *q, const float *scale, const int *loc,
                                    uint16_t *bh, uint16_t *bl, int np, int dl, int valid,
                                    int pitch, int shift, float sc, const int *rows,

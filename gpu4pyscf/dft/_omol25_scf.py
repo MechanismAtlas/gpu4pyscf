@@ -515,6 +515,18 @@ def _valid_eigenpairs(a, w, v, *, overlap=False):
             and (len(w) < 2 or bool(cp.all(w[1:] >= w[:-1]))))
 
 
+def _async_eigh_size(n, *, exchange=False):
+    """Select the solve dimension before reserving the oneMKL scratchpad."""
+    if 128 <= n < 2048:
+        return (n + 127) // 128 * 128
+    # With the first exchange fit on a concurrent queue, PVC can return
+    # nonorthogonal vectors even at the next multiple of 128. A 256-wide
+    # alignment reduces retries. Check every physical eigenpair as usual.
+    if exchange and 3072 <= n <= 4096:
+        return (n + 255) // 256 * 256
+    return n
+
+
 class OverlapSolve:
     """Hide the first FP64 diagonalization behind the initial potential.
 
@@ -522,8 +534,9 @@ class OverlapSolve:
     synchronous retry. No SCF update depends on the pending buffers.
     """
 
-    def __init__(self, s):
+    def __init__(self, s, *, exchange=False):
         self.s = s
+        self.exchange = exchange
         self.handle = None
 
     def start(self):
@@ -535,7 +548,7 @@ class OverlapSolve:
             return
         s = self.s
         n = len(s)
-        size = (n + 127) // 128 * 128 if 128 <= n < 2048 else n
+        size = _async_eigh_size(n, exchange=self.exchange)
         lib.onemkl_dsyevd_workspace.restype = ct.c_int64
         lib.onemkl_dsyevd_start.restype = ct.c_void_p
         need = lib.onemkl_dsyevd_workspace(size)
@@ -979,7 +992,7 @@ class CoarseExchange:
         from gpu4pyscf.lib.rys import _check_rsh_factors
         # Use exactly the signed omega and key chosen by _DFHF.get_k.
         omega, lr, sr = _check_rsh_factors(df.mol, *params)
-        pending = OverlapSolve(matrix)
+        pending = OverlapSolve(matrix, exchange=True)
         pending.start()
         try:
             if pending.handle is not None:

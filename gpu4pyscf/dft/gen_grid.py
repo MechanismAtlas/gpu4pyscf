@@ -425,6 +425,43 @@ def _balanced_order(coords, block):
     return idx
 
 
+def _centered_order(mol, coords, block):
+    """Use atom-centered sort keys for private RKS grids when memory permits."""
+    if (block is None or not getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+            or not hasattr(libgdft, 'GDFT_grid_center_keys')
+            or not hasattr(libgdft, 'GDFT_grid_order_bytes')
+            or not hasattr(libgdft, 'GDFT_grid_order')
+            or coords.ndim != 2 or coords.shape[1] != 3 or coords.dtype != np.float64
+            or not 2048 <= block <= 65536 or block % 256
+            or not block < len(coords) <= 2**23 or not 0 < mol.natm <= 512):
+        return None
+    n = len(coords)
+    step, axis = coords.strides
+    if (step, axis) not in ((8, n * 8), (24, 8)):
+        return None
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    # Leave space for the index, key, partition workspace and original sort.
+    if get_avail_mem(exclude_memory_pool=True) <= 3.e9 + 4 * (80 * n + 2**26):
+        return None
+    centers = np.ascontiguousarray(mol.atom_coords(), dtype=np.float64)
+    if centers.shape != (mol.natm, 3) or not np.isfinite(centers).all():
+        return None
+    try:
+        atoms = cp.asarray(centers)
+        keys = cp.empty((3, n), dtype=np.float64)
+    except cp.cuda.memory.OutOfMemoryError:
+        return None
+    ptr = ctypes.c_void_p
+    size = ctypes.c_size_t
+    err = libgdft.GDFT_grid_center_keys(
+        n, ptr(coords.data.ptr), step // 8, axis // 8, size(coords.size), mol.natm,
+        ptr(atoms.data.ptr), size(atoms.size), ptr(keys.data.ptr), size(keys.size),
+        ptr(cp.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError(f'PVC spatial keys failed ({err})')
+    return _balanced_order(keys.T, block)
+
+
 def atomic_group_grids(mol, coords):
     '''
     partition the entire space based on atomic position
@@ -660,7 +697,9 @@ class Grids(lib.StreamObject):
                     self.atm_idx = cupy.hstack([self.atm_idx, cupy.full(padding, -1, dtype=numpy.int32)])
 
             if sort_grids:
-                idx = _balanced_order(self.coords, getattr(self, '_spatial_block', None))
+                idx = _centered_order(mol, self.coords, getattr(self, '_centered_block', None))
+                if idx is None:
+                    idx = _balanced_order(self.coords, getattr(self, '_spatial_block', None))
                 if idx is None:
                     idx = atomic_group_grids(mol, self.coords)
                 self.coords = self.coords[idx]

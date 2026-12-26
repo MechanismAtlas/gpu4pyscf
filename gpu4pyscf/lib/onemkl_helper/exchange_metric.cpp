@@ -63,7 +63,7 @@ void pack_inverse(sycl::queue &q, const double *u, double *packed, double *bound
 // C is stored by column with a negative terminator. Lanes visit columns in
 // increasing length and source address order, then scatter the 8-row results
 // into the order used by the Cholesky decomposition. Zero-fill both edges.
-template<bool full>
+template<class Offset>
 void gather(sycl::queue &q, const double *raw, const int *ix, const double *wt,
             const int *perm, int width, int cart, double *packed, double *peak,
             int rows, int n, int pitch) {
@@ -78,17 +78,22 @@ void gather(sycl::queue &q, const double *raw, const int *ix, const double *wt,
             sycl::vec<double,8> u(0.);
             double hi = 0.;
             if (c < n && row < rows) {
+                // All columns share these source rows. For a partial vector
+                // read row zero in the unused lanes, then clear them below.
+                Offset base[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    base[j] = Offset(row+j < rows ? row+j : 0) * cart;
                 for (int b = 0; b < width; ++b) {
                     int a = ix[b*n+c];
                     if (a < 0) break;
                     double t = wt[b*n+c];
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        if (full || row+j < rows) u[j] += t * raw[size_t(row+j)*cart+a];
-                    }
+                    for (int j = 0; j < 8; ++j) u[j] += t * raw[base[j]+a];
                 }
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
+                    if (row+j >= rows) u[j] = 0.;
                     double x = sycl::fabs(u[j]);
                     hi = sycl::isfinite(x) ? sycl::fmax(hi, x)
                                            : std::numeric_limits<double>::infinity();
@@ -501,12 +506,12 @@ static int project(const double *raw, const int *ix, const double *wt,
     try {
         auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
         if (!q || !q->is_in_order()) return 2;
-        // For a whole number of vectors the outer row check also
-        // covers the last load. Keep that check for the 32-row padding.
-        if (rows % 8 == 0)
-            gather<true>(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
+        // Source columns are in [0, cart). Bound the complete offset,
+        // including the final column of the last valid row.
+        if (rows <= std::numeric_limits<int>::max() / cart)
+            gather<int>(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
         else
-            gather<false>(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
+            gather<size_t>(*q, raw, ix, wt, perm, width, cart, packed, peak, rows, n, pitch);
         if (mode == Screening::terms) {
             term_peaks(*q, peak, magnitudes, rows, pitch);
             select_terms(*q, bound, magnitudes, masks, rows, n, pitch);
@@ -548,4 +553,323 @@ extern "C" int exchange_project_terms(const double *raw, const int *ix, const do
                                       int rows, int n, int pitch) {
     return project(raw, ix, wt, perm, inverse, bound, packed, peak, magnitudes,
                    masks, out, width, cart, rows, n, pitch, Screening::terms);
+}
+
+// A scale covers four consecutive AO pairs. Each workgroup reads 64
+// pairs across 16 auxiliary indices, transposes the groups in local
+// memory and writes 16 consecutive int16 values per lane. Four scale
+// groups per lane keep each read contiguous along the auxiliary axis.
+namespace {
+struct QuantizedGroup {
+    int16_t value[4];
+    float scale;
+};
+
+struct ExchangePanel {
+    int16_t *out;
+    float *scales;
+    double *boundary;
+    const double *src;
+    int n, pairs, nscale, initial, offset, rows, blocks;
+
+    QuantizedGroup quantize(int aux, int group) const {
+        const int row = group * 4 - offset;
+        double x[4], peak = 0.;
+        if (row >= 0 && row + 4 <= rows) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x[i] = src[size_t(row+i)*n+aux];
+                peak = sycl::fmax(peak, sycl::fabs(x[i]));
+            }
+        } else {
+            // The previous panel supplied a prefix of this block.
+            // Unused entries of the final block have value zero.
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int j = row + i;
+                x[i] = j < 0 ? boundary[(j+offset)*n+aux] :
+                       j < rows ? src[size_t(j)*n+aux] : 0.;
+                peak = sycl::fmax(peak, sycl::fabs(x[i]));
+            }
+        }
+        QuantizedGroup result;
+        result.scale = peak > 0. ? float(peak / 32767.) : 1.f;
+        double inv = peak > 0. && result.scale > 0.f ? 1. / double(result.scale) : 0.;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            double z = x[i] * inv;
+            // Keep a nonfinite source observable without converting it to int.
+            if (!sycl::isfinite(z)) {
+                result.scale = std::numeric_limits<float>::quiet_NaN();
+                z = 0.;
+            }
+            int d = int(z + (z >= 0. ? .5 : -.5));
+            result.value[i] = int16_t(sycl::max(-32767, sycl::min(32767, d)));
+        }
+        return result;
+    }
+
+    void store(int aux, int group, const QuantizedGroup *v) const {
+        int pair = initial + 4*group;
+        float *s = scales + size_t(aux)*nscale + pair/4;
+        sycl::vec<float,4> y;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) y[j] = v[j].scale;
+        if (uintptr_t(s) % 16 == 0) {
+            *reinterpret_cast<sycl::vec<float,4>*>(s) = y;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s[j] = y[j];
+        }
+        if (pair >= pairs) return;
+        int16_t *p = out + size_t(aux)*pairs + pair;
+        if (pair + 16 <= pairs && uintptr_t(p) % 16 == 0) {
+#pragma unroll
+            for (int j = 0; j < 16; j += 8) {
+                sycl::vec<int16_t,8> a;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) a[i] = v[(j+i)/4].value[i%4];
+                *reinterpret_cast<sycl::vec<int16_t,8>*>(p+j) = a;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (pair+i < pairs) p[i] = v[i/4].value[i%4];
+        }
+    }
+};
+
+void quantize_panel(sycl::queue &q, ExchangePanel a) {
+    const int outer = (a.n+15)/16;
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<QuantizedGroup,1> tile(sycl::range<1>(16*17), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(outer)*a.blocks*64, 64),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int b = it.get_group_linear_id(), t = it.get_local_linear_id();
+                int aux0 = b/a.blocks*16, g0 = b%a.blocks*16;
+                int col = t%16, row = t/16*4;
+                if (aux0 + col < a.n) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        tile[(row+i)*17+col] = a.quantize(aux0+col, g0+row+i);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                int j = t/4, k = t%4*4;
+                if (aux0 + j < a.n) {
+                    QuantizedGroup value[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) value[i] = tile[(k+i)*17+j];
+                    a.store(aux0+j, g0+k, value);
+                }
+            });
+    });
+}
+}  // namespace
+
+extern "C" int exchange_pack_panel(int16_t *out, float *scales, double *boundary,
+                                    const double *values, int n, int pairs, int nscale,
+                                    int first, int rows, int64_t qcap, int64_t scap,
+                                    int64_t bcap, int64_t vcap) {
+    if (!out || !scales || !boundary || !values || n <= 0 || n > max_aux ||
+        uintptr_t(out)%2 || uintptr_t(scales)%4 || uintptr_t(boundary)%8 ||
+        uintptr_t(values)%8 || pairs <= 0 || pairs > (1<<30) ||
+        rows <= 0 || rows > (1<<20) || first < 0 || first > pairs-rows ||
+        nscale != 16*((pairs+63)/64) || qcap < int64_t(n)*pairs ||
+        scap < int64_t(n)*nscale || bcap < 64*n || vcap < int64_t(n)*rows)
+        return 1;
+    int off = first%64, end = first+rows;
+    int blocks = (off+rows+(end == pairs ? 63 : 0))/64;
+    try {
+        auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 1;
+        if (blocks)
+            quantize_panel(*q, {out, scales, boundary, values, n, pairs, nscale,
+                                first-off, off, rows, blocks});
+        // All reads of the old partial block precede this update.
+        if (end < pairs && end%64) {
+            int kept = blocks ? 0 : off;
+            int take = end%64 - kept;
+            q->memcpy(boundary + kept*n, values + size_t(rows-take)*n, size_t(take)*n*8);
+        }
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Packing exchange panel failed: %s\n", e.what());
+        return 2;
+    }
+}
+
+namespace exchange_derivative_map {
+inline bool overlaps(const void *a, size_t m, const void *b, size_t n) {
+    uintptr_t x = uintptr_t(a), y = uintptr_t(b);
+    return x >= y ? x-y < n : y-x < m;
+}
+}  // namespace exchange_derivative_map
+
+// The gradient uses the unscaled inverse before any exchange screening.
+// Its lower triangle must be exactly zero to omit work in the row strips.
+extern "C" int exchange_derivative_map_upper(const double *u, double *bad,
+                                       int n, int nu, int flags) {
+    if (!u || !bad || uintptr_t(u)%8 || uintptr_t(bad)%8 || n < 1 || n > max_aux ||
+        nu < n*n || flags < n ||
+        exchange_derivative_map::overlaps(u, size_t(n)*n*8, bad, size_t(n)*8)) return 1;
+    try {
+        auto *q = static_cast<sycl::queue *>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        q->parallel_for(sycl::nd_range<1>(size_t(n)*64, 64),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int i = it.get_group_linear_id(), lane = it.get_local_linear_id();
+                double invalid = 0.;
+                for (int j = lane; j < n; j += 64) {
+                    double x = u[i*n+j];
+                    if (!sycl::isfinite(x) || (j < i && x != 0.) || (j == i && x <= 0.))
+                        invalid = 1.;
+                }
+                double any = sycl::reduce_over_group(it.get_group(), invalid, sycl::maximum<double>());
+                if (!lane) bad[i] = any;
+            });
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Checking the upper exchange factor failed (%s)\n", e.what());
+        return 3;
+    }
+}
+
+// Apply the sparse Cartesian map after the dense triangular product.
+// Each thread owns up to eight occupied pairs in one output row.
+extern "C" int exchange_derivative_map_rows(const int *start, const int *col, const double *weight,
+                                      const double *input, double *out, int n, int m, int k,
+                                      int nnz, int ns, int nc, int nw, int nx, int ny) {
+    if (!start || !col || !weight || !input || !out || input == out ||
+        n < 1 || n > max_aux || m < 1 || m > 12288 || k < 1 || k > 65536 ||
+        nnz < 1 || nnz > 128*m || ns < m+1 || nc < nnz || nw < nnz ||
+        nx < n*k || ny < m*k || uintptr_t(start)%4 || uintptr_t(col)%4 ||
+        uintptr_t(weight)%8 || uintptr_t(input)%8 || uintptr_t(out)%8) return 1;
+    size_t bytes = size_t(m)*k*8;
+    if (exchange_derivative_map::overlaps(out, bytes, start, size_t(m+1)*4) ||
+        exchange_derivative_map::overlaps(out, bytes, col, size_t(nnz)*4) ||
+        exchange_derivative_map::overlaps(out, bytes, weight, size_t(nnz)*8) ||
+        exchange_derivative_map::overlaps(out, bytes, input, size_t(n)*k*8)) return 1;
+    constexpr int lanes = 64, width = 8;
+    int blocks = (k+width*lanes-1)/(width*lanes);
+    try {
+        auto *q = static_cast<sycl::queue *>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        q->parallel_for(sycl::nd_range<1>(size_t(m)*blocks*lanes, lanes),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int id = it.get_group_linear_id(), r = id/blocks;
+                int t = id%blocks*width*lanes + it.get_local_linear_id();
+                int lo = start[r], hi = start[r+1];
+                double z[width] = {};
+                bool bad = lo < 0 || hi < lo || hi > nnz || hi-lo > 128;
+                if (!bad) {
+                    for (int i = lo; i < hi; ++i) {
+                        int x = col[i];
+                        if (x < 0 || x >= n) {
+                            bad = true;
+                            break;
+                        }
+                        double w = weight[i];
+#pragma unroll
+                        for (int j = 0; j < width; ++j) {
+                            int f = t + j*lanes;
+                            if (f < k) z[j] = sycl::fma(w, input[x*k+f], z[j]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < width; ++j) {
+                    int f = t + j*lanes;
+                    if (f < k)
+                        out[r*k+f] = bad ? std::numeric_limits<double>::quiet_NaN() : z[j];
+                }
+            });
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Applying the exchange gradient map failed (%s)\n", e.what());
+        return 3;
+    }
+}
+
+namespace exchange_derivative_map {
+constexpr int lanes = 64;
+constexpr double root2 = 1.4142135623730950488;
+// Assign workgroups to lower triangular 16x16 tiles. With at most 361
+// occupied orbitals, the tile row is below 32.
+inline int tile_row(int group) {
+    int row = 0;
+#pragma unroll
+    for (int p = 16; p; p /= 2) {
+        int r = row+p;
+        if (r*(r+1)/2 <= group) row = r;
+    }
+    return row;
+}
+
+// Pack the mean of both contraction orders. In the reverse direction
+// fill the full matrix and weight the off-diagonal entries for SYRK.
+template<bool Pack>
+void pairs(sycl::queue &q, double *full, double *packed, int batch, int occ) {
+    int k = occ*(occ+1)/2, nb = (occ+15)/16, count = nb*(nb+1)/2;
+    q.submit([&](sycl::handler &cgh) {
+        sycl::local_accessor<double,1> tile(sycl::range<1>(16*17), cgh);
+        cgh.parallel_for(sycl::nd_range<1>(size_t(batch)*count*lanes, lanes),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int g = it.get_group_linear_id(), lane = it.get_local_linear_id();
+                int b = g/count, job = g%count, r = tile_row(job), c = job-r*(r+1)/2;
+                int base = b*occ*occ;
+                double v[4];
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    int x = lane/16+4*d, y = lane%16;
+                    int i = 16*r+x, j = 16*c+y;
+                    int t = 16*r+y, u = 16*c+x;
+                    if constexpr (Pack) {
+                        tile[x*17+y] = u < occ && t < occ ? full[base+u*occ+t] : 0.;
+                        v[d] = i < occ && i >= j ? full[base+i*occ+j] : 0.;
+                    } else {
+                        v[d] = i < occ && i >= j ? packed[b*k+i*(i+1)/2+j] : 0.;
+                        tile[x*17+y] = v[d];
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    int x = lane/16+4*d, y = lane%16;
+                    int i = 16*r+x, j = 16*c+y, p = b*k+i*(i+1)/2+j;
+                    double z = tile[y*17+x];
+                    if constexpr (Pack) {
+                        if (i < occ && i >= j) packed[p] = .5*(v[d]+z);
+                    } else {
+                        if (i < occ && i >= j) {
+                            full[base+i*occ+j] = v[d];
+                            if (i != j) packed[p] = root2*v[d];
+                        }
+                        int t = 16*r+y, u = 16*c+x;
+                        if (t < occ && t > u) full[base+u*occ+t] = z;
+                    }
+                }
+            });
+    });
+}
+}  // namespace exchange_derivative_map
+
+extern "C" int exchange_derivative_map_pairs(double *full, double *packed, int batch, int occ,
+                                       int nf, int np, int pack) {
+    if (!full || !packed || full == packed || batch < 1 || batch > 12288 ||
+        occ < 1 || occ > 361 || nf < batch*occ*occ || np < batch*(occ*(occ+1)/2) ||
+        uintptr_t(full)%8 || uintptr_t(packed)%8 || (pack != 0 && pack != 1) ||
+        exchange_derivative_map::overlaps(full, size_t(batch)*occ*occ*8, packed,
+                                          size_t(batch)*occ*(occ+1)*4)) return 1;
+    try {
+        auto *q = static_cast<sycl::queue *>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        if (pack)
+            exchange_derivative_map::pairs<true>(*q, full, packed, batch, occ);
+        else
+            exchange_derivative_map::pairs<false>(*q, full, packed, batch, occ);
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Converting occupied pairs failed (%s)\n", e.what());
+        return 3;
+    }
 }

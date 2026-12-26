@@ -10,7 +10,7 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [twentieth PVC checkpoint](#twentieth-pvc-checkpoint) for the latest
+See the [twenty-first PVC checkpoint](#twenty-first-pvc-checkpoint) for the latest
 throughput, verification and timing breakdown.
 
 ## Starting point
@@ -3441,3 +3441,222 @@ All 66 implementation and test files matched the checkout, with
 sorted manifest SHA-256
 `a228f58f43a654d2e12f9942fc02975d8dd11437c997f76d380e58f28f7f4cd3`.
 All 14 libraries matched the clean ahead-of-time build.
+
+## Twenty-first PVC checkpoint
+
+Isle564 completed 48 consecutive enzyme evaluations in 104.27 s
+on one Aurora node. That gives **1,657.2 frames per node-hour**.
+All 61 cold and sustained evaluations took 11 SCF cycles. The six-system
+reference is the project's FP64 calculation. The
+[comparison with published labels](COMPATIBILITY.md) remains a separate
+test of dataset compatibility.
+
+| 136-atom QM/MM | Starting build | Twentieth | Twenty-first | Speedup from start |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 29.02 | 25.30 | 6.30× |
+| Twelve cold workers, wall, s | 198.22 | 37.86 | 34.86 | 5.69× |
+| Twelve cold workers, mean evaluation, s | 173.91 | 31.28 | 27.70 | 6.28× |
+| Cold wall rate, frames per node-hour | 217.9 | 1,141.0 | 1,239.4 | 5.69× |
+| Mean evaluation rate, frames per node-hour | 248.4 | 1,381.1 | 1,559.7 | 6.28× |
+| Sustained wall rate, frames per node-hour | — | 1,441.8 | 1,657.2 | — |
+
+The single evaluation used 20.50 s for SCF and 4.11 s and
+0.05 s for the QM and MM gradients. The measured single-process
+wall was 26.54 s. The 12-worker wall includes the original staggered
+launches. Mean evaluation time across the sustained run was
+25.71 s. Each evaluation used the default settings.
+
+The fixed-geometry test passed 72/72. On the 60 changed fields, SCF and
+gradients averaged 16.57 s, with a range of 11.65 to 23.34 s.
+Including setup, the incremental mean was 16.61 s.
+
+### Where the time went
+
+Relative to the previous build, the sustained rate increased by
+14.94%. The following changes contributed.
+
+* The exchange calculation evaluates selected three-center integrals
+  and their derivatives with contracted Boys recurrences. It retains
+  the earlier integral code for unsupported shell classes. The fitting
+  step applies a triangular transform to the symmetric occupied pairs
+  before expanding back into the Cartesian basis for forces.
+* The exchange gradient groups requested rows into short runs. The
+  installed projection matched the earlier calculation bit for bit on
+  188,660,704,860 projected values from 1,572 blocks. The final solve
+  still uses the original split-precision terms and summation order.
+* The semilocal gradient evaluates directional second derivatives.
+  Each block stores four AO planes and three partial sums per sixteen
+  points instead of ten AO planes. Sorting large grids by nearby nuclear
+  centers changes which points share a block. It preserves coordinates,
+  weight signs, owners and the screening threshold.
+* The first concurrent Fock diagonalization pads projected dimensions
+  from 3,072 through 4,096 to a multiple of 256 to reduce numerical
+  retries. Every result still has to pass the eigenvector and residual
+  checks. The precise cause of the earlier device failures is unknown.
+
+To isolate the final force changes, we compared Isle564 with the
+intermediate Surf557 build on each tile, alternating which build ran
+first. All 24 calculations passed. Isle564 was faster on
+12/12 tiles. The median paired savings were
+0.200 s overall and 0.196 s for the QM gradient.
+Mean SCF times differed by 0.003 s.
+
+### Packed throughput on the twenty-first build
+
+| Atoms | Workers per tile | Timed / all | Wall, s | Twentieth per tile-hour | Per tile-hour | Per node-hour | Speedup from start |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 18.307 | 5,638.9 | 5,899.5 | 70,794 | 6.55× |
+| 42 | 4 | 192 / 240 | 31.888 | 1,638.0 | 1,806.3 | 21,676 | 4.50× |
+| 63 | 2 | 96 / 120 | 44.061 | 597.8 | 653.6 | 7,844 | 3.91× |
+| 63 | 3 | 144 / 180 | 70.157 | 580.5 | 615.8 | 7,389 | 3.68× |
+
+All 972 evaluations passed including warmups, with no device memory
+failures. The largest differences from FP64 were
+0.001833 meV/atom and 2.5169 meV/Å. Two workers per tile were faster than three on the 63-atom molecule.
+
+The packed rates omit one warmup per worker. The following estimates
+include worker startup, warmup and shutdown. Timestamps have one-second
+resolution. Only frames after warmup count toward useful throughput.
+Longer jobs can amortize startup over more frames.
+
+| Atoms | Workers per tile | Timed frames | Driver wall, s | Useful frames per node-hour |
+|---|---:|---:|---:|---:|
+| 21 | 6 | 360 | 35 | 37,029 |
+| 42 | 4 | 192 | 50 | 13,824 |
+| 63 | 2 | 96 | 63 | 5,486 |
+| 63 | 3 | 144 | 96 | 5,400 |
+
+### Numerical checks for the twenty-first build
+
+The certification scripts passed 10/10 and 12/12. The core SYCL suite
+passed 69 tests. The additional suite passed 156 tests and 60 subtests.
+The table lists maximum absolute differences from FP64.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1910 | — |
+| Iodomethane | 0.057115 | 0.7208 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2238 | — |
+| Zinc complex | 0.017076 | 0.3659 | — |
+| Iron quintet | 0.001793 | 0.0686 | — |
+| Enzyme, one cold evaluation | 0.007850 | 1.0491 | — |
+| Enzyme, twelve cold workers | 0.008303 | 1.0963 | — |
+| Enzyme, sustained | 0.008421 | 1.2547 | 0.2140 |
+| Enzyme, 24 displaced geometries | 0.011066 | 2.4292 | 0.4139 |
+| Native and changed charges | 0.006516 | 3.5133 | 0.4450 |
+| Small systems, 60 evaluations | 0.057115 | 0.8555 | — |
+
+The independent CPU comparison used 20 geometries from the five small
+systems and included auxiliary-basis response.
+
+| Aurora result vs CPU | Passed | Max energy, meV/atom | Max force, meV/Å |
+|---|---:|---:|---:|
+| FP64 | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001772 | 0.42262 |
+| i16 | 20/20 | 0.056665 | 0.87074 |
+| f32 | 20/20 | 0.001984 | 0.82906 |
+
+### Component times for the twenty-first build
+
+Mean exclusive seconds per frame from synchronized profiles. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 63 microseconds per frame.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.209 | 0.410 | 0.996 | 6.709 |
+| Coulomb builds and solves | 0.228 | 0.733 | 1.163 | 3.285 |
+| Density-fitting construction | 0.428 | 0.855 | 0.917 | 4.398 |
+| Integral setup | 0.100 | 0.120 | 0.140 | 0.532 |
+| Semilocal potential and grid setup | 0.342 | 0.605 | 1.523 | 5.175 |
+| VV10 potential and gradient | 0.111 | 0.255 | 0.698 | 2.415 |
+| Overlap and orbital solves | 0.188 | 0.269 | 0.482 | 0.999 |
+| SCF updates and initial density | 0.359 | 0.362 | 1.458 | 1.097 |
+| Core Hamiltonian and embedding | 0.036 | 0.049 | 0.073 | 0.247 |
+| Semilocal gradient | 0.002 | 0.002 | 0.002 | 0.003 |
+| Occupied fitting for forces | 0.052 | 0.017 | 0.040 | 0.600 |
+| Rys derivatives including embedding | 0.008 | 0.011 | 0.016 | 0.090 |
+| Other Coulomb and exchange forces | 0.183 | 0.291 | 0.528 | 2.349 |
+| Other gradient and evaluation | 0.398 | 0.498 | 0.445 | 0.107 |
+| Total | 2.644 | 4.477 | 8.481 | 28.006 |
+| Mean cycles | 10.000 | 11.000 | 13.000 | 11.000 |
+
+### Training panel results for the twenty-first build
+
+All 446 distinct geometries passed against independent FP64 controls.
+Only 2 met both limits against their published labels. The inputs
+contained geometry, charge and spin only. These are the three
+additional training panels in the [label audit](COMPATIBILITY.md).
+
+| Panel | FP64 passes | Max energy, meV/atom | Max force, meV/Å | Evaluation wall, s | End to end, s |
+|---|---:|---:|---:|---:|---:|
+| First neutral | 144/144 | 0.001571 | 1.6952 | 39.077 | 41.371 |
+| Second neutral | 192/192 | 0.001812 | 1.7634 | 54.325 | 56.613 |
+| Charged | 110/110 | 0.004052 | 3.0103 | 33.789 | 36.046 |
+
+### Mixed throughput on the twenty-first build
+
+Each job used all 12 tiles. The scheduler assigned up to six workers
+per tile according to memory demand. Each worker evaluated independent
+inputs. The first row repeats the three training panels above as one
+batch. The other rows use the disjoint sets described in the
+[label audit](COMPATIBILITY.md). These runs check the current code on
+known inputs. The first 768-frame set informed solver development.
+
+The wall clock starts before the program copies the inputs and verifies
+their checksums. It ends after worker shutdown and process exit. It
+excludes queue time, package staging and compilation. All rows passed
+identity, checkpoint, occupancy, finite-output and FP64 checks.
+Energy and force columns show the largest absolute differences.
+
+| Inputs | FP64 passes | meV/atom | meV/Å | Evaluation, s | Pool, s | Full wall, s | Frames per node-hour |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed training | 446/446 | 0.004052 | 2.9994 | 100.53 | 103.24 | 103.53 | 15,509 |
+| First 768 | 768/768 | 0.009473 | 2.4234 | 196.57 | 199.14 | 199.31 | 13,872 |
+| Second 768 | 768/768 | 0.004447 | 4.2102 | 199.82 | 202.45 | 202.63 | 13,645 |
+| Neutral pairs | 384/384 | 0.001949 | 1.6926 | 66.24 | 69.06 | 69.27 | 19,956 |
+
+The neutral set comprises 192 same-composition pairs. Their relative
+energy ordering agreed with FP64 in 192/192 cases. The mean absolute
+gap error was 0.003592 meV per pair and the maximum was
+0.029070 meV. The smallest absolute reference gap was
+1.18342 meV. On the 64 pairs with matching inferred bonding
+graphs the mean and maximum were 0.001720 and
+0.011225 meV. The other pairs can include different
+connectivities. These figures do not establish interchangeability with
+published OMol25 labels.
+
+### Validation record for the twenty-first build
+
+PBS 9264314 used prefix `022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1zjhz`.
+The following suffixes identify the measurements.
+
+| Suffix family | Measurement |
+|---|---|
+| `sa`, `sb`, `sc`, `sh` | Tests and parity, single worker, twelve workers and sustained |
+| `sd0` | Installed force projection check |
+| `td`, `te`, `tf`, `tga` | Packed systems including the three-worker trial |
+| `tg`, `ti`, `tj`, `tk`, `tl` | Changed MM fields, displaced coordinates, enzyme and gas profiles, CPU check |
+| `tm0`, `tm1`, `u0`, `u1` | Small systems and paired force comparison |
+| `v0` to `v2` | Three training panels |
+| `w0` to `w3` | Mixed batches with checkpoint verification |
+
+The isolated build took 742 s. It used source archive SHA-256
+`19328e93bfa92c2076d161989a2a0cdc999433ec2843b20d0134268c5831ae58`.
+The 72 source and test files matched the checkout. The sorted manifest
+SHA-256 was
+`32b1d7e276015caca5dda104bc5cd7c19a15fb2fc98f41710cc9397a425442ec`.
+All 14 libraries matched the clean build.
+The generated integral and derivative headers matched the Aurora
+compiler inputs byte for byte in two separate local runs. All 85 local
+benchmark, audit and recovery tests passed. The four mixed runs shared
+engine identifier
+`1dfb2dbd82176a85d93158a96b13e0eab27e39ab309c3e18da37996e8a9494f2`.
+
+A 63-atom experimental crossover before integration timed out on
+one of twelve tiles. Its cause remains unresolved. A monitored rerun
+passed all 144 evaluations. The packed numbers above come from new
+runs of the installed build. A separate experimental change to
+quadrature accumulation produced a failed SCF in one test. We could not reproduce the failure or
+attribute it to a specific cause. This build excludes that experiment.

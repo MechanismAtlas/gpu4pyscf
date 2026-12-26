@@ -54,14 +54,61 @@ struct SphericalRuns {
     int end[capacity], angular[capacity], nprim[capacity];
 };
 
+// Same angular factors and derivatives for all real spherical shell paths.
+template<typename Write>
+static inline void shell_harmonics(Write put, int l, double x, double y, double z,
+                                    double xx, double yy, double zz)
+{
+    if (l == 0) {
+        put(0, 0.282094791773878143, 1., 0., 0., 0.);
+    } else if (l == 1) {
+        constexpr double p = 0.488602511902919921;
+        put(0, p, x, 1., 0., 0.);
+        put(1, p, y, 0., 1., 0.);
+        put(2, p, z, 0., 0., 1.);
+    } else if (l == 2) {
+        constexpr double d = 1.092548430592079070;
+        put(0, d, x*y, y, x, 0.,
+            0., 1., 0., 0., 0., 0.);
+        put(1, d, y*z, 0., z, y,
+            0., 0., 0., 0., 1., 0.);
+        put(2, 0.315391565252520002, 2*zz-xx-yy, -2*x, -2*y, 4*z,
+            -2., 0., 0., -2., 0., 4.);
+        put(3, d, x*z, z, 0., x,
+            0., 0., 1., 0., 0., 0.);
+        put(4, .5*d, xx-yy, 2*x, -2*y, 0.,
+            2., 0., 0., -2., 0., 0.);
+    } else {
+        constexpr double f = .590043589926643510, u = 2.890611442640554055;
+        constexpr double v = .457045799464465739, w = .373176332590115391;
+        double h = 4*zz-xx-yy, xy = x*y, xz = x*z, yz = y*z;
+        put(0, f, y*(3*xx-yy), 6*xy, 3*(xx-yy), 0.,
+            6*y, 6*x, 0., -6*y, 0., 0.);
+        put(1, u, x*y*z, yz, xz, xy,
+            0., z, y, 0., x, 0.);
+        put(2, v, y*h, -2*xy, h-2*yy, 8*yz,
+            -2*y, -2*x, 0., -6*y, 8*z, 8*y);
+        put(3, w, z*(2*zz-3*(xx+yy)), -6*xz, -6*yz, 3*(2*zz-xx-yy),
+            -6*z, 0., -6*x, -6*z, -6*y, 12*z);
+        put(4, v, x*h, h-2*xx, -2*xy, 8*xz,
+            -6*x, -2*y, 8*z, -2*x, 0., 8*x);
+        put(5, .5*u, z*(xx-yy), 2*xz, -2*yz, xx-yy,
+            2*z, 0., 2*x, -2*z, -2*y, 0.);
+        put(6, f, x*(xx-3*yy), 3*(xx-yy), -6*xy, 0.,
+            6*x, -6*y, 0., -6*x, 0., 0.);
+    }
+}
+
 // The NLC potential needs only V and w.V', while its projected gradient
 // needs only three sums per AO. Share all radial and angular recurrences
-// with the ordinary evaluation and specialize the final contraction.
-template<bool hessian, bool packed, bool nlc>
+// with ordinary AO evaluation. MGGA already has the four projected
+// weights and needs the same directional derivative in either layout.
+template<bool hessian, bool packed, bool nlc, bool mgga = false>
 static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
                             const int *global, const int *local, int runs, const int *bas,
                             int grid_step, int axis_step, const double *weight,
-                            const double *projected, double *partial)
+                            const double *projected, double *partial,
+                            const int *index, double *gradient)
 {
     if (runs < 1 || runs > SphericalRuns::capacity || local[0] ||
         block.ngrids <= 0 || block.nbas <= 0)
@@ -77,7 +124,8 @@ static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars 
         shells.nprim[i] = bas[off + NPRIM_OF];
     }
     static_assert(!nlc || !packed);
-    constexpr bool reduce = nlc && hessian;
+    static_assert(!mgga || (hessian && !nlc));
+    constexpr bool reduce = mgga || (nlc && hessian);
     constexpr int width = reduce ? 128 : NG_PER_BLOCK;
     size_t tiles = (size_t(block.ngrids) + width - 1) / width;
     sycl::nd_range<1> range{sycl::range<1>(block.nbas * tiles * width), sycl::range<1>(width)};
@@ -133,10 +181,20 @@ static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars 
                 // b is the coefficient of the first derivatives and a is
                 // the direction for applying the Hessian. Differentiate
                 // (a.grad) (R P) directly, without storing ten AO planes.
-                size_t at = i * ng + g;
-                double q = projected[at + stride];
-                double b = projected[at] + q * weight[g];
-                double ax = q * weight[ng+g], ay = q * weight[2*ng+g], az = q * weight[3*ng+g];
+                auto direction = projected + i * row + g;
+                double b, ax, ay, az;
+                if constexpr (mgga) {
+                    b = direction[0];
+                    ax = direction[stride];
+                    ay = direction[2*stride];
+                    az = direction[3*stride];
+                } else {
+                    double q = direction[stride];
+                    b = direction[0] + q * weight[g];
+                    ax = q * weight[ng+g];
+                    ay = q * weight[2*ng+g];
+                    az = q * weight[3*ng+g];
+                }
                 double u = slope * factor, v = curvature * factor * p;
                 double dot = x*ax + y*ay + z*az, d = dx*ax + dy*ay + dz*az;
                 double dp = amp*b + u*dot, dr = grad*b + u*d + v*dot;
@@ -182,44 +240,7 @@ static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars 
                 }
             }
         };
-        if (l == 0) {
-            put(0, 0.282094791773878143, 1., 0., 0., 0.);
-        } else if (l == 1) {
-            constexpr double p = 0.488602511902919921;
-            put(0, p, x, 1., 0., 0.);
-            put(1, p, y, 0., 1., 0.);
-            put(2, p, z, 0., 0., 1.);
-        } else if (l == 2) {
-            constexpr double d = 1.092548430592079070;
-            put(0, d, x*y, y, x, 0.,
-                0., 1., 0., 0., 0., 0.);
-            put(1, d, y*z, 0., z, y,
-                0., 0., 0., 0., 1., 0.);
-            put(2, 0.315391565252520002, 2*zz-xx-yy, -2*x, -2*y, 4*z,
-                -2., 0., 0., -2., 0., 4.);
-            put(3, d, x*z, z, 0., x,
-                0., 0., 1., 0., 0., 0.);
-            put(4, .5*d, xx-yy, 2*x, -2*y, 0.,
-                2., 0., 0., -2., 0., 0.);
-        } else {
-            constexpr double f = .590043589926643510, u = 2.890611442640554055;
-            constexpr double v = .457045799464465739, w = .373176332590115391;
-            double h = 4*zz-xx-yy, xy = x*y, xz = x*z, yz = y*z;
-            put(0, f, y*(3*xx-yy), 6*xy, 3*(xx-yy), 0.,
-                6*y, 6*x, 0., -6*y, 0., 0.);
-            put(1, u, x*y*z, yz, xz, xy,
-                0., z, y, 0., x, 0.);
-            put(2, v, y*h, -2*xy, h-2*yy, 8*yz,
-                -2*y, -2*x, 0., -6*y, 8*z, 8*y);
-            put(3, w, z*(2*zz-3*(xx+yy)), -6*xz, -6*yz, 3*(2*zz-xx-yy),
-                -6*z, 0., -6*x, -6*z, -6*y, 12*z);
-            put(4, v, x*h, h-2*xx, -2*xy, 8*xz,
-                -6*x, -2*y, 8*z, -2*x, 0., 8*x);
-            put(5, .5*u, z*(xx-yy), 2*xz, -2*yz, xx-yy,
-                2*z, 0., 2*x, -2*z, -2*y, 0.);
-            put(6, f, x*(xx-3*yy), 3*(xx-yy), -6*xy, 0.,
-                6*x, -6*y, 0., -6*x, 0., 0.);
-        }
+        shell_harmonics(put, l, x, y, z, xx, yy, zz);
     });
     if constexpr (reduce) {
         constexpr size_t threads = 128;
@@ -239,9 +260,17 @@ static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars 
                 fy = sycl::reduce_over_group(group, fy, sycl::plus<double>());
                 fz = sycl::reduce_over_group(group, fz, sycl::plus<double>());
                 if (lane == 0) {
-                    block.data[3*row] = fx;
-                    block.data[3*row+1] = fy;
-                    block.data[3*row+2] = fz;
+                    if constexpr (mgga) {
+                        // One group per active AO, panels in queue order.
+                        auto dst = gradient + size_t(3) * index[row];
+                        dst[0] += fx;
+                        dst[1] += fy;
+                        dst[2] += fz;
+                    } else {
+                        block.data[3*row] = fx;
+                        block.data[3*row+1] = fy;
+                        block.data[3*row+2] = fz;
+                    }
                 }
             });
     }
@@ -254,7 +283,7 @@ static bool spherical_ao(sycl::queue &queue, BasOffsets block, GTOValEnvVars env
                          int grid_step, int axis_step)
 {
     return spherical_panel<hessian, packed, false>(queue, block, env, global, local,
-        runs, bas, grid_step, axis_step, nullptr, nullptr, nullptr);
+        runs, bas, grid_step, axis_step, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 extern "C" int GDFTnlc_panel(int gradient, double *out, double *coords, int points,
@@ -278,7 +307,7 @@ extern "C" int GDFTnlc_panel(int gradient, double *out, double *coords, int poin
     try {
         auto eval = gradient ? spherical_panel<true, false, true> : spherical_panel<false, false, true>;
         return eval(stream, block, *env, global, local, runs, bas, grid_step, axis_step,
-                    weight, projected, partial) ? 0 : 1;
+                    weight, projected, partial, nullptr, nullptr) ? 0 : 1;
     } catch (const sycl::exception &err) {
         fprintf(stderr, "SYCL NLC panel failed: %s\n", err.what());
         return 2;

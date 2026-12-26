@@ -689,7 +689,10 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
     scattered on the same in-order queue. All indices use the sorted AO basis.
     """
     mol = opt._sorted_mol
-    kernel = getattr(libgdft, 'GDFT_rks_integrate', None)
+    # An older library writes all six AO Hessian planes in a gradient build.
+    directional = (getattr(libgdft, 'GDFT_rks_directional', None)
+                   if gradient is not None else None)
+    kernel = directional if directional is not None else getattr(libgdft, 'GDFT_rks_integrate', None)
     extended = kernel is not None
     if not extended:
         if gradient is not None:
@@ -733,7 +736,7 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
     desc = np.empty(len(rows), dtype=np.dtype([('points', np.int32), ('width', np.int32),
                     ('idx', np.uintp), ('shell', np.uintp), ('loc', np.uintp),
                     ('offsets', np.uintp)], align=True))
-    largest = 0
+    ao_size = 0
     for i, (pad, idx, sh, offsets, loc) in enumerate(rows):
         points = min(block_size, size - i * block_size)
         if (pad or not 0 < len(idx) <= n or len(sh) == 0 or len(loc) != len(sh) + 1
@@ -743,8 +746,13 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
             return False
         desc[i] = (points, len(idx), idx.data.ptr, sh.data.ptr, loc.data.ptr,
                    offsets.ctypes.data)
-        largest = max(largest, points * len(idx))
-    planes = 4
+        terms = 4 * points
+        if directional is not None:
+            # Three sums per 16 grid points, including a partial subgroup.
+            terms += 3 * ((points + 15) // 16)
+        elif gradient is not None:
+            terms = 10 * points
+        ao_size = max(ao_size, terms * len(idx))
     if gradient is not None:
         # Match the three caller-owned workspaces of the projected
         # derivative in the block loop. The weighted orbitals may use
@@ -755,11 +763,19 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
                 a.dtype != np.float64 or not a.flags.c_contiguous or a.size < count
                 for a, count in zip(gradient, required)):
             return False
-        planes = 10
-    if largest * planes >= 2**31 or 4 * nocc * block_size >= 2**31:
+    if ao_size >= 2**31 or 4 * nocc * block_size >= 2**31:
         return False
-    ao = cupy.empty(planes * largest, dtype=np.float64)
-    rho = cupy.empty((5, block_size), dtype=np.float64)
+    ao = cupy.empty(ao_size, dtype=np.float64)
+    # The PVC density kernel uses registers instead of rho. Fit a fresh
+    # sorted shell table into that budget. Keep the old entry points and
+    # their original scratch for other libraries and very narrow blocks.
+    shells = None
+    shell_size = 7 * len(mol._bas)
+    if (extended and (gradient is None or directional is not None)
+            and 0 < shell_size <= 5 * block_size and block_size <= 65536
+            and 0 < nocc <= n <= 65536 and size < 2**31):
+        shells = getattr(libgdft, 'GDFT_rks_shells', None)
+    rho = cupy.empty(shell_size if shells is not None else (5, block_size), dtype=np.float64)
     buffers = (grids.coords, grids.weights, coeff, potential, density, energy, ao,
                coeff_work, orbital_work, xc_work, rho, action, *matrix)
     pointers = np.asarray([v.data.ptr if v is not None else 0 for v in buffers], dtype=np.uintp)
@@ -780,6 +796,11 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
                 return False
         projection = np.asarray([*fields, orbital_work.size, weights], dtype=np.uintp)
         extra = (ptr(projection.ctypes.data),)
+        if shells is not None:
+            kernel = shells
+            extra += (ctypes.c_size_t(ao.size), ctypes.c_size_t(rho.size))
+        elif directional is not None:
+            extra += (ctypes.c_size_t(ao.size),)
     err = kernel(ptr(cupy.cuda.get_current_stream().ptr), ctypes.byref(opt.envs_cache),
                  ptr(mol._bas.ctypes.data), ptr(opt.l_ctr_offsets.ctypes.data),
                  runs, n, nocc, len(rows), ptr(desc.ctypes.data), ptr(pointers.ctypes.data),
@@ -918,7 +939,7 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
 
         # On a likely final build both the semilocal potential and its
         # derivative need the same four FP64 orbital arrays and XC weights.
-        # Evaluate the six second derivatives of the AOs in this pass too.
+        # Keep the ten-plane estimate for the block loop and older libraries.
         gradient = (getattr(ni, '_capture_xc_gradient', None) is grids
                     and _exact_rho and wb97mv is not None and rows_kernel is not None
                     and not with_lapl and xctype == 'MGGA'

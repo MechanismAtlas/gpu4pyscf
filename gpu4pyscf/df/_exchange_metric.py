@@ -297,13 +297,127 @@ def _exchange_coordinates(lib, u, scratch, bounds, index, weight):
     return u, weight
 
 
+class ExchangeGradientMap:
+    """Store U and sparse rows of C T instead of materializing C T U.
+
+    Only the one-device, retained mixed exchange fit uses this form. Its
+    inverse is the original unscaled L^-T from the checked factorization.
+    The subsequent balancing and screening of SCF panels must never write
+    into this array.
+    """
+
+    def __init__(self, factor, rows):
+        self.factor = factor
+        self.rows = rows
+        self.shape = rows.shape
+        # Preserve the dense admission test, even though U is smaller.
+        self.nbytes = 8 * rows.shape[0] * rows.shape[1]
+
+    @classmethod
+    def plan(cls, lib, factor, cart, rotation):
+        if not all(hasattr(lib, name) for name in (
+                'exchange_derivative_map_upper', 'exchange_derivative_map_rows',
+                'exchange_derivative_map_pairs')):
+            return None
+        m, n = cart.shape
+        if (not 0 < n <= 7168 or not n <= m <= 12288 or rotation.shape != (n, n)
+                or factor.shape != (n, n) or factor.dtype != np.float64
+                or not factor.flags.c_contiguous):
+            return None
+        rows = (cart @ rotation).tocsr()
+        rows.eliminate_zeros()
+        rows.sort_indices()
+        if (not rows.nnz or np.diff(rows.indptr).max() > 128
+                or not np.isfinite(rows.data).all()
+                or 12*rows.nnz + 4*(m+1) > 8*n*(m-n)):
+            return None
+        # Check the entire factor once. A bad triangular solve cannot be
+        # shared with the gradient, even if the Cholesky check passed.
+        flags = cp.empty(n, dtype=np.float64)
+        rc = lib.exchange_derivative_map_upper(
+            _pointer(factor), _pointer(flags), n, factor.size, n)
+        if rc:
+            raise RuntimeError(f'Exchange factor verification failed ({rc})')
+        if flags.get().any():
+            raise _Unsupported('Invalid upper exchange factor')
+        return cls(factor, rows)
+
+    def _expand(self, x, order):
+        m, n = self.shape
+        if (x.ndim != 2 or x.shape[0] != n or not 0 < x.shape[1] <= 65536
+                or x.dtype != np.float64 or not x.flags.c_contiguous):
+            raise ValueError('Invalid exchange gradient projection')
+        if order is not None:
+            if (order.shape != (m,) or order.dtype != np.int32
+                    or not np.array_equal(np.sort(order), np.arange(m))):
+                raise ValueError('Invalid gradient row order')
+            rows = self.rows[order]
+        else:
+            rows = self.rows
+        p = cp.asarray(np.ascontiguousarray(rows.indptr, dtype=np.int32))
+        idx = cp.asarray(np.ascontiguousarray(rows.indices, dtype=np.int32))
+        w = cp.asarray(np.ascontiguousarray(rows.data, dtype=np.float64))
+        k = x.shape[1]
+        out = cp.empty((m, k), dtype=np.float64)
+        operands = (p, idx, w, x, out)
+        rc = _library().exchange_derivative_map_rows(
+            *map(_pointer, operands), n, m, k, rows.nnz, *(a.size for a in operands))
+        if rc:
+            raise RuntimeError(f'Exchange gradient projection failed ({rc})')
+        return out
+
+    def dense(self, order=None):
+        """Materialize the unscreened map for a general gradient."""
+        return self._expand(self.factor, order)
+
+    @staticmethod
+    def _pairs(full, packed, pack):
+        m, o, _ = full.shape
+        rc = _library().exchange_derivative_map_pairs(
+            _pointer(full), _pointer(packed), m, o, full.size, packed.size, int(pack))
+        if rc:
+            raise RuntimeError(f'Symmetric pair conversion failed ({rc})')
+
+    def symmetric(self, fit, order):
+        """Apply U first, then C T. Return full pairs and the weighted triangle."""
+        m, n = self.shape
+        if (not isinstance(fit, cp.ndarray) or fit.ndim != 3 or fit.shape[0] != n
+                or fit.shape[1] != fit.shape[2] or not 0 < fit.shape[1] <= 361
+                or not fit.flags.c_contiguous or fit.dtype != np.float64):
+            return None
+        occ = fit.shape[1]
+        k = occ * (occ+1) // 2
+        pairs = cp.empty((n, k), dtype=np.float64)
+        self._pairs(fit, pairs, True)
+        z = cp.empty_like(pairs)
+        # Column-major DGEMM sees (U @ pairs).T. In a strip starting
+        # at i, the first i columns of every participating row are zero.
+        mkl = cp.cuda.cublas._onemkl()
+        block = 512
+        for i in range(0, n, block):
+            mkl.onemkl_dgemm(
+                0, 0, k, min(block, n-i), n-i, 1.,
+                int(pairs.data.ptr) + 8*i*k, k, int(self.factor.data.ptr) + 8*i*(n+1), n,
+                0., int(z.data.ptr) + 8*i*k, k)
+        del pairs
+        packed = self._expand(z, order)
+        del z
+        # The full matrix and the weighted packed rows have the same
+        # lifetimes as in the ordinary Cartesian Gram calculation.
+        full = cp.empty((m, occ, occ), dtype=np.float64)
+        self._pairs(full, packed, False)
+        return full, packed
+
+
 class ExchangeMetric:
-    """Workspace owned by one build. Only the dense gradient map outlives it."""
+    """Workspace owned by one build. The gradient map may outlive it."""
+    factor_gradient = False
     active = False
     term_bounds = False
     limit = 16384
     request_response = False
     probe_pairs = 0
+    map_room = 0
     response = None
 
     def prepare(self, aux, omega, lr, sr, available, pairs, batch, groups):
@@ -345,6 +459,11 @@ class ExchangeMetric:
                 extra = 4*pairs*(aux.mol.natm+1) + 2.e9
                 if resident + scratch + extra + 8.e9 < available:
                     self.probe_pairs = pairs
+            # An optional component-major fill needs one more sparse
+            # source-index map. Debit its exact bytes only if it fits.
+            self.map_room = available - resident - scratch - 8.e9
+            if self.probe_pairs:
+                self.map_room -= extra
             coef = self._prepare(lib, aux, omega, lr, sr)
         except (MemoryError, _Unsupported, np.linalg.LinAlgError):
             pass
@@ -389,10 +508,13 @@ class ExchangeMetric:
             solve_triangular(lower, cp.eye(n), lower=True, overwrite_b=True).T)
         del lower
         # U=L^-T, LL^T=T^T J T. Thus (T U)(T U)^T = J^-1.
-        # Retain C T U in the original Cartesian ordering for the gradient.
-        full = _right_product(u.T, rotation.T)
-        coef = aux.apply_C_dot(cp.ascontiguousarray(full.T), axis=0)
-        del full
+        # Retain the original Cartesian ordering for the gradient. A
+        # factored map needs only U on the device and sparse C T on the host.
+        coef = ExchangeGradientMap.plan(lib, u, cart, rotation) if self.factor_gradient else None
+        if coef is None:
+            full = _right_product(u.T, rotation.T)
+            coef = aux.apply_C_dot(cp.ascontiguousarray(full.T), axis=0)
+            del full
 
         # Balance the operands before bounding products. Powers of two
         # move the scale from U to C T without changing the dot products.
@@ -418,9 +540,11 @@ class ExchangeMetric:
         self.bounds = cp.empty((planes, nb, nk), dtype=np.float64)
         index, weight = _columns(cart @ (rotation @ sparse.diags(weights)))
         if self.term_bounds:
-            # The gradient map is complete. Reuse its unscaled inverse
-            # and the not-yet-filled bound array instead of new matrices.
-            scaled, weight = _exchange_coordinates(lib, scaled, u, self.bounds, index, weight)
+            # Never overwrite a retained inverse. Its extra work array
+            # fits in the space of the previous dense Cartesian map.
+            work = cp.empty_like(u) if isinstance(coef, ExchangeGradientMap) else u
+            scaled, weight = _exchange_coordinates(lib, scaled, work, self.bounds, index, weight)
+            del work
         rc = pack(_pointer(scaled), _pointer(self.inverse), _pointer(self.bounds), n, pitch)
         if rc:
             raise _Unsupported('Cannot pack the metric on this queue')
@@ -435,6 +559,34 @@ class ExchangeMetric:
         if self.panel.data.ptr % 64:
             raise _Unsupported('Unaligned input panel')
         return coef
+
+    def pack(self, out, scales, boundary, values, first):
+        """Pack four-pair scales and carry the partial block on the same queue."""
+        if not self.active:
+            return False
+        fn = getattr(_library(), 'exchange_pack_panel', None)
+        if fn is None:
+            return False
+        args = (out, scales, boundary, values)
+        for a, dtype in zip(args, (np.int16, np.float32, np.float64, np.float64)):
+            if (a.ndim != 2 or a.dtype != dtype or not a.flags.c_contiguous
+                    or not hasattr(a.data, 'ptr')):
+                return False
+        n, pairs = out.shape
+        rows = len(values)
+        groups = 16*((pairs+63)//64)
+        if (n != self.n or n > 7168 or not 0 < pairs <= 1 << 30
+                or scales.shape != (n, groups) or boundary.shape != (64, n)
+                or values.shape[1] != n or not 0 < rows <= 1 << 20
+                or not 0 <= first <= pairs-rows):
+            return False
+        rc = fn(*map(_pointer, args), n, pairs, groups, first, rows,
+                *(ctypes.c_int64(a.size) for a in args))
+        if rc == 1:
+            return False
+        if rc:
+            raise RuntimeError(f'PVC exchange pack failed ({rc})')
+        return True
 
     def project(self, raw, out):
         """Fuse Cartesian gather, change of coordinates and triangular multiply."""

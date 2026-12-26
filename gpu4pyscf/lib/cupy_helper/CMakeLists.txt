@@ -59,7 +59,7 @@ set_target_properties(cupy_helper PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR})
 
 if(USE_SYCL AND SYCL_ARCHITECTURES STREQUAL "pvc")
-  target_sources(cupy_helper PRIVATE exchange_project.cpp)
+  target_sources(cupy_helper PRIVATE exchange_project.cpp exchange_force.cpp)
   target_compile_definitions(cupy_helper PRIVATE GPU4PYSCF_PVC_EXCHANGE=1)
 endif()
 gpu4pyscf_configure_gpu_target(cupy_helper)

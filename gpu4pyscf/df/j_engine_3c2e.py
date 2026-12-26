@@ -41,6 +41,59 @@ def contract_int3c2e_auxvec(mol, auxmol, auxvec, int3c2e_opt=None):
     return int3c2e_opt.mol.apply_CT_mat_C(vj)
 
 
+def _charge_gradient_plan(opt):
+    """Select uncontracted s charges with a common Gaussian width."""
+    mol, aux = opt.mol, opt.auxmol
+    nc = aux.nbas
+    if (mol.omega or not 64 <= nc <= 16384 or aux.natm != nc or
+            not 0 < mol.nbas <= 46340 or
+            not 0 < len(opt.shl_pair_idx) <= 2**24 or
+            not 0 < len(opt._pair_class_spans) <= 128 or
+            not getattr(cp, '__gpu4pyscf_cupy_facade__', False) or
+            not hasattr(libvhf_md, 'sycl_charge_gradient')):
+        return None
+    from pyscf.gto.mole import NPRIM_OF
+    bas = opt._bas[mol.nbas:]
+    if (len(bas) != nc or np.any(bas[:, ANG_OF]) or
+            np.any(bas[:, NPRIM_OF] != 1) or
+            not np.array_equal(np.sort(bas[:, ATOM_OF] - mol.natm), np.arange(nc))):
+        return None
+    exp = opt._env[bas[:, PTR_EXP]]
+    if not (np.isfinite(exp[0]) and exp[0] > 0. and np.all(exp == exp[0])):
+        return None
+    order = opt._ll_all
+    spans = [(lo, hi, order[lo]) for lo, hi in opt._pair_class_spans]
+    if any(l < 0 or l > 6 or not np.all(order[lo:hi] == l) for lo, hi, l in spans):
+        return None
+    return float(exp[0]), np.asarray(spans, dtype=np.int32)
+
+
+def _charge_gradient(opt, tbl, out, response, dm, aux, stream):
+    """Compute the QM and charge terms together, or decline before writing."""
+    plan = _charge_gradient_plan(opt)
+    if plan is None:
+        return False
+    ak, spans = plan
+    nc = opt.auxmol.nbas
+    try:
+        scratch = cp.empty(24*nc, dtype=np.float64)
+    except cp.cuda.memory.OutOfMemoryError:
+        return False
+
+    def ptr(a):
+        return ctypes.c_void_p(a.data.ptr)
+
+    err = libvhf_md.sycl_charge_gradient(
+        ptr(out), ptr(response), ptr(dm), ptr(aux), ctypes.byref(tbl['envs']),
+        ptr(tbl['shl_pair_idx']), ptr(tbl['pair_loc']), ptr(tbl['pair_loc_p1']),
+        ptr(tbl['aux_xyz_loc']), ctypes.c_double(ak), len(opt.shl_pair_idx), nc,
+        ctypes.c_void_p(spans.ctypes.data), len(spans), ptr(scratch),
+        ctypes.c_size_t(scratch.size), ctypes.c_void_p(stream.ptr))
+    if err not in (0, 1):
+        raise RuntimeError('sycl_charge_gradient failed')
+    return err == 0
+
+
 def _radial_plan(mol, auxmol, pairs):
     """Use spatially ordered radial contractions for long Coulomb pair lists."""
     if (mol.omega or mol.mol.nao < 2048 or len(pairs) < 2**17 or len(pairs) >= 2**31
@@ -745,24 +798,26 @@ class Int3c2eOpt:
             if auxbasis_response:
                 dm_xyz = cp.empty(dm_xyz_size, dtype=np.float64)
                 _dm_to_Rt(mol, dm, shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz)
-            err = libvhf_md.contract_int3c2e_auxvec_p1_fused(
-                ctypes.cast(vj_p1.data.ptr, ctypes.c_void_p),
-                ctypes.cast(ej_aux.data.ptr, ctypes.c_void_p) if ej_aux is not None else ctypes.c_void_p(0),
-                ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p) if dm_xyz is not None else ctypes.c_void_p(0),
-                ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
-                ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
-                ctypes.c_int(sp_blocks), ctypes.c_int(ksh_blocks),
-                ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.cast(ksh_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-                ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-                ctypes.cast(pair_loc_p1.data.ptr, ctypes.c_void_p),
-                ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
-                ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(omega),
-                ctypes.c_void_p(stream.ptr))
-            if err != 0:
-                raise RuntimeError('contract_int3c2e_auxvec_p1_fused failed')
+            if not (auxbasis_response and _charge_gradient(
+                    self, tbl, vj_p1, ej_aux, dm_xyz, aux_xyz, stream)):
+                err = libvhf_md.contract_int3c2e_auxvec_p1_fused(
+                    ctypes.cast(vj_p1.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(ej_aux.data.ptr, ctypes.c_void_p) if ej_aux is not None else ctypes.c_void_p(0),
+                    ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p) if dm_xyz is not None else ctypes.c_void_p(0),
+                    ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
+                    ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
+                    ctypes.c_int(sp_blocks), ctypes.c_int(ksh_blocks),
+                    ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(ksh_offsets.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(pair_loc_p1.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
+                    ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
+                    ctypes.c_double(omega),
+                    ctypes.c_void_p(stream.ptr))
+                if err != 0:
+                    raise RuntimeError('contract_int3c2e_auxvec_p1_fused failed')
 
         ej = cp.zeros((mol.natm, 3), dtype=np.float64)
         ao_loc_gpu = cp.asarray(mol.ao_loc, dtype=np.int32)

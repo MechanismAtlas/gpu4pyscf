@@ -25,6 +25,9 @@
 
 #ifdef USE_SYCL
 #include "direct_fill.cuh"
+#ifdef GPU4PYSCF_CONTRACTED_FILL
+#include "contracted_fill.cuh"
+#endif
 #endif
 
 #define THREADS         256

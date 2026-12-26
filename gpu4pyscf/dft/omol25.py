@@ -314,7 +314,7 @@ def evaluate_omol25(
         mf.with_df._full_precision_gradient = precise or small or (grid_response and compact)
         mf.with_df._fp64_exchange_fit = compact
         mf.with_df._cache_exchange_panels = (
-            (compact or precise) and cderi_dtype == 'auto' and 1024 <= mol.nao <= 1600
+            (compact or precise) and cderi_dtype == 'auto' and 768 <= mol.nao <= 1600
             and not grid_response and _workspace is None)
         mf.with_df._refine_coulomb = (rks or spin_refine) and fused_polish
         mf.with_df._last_grad_ej = None
@@ -478,6 +478,8 @@ def evaluate_omol25(
             grids_fine._rks_block_size = 24576
         if spatial:
             grids_fine._spatial_block = grids_fine._rks_block_size = 4096
+            if cderi_dtype == 'auto':
+                grids_fine._centered_block = grids_fine._spatial_block
         grids_fine.build()
 
     use_coarse = (not (singlet_start or high_spin) and dm0 is None
@@ -500,6 +502,8 @@ def evaluate_omol25(
             grids_coarse._rks_block_size = 24576
         if spatial:
             grids_coarse._spatial_block = grids_coarse._rks_block_size = 4096
+            if cderi_dtype == 'auto':
+                grids_coarse._centered_block = grids_coarse._spatial_block
         grids_coarse.build()
         mf.grids = grids_coarse
         if coarse_j_auxbasis:
@@ -861,7 +865,7 @@ def evaluate_omol25(
             if 'occupied_k' not in st:
                 # A single reference panel set can amortize several
                 # occupied-only builds in the medium-size FP32 storage path.
-                incremental = (1024 <= mol.nao <= 1600 and cderi_dtype == 'auto'
+                incremental = (768 <= mol.nao <= 1600 and cderi_dtype == 'auto'
                                and not grid_response and _workspace is None)
                 st['occupied_k'] = OccupiedPotential(overlap, incremental=incremental)
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):

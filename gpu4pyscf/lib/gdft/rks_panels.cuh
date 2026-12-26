@@ -45,46 +45,6 @@ struct Projection {
 
 static_assert(sizeof(Projection) == 5 * sizeof(void *));
 
-// Contract the projected weights with the first and second AO derivatives.
-// Value and first derivatives can be interleaved by orbital. Hessians are
-// always six contiguous planes (xx, xy, xz, yy, yz, zz). Only one work
-// group writes each AO within a panel. Panels run on the in-order queue.
-template<bool packed>
-static void add_gradient(sycl::queue &q, const Work &w, const Panel &p, const Projection &f)
-{
-    constexpr int threads = 512;
-    int n = p.rows, g = p.points;
-    size_t plane = size_t(n) * g;
-    size_t row = packed ? 4 * g : g;
-    size_t step = packed ? g : plane;
-    q.parallel_for(sycl::nd_range<1>(size_t(n) * threads, threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            int i = it.get_group_linear_id(), lane = it.get_local_linear_id();
-            auto deriv = w.ao + i * row;
-            auto hess = w.ao + 4 * plane + size_t(i) * g;
-            auto weight = f.projected + i * row;
-            double x = 0., y = 0., z = 0.;
-            for (int t = lane; t < g; t += threads) {
-                auto a = deriv + t, h = hess + t;
-                double v = weight[t], vx = weight[t + step];
-                double vy = weight[t + 2 * step], vz = weight[t + 3 * step];
-                double xy = h[plane], xz = h[2 * plane], yz = h[4 * plane];
-                x += a[step] * v + h[0] * vx + xy * vy + xz * vz;
-                y += a[2 * step] * v + xy * vx + h[3 * plane] * vy + yz * vz;
-                z += a[3 * step] * v + xz * vx + yz * vy + h[5 * plane] * vz;
-            }
-            x = sycl::reduce_over_group(it.get_group(), x, sycl::plus<double>());
-            y = sycl::reduce_over_group(it.get_group(), y, sycl::plus<double>());
-            z = sycl::reduce_over_group(it.get_group(), z, sycl::plus<double>());
-            if (lane == 0) {
-                auto dst = f.gradient + size_t(3) * p.idx[i];
-                dst[0] += x;
-                dst[1] += y;
-                dst[2] += z;
-            }
-        });
-}
-
 #ifdef GPU4PYSCF_PVC_RKS
 // The leaves are the same 16 strided FP64 sums as GDFTcontract_rho_mgga.
 // Each lane computes one subtree in registers in the original pair order.
@@ -557,11 +517,100 @@ static bool try_forward(sycl::queue &q, const Work &w, const Projection &f, cons
 } // namespace pvc
 #endif
 
+#ifdef GPU4PYSCF_PVC_RKS
+namespace staged_ao {
+// Fused PVC density evaluation leaves the old 5 * block density scratch
+// idle. When the shell table fits, reserve only seven doubles per sorted
+// shell. Build the table afresh on the same queue before each integration.
+struct Shell {
+    double x, y, z, a0, c0;
+    int angular, nprim, exp, coeff;
+};
+static_assert(sizeof(Shell) == 7 * sizeof(double) && alignof(Shell) <= alignof(double));
+
+static bool prepare(sycl::queue &q, const GTOValEnvVars &env, const int *bas,
+                    const int *global, int runs, Shell *table)
+{
+    SphericalRuns info{};
+    for (int i = 0; i < runs; ++i) {
+        if (global[i] < 0 || global[i] >= global[i + 1] || global[i + 1] > env.nbas)
+            return false;
+        int off = global[i] * BAS_SLOTS;
+        info.end[i] = global[i + 1];
+        info.angular[i] = bas[off + ANG_OF];
+        info.nprim[i] = bas[off + NPRIM_OF];
+        if (info.nprim[i] < 1 || info.angular[i] < 0 || info.angular[i] > 3)
+            return false;
+    }
+    q.parallel_for(sycl::range<1>(env.nbas), [=](sycl::id<1> id) {
+        int b = id[0], i = 0;
+        while (i + 1 < runs && b >= info.end[i]) ++i;
+        int origin = env.bas_atom[b], a = env.bas_exp[b], c = env.bas_coeff[b];
+        table[b] = Shell{env.atom_coordx[origin], env.atom_coordx[origin + env.natm],
+                         env.atom_coordx[origin + 2 * env.natm], env.env[a], env.env[c],
+                         info.angular[i], info.nprim[i], a, c};
+    });
+    return true;
+}
+
+// A work item shares shell metadata across two points 256 columns apart.
+// The radial sum still follows primitive order in FP64. The directional
+// Hessian and the three per-subgroup sums use the existing derivative path.
+static void values(sycl::queue &q, const BasOffsets &block, const double *env,
+                   const Shell *table, int grid_step, int axis_step, bool packed)
+{
+    constexpr int width = 256, unroll = 2;
+    int ng = block.ngrids;
+    int tiles = (ng + width * unroll - 1) / (width * unroll);
+    q.parallel_for(sycl::nd_range<1>(size_t(block.nbas) * tiles * width, width),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            int group = item.get_group_linear_id();
+            int shell = group / tiles;
+            int first = (group % tiles) * width * unroll + item.get_local_linear_id();
+            const Shell &s = table[block.bas_indices[shell]];
+            int l = s.angular;
+            auto offset = block.ao_loc[shell];
+            size_t stride = packed ? size_t(ng) : size_t(block.nao) * ng;
+            size_t row = packed ? 4 * ng : ng;
+#pragma unroll
+            for (int rep = 0; rep < unroll; ++rep) {
+                int g = first + rep * width;
+                if (g >= ng) continue;
+                auto xyz = block.gridx + size_t(g) * grid_step;
+                double x = xyz[0] - s.x, y = xyz[axis_step] - s.y;
+                double z = xyz[size_t(2) * axis_step] - s.z;
+                double xx = x*x, yy = y*y, zz = z*z, rr = xx + yy + zz;
+                double radial = s.c0 * sycl::exp(-s.a0 * rr), slope = radial * s.a0;
+                auto a = env + s.exp, c = env + s.coeff;
+                for (int ip = 1; ip < s.nprim; ++ip) {
+                    double term = c[ip] * sycl::exp(-a[ip] * rr);
+                    radial += term;
+                    slope += term * a[ip];
+                }
+                slope *= -2.;
+                auto put = [=](int k, double factor, double p, double dx, double dy, double dz,
+                               double = 0., double = 0., double = 0.,
+                               double = 0., double = 0., double = 0.) {
+                    auto ptr = block.data + size_t(offset + k) * row + g;
+                    double amp = radial * factor, grad = slope * factor * p;
+                    ptr[0] = amp * p;
+                    ptr[stride] = amp * dx + grad * x;
+                    ptr[2 * stride] = amp * dy + grad * y;
+                    ptr[3 * stride] = amp * dz + grad * z;
+                };
+                shell_harmonics(put, l, x, y, z, xx, yy, zz);
+            }
+        });
+}
+} // namespace staged_ao
+#endif
+
+
 template<bool action>
 static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *bas,
                      const int *global, int runs, int nao, int occ, int count,
                      const Panel *panels, const Work &w, int grid_step, int axis_step,
-                     const Projection &f)
+                     const Projection &f, bool staged)
 {
     int pos = 0;
     for (int i = 0; i < count; ++i) {
@@ -577,17 +626,24 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
         data.nao = n;
         data.data = w.ao;
         // Interleave value and first derivatives by AO for one projection
-        // per direction. The Hessian keeps its six component planes.
+        // per direction. The gradient uses those four planes too.
         bool packed = action;
 #ifdef GPU4PYSCF_PVC_RKS
         if constexpr (!action)
             packed = nao >= 1024 && occ >= 96 && g >= 256 &&
                      mgga_pack::aligned_panel(w, nao, n, g);
 #endif
-        auto eval = f.gradient ? (packed ? spherical_ao<true, true> : spherical_ao<true, false>)
-                               : (packed ? spherical_ao<false, true> : spherical_ao<false, false>);
-        if (!eval(queue, data, env, global, p.offsets, runs, bas, grid_step, axis_step))
-            return 1;
+#ifdef GPU4PYSCF_PVC_RKS
+        if (staged) {
+            auto table = reinterpret_cast<const staged_ao::Shell *>(w.rho);
+            staged_ao::values(queue, data, env.env, table, grid_step, axis_step, packed);
+        } else
+#endif
+        {
+            auto eval = packed ? spherical_ao<false, true> : spherical_ao<false, false>;
+            if (!eval(queue, data, env, global, p.offsets, runs, bas, grid_step, axis_step))
+                return 1;
+        }
         bool projected = false;
 #ifdef GPU4PYSCF_PVC_RKS
         if (packed == action)
@@ -619,8 +675,14 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
                 onemkl_dgemm(0, 0, ld, n, occ, 1., f.weighted + size_t(k) * g * occ, ld,
                              w.coeff_block, occ, 0., f.projected + size_t(k) * g * n, ld);
             }
-            auto add = packed ? add_gradient<true> : add_gradient<false>;
-            add(queue, w, p, f);
+            // Recompute the radial terms and form H times the projected
+            // direction at each point. Only the three partial sums per
+            // subgroup follow the four AO planes needed by the potential.
+            auto add = packed ? spherical_panel<true, true, false, true>
+                              : spherical_panel<true, false, false, true>;
+            if (!add(queue, data, env, global, p.offsets, runs, bas, grid_step, axis_step,
+                     nullptr, f.projected, w.ao + size_t(4) * n * g, p.idx, f.gradient))
+                return 1;
         }
         if constexpr (action) {
             bool done = false;
@@ -645,24 +707,97 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
 }
 } // namespace rks_grid
 
-extern "C" int GDFT_rks_integrate(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
+static int submit_rks(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
                                const int *global, int runs, int nao, int occ, int count,
                                const rks_grid::Panel *panels, const rks_grid::Work *work,
-                               int grid_step, int axis_step, const rks_grid::Projection *extra)
+                               int grid_step, int axis_step, const rks_grid::Projection *extra,
+                               size_t ao_size, size_t shell_size)
 {
     if (!queue.is_in_order() || runs < 1 || runs > SphericalRuns::capacity ||
         occ < 1 || count < 1 || grid_step <= 0 || axis_step <= 0)
         return 1;
     try {
-        if (!extra || (extra->gradient && (!extra->weighted || !extra->projected)))
+        if (!extra || !panels || !work || !work->ao ||
+            (extra->gradient && (!extra->weighted || !extra->projected)))
             return 1;
+        // Check every descriptor before queuing the first panel. The widest
+        // panel need not have the most points. Sizes are counts of doubles.
+        if (ao_size != SIZE_MAX) {
+            for (int i = 0; i < count; ++i) {
+                const auto &p = panels[i];
+                if (p.rows <= 0 || p.rows > nao || p.points <= 0) return 1;
+                size_t g = p.points, terms = 4 * g;
+                if (extra->gradient) terms += 3 * ((g + 15) / 16);
+                if (terms > ao_size / size_t(p.rows)) return 1;
+            }
+        }
+#ifdef GPU4PYSCF_PVC_RKS
+        if (shell_size) {
+            // Reject invalid inputs before submitting the table or any AO block.
+            if (!env || !bas || !global || env->nbas < 1 || env->nbas > 65536 ||
+                !env->bas_atom || !env->atom_coordx || !env->bas_exp || !env->bas_coeff ||
+                !env->env || global[0] || global[runs] != env->nbas || !work->rho ||
+                uintptr_t(work->rho) % alignof(double) || shell_size < size_t(7) * env->nbas ||
+                ao_size == SIZE_MAX || nao < occ || nao > 65536)
+                return 1;
+            size_t total = 0;
+            for (int i = 0; i < count; ++i) {
+                const auto &p = panels[i];
+                total += p.points;
+                if (!p.idx || !p.shell || !p.ao_loc || !p.offsets || p.points > 65536 ||
+                    total > INT32_MAX || p.offsets[0] || p.offsets[runs] < 1 ||
+                    p.offsets[runs] > env->nbas || extra->orbital_size < size_t(4) * p.points * occ)
+                    return 1;
+                for (int k = 1; k <= runs; ++k)
+                    if (p.offsets[k] < p.offsets[k - 1]) return 1;
+            }
+            auto table = reinterpret_cast<rks_grid::staged_ao::Shell *>(work->rho);
+            if (!rks_grid::staged_ao::prepare(queue, *env, bas, global, runs, table))
+                return 1;
+        }
+#endif
         auto run = work->action ? rks_grid::integrate<true> : rks_grid::integrate<false>;
         return run(queue, *env, bas, global, runs, nao, occ, count, panels, *work,
-                   grid_step, axis_step, *extra);
+                   grid_step, axis_step, *extra, shell_size != 0);
     } catch (const std::exception &e) {
         fprintf(stderr, "SYCL error in GDFT_rks_integrate: %s\n", e.what());
         return 1;
     }
+}
+
+#ifdef GPU4PYSCF_PVC_RKS
+// Both sizes count doubles. This ABI uses Work::rho exclusively for shells.
+extern "C" int GDFT_rks_shells(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
+                               const int *global, int runs, int nao, int occ, int count,
+                               const rks_grid::Panel *panels, const rks_grid::Work *work,
+                               int grid_step, int axis_step, const rks_grid::Projection *extra,
+                               size_t ao_size, size_t shell_size)
+{
+    if (!shell_size) return 1;
+    return submit_rks(queue, env, bas, global, runs, nao, occ, count, panels, work,
+                      grid_step, axis_step, extra, ao_size, shell_size);
+}
+#endif
+
+extern "C" int GDFT_rks_directional(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
+                               const int *global, int runs, int nao, int occ, int count,
+                               const rks_grid::Panel *panels, const rks_grid::Work *work,
+                               int grid_step, int axis_step, const rks_grid::Projection *extra,
+                               size_t ao_size)
+{
+    return submit_rks(queue, env, bas, global, runs, nao, occ, count, panels, work,
+                      grid_step, axis_step, extra, ao_size, 0);
+}
+
+// The original ABI reserves ten AO planes for a gradient and four
+// otherwise. Either capacity covers the directional path, even for g=1.
+extern "C" int GDFT_rks_integrate(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
+                               const int *global, int runs, int nao, int occ, int count,
+                               const rks_grid::Panel *panels, const rks_grid::Work *work,
+                               int grid_step, int axis_step, const rks_grid::Projection *extra)
+{
+    return GDFT_rks_directional(queue, env, bas, global, runs, nao, occ, count, panels, work,
+                                grid_step, axis_step, extra, SIZE_MAX);
 }
 
 extern "C" int GDFT_rks_panels(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,

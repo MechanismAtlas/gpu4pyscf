@@ -30,6 +30,9 @@
 #include "unrolled_ejk_int3c2e_ip1.cu"
 #ifdef USE_SYCL
 #include "direct_ip1.cuh"
+#ifdef GPU4PYSCF_CONTRACTED_IP1
+#include "contracted_ip1.cuh"
+#endif
 #endif
 
 __global__ static

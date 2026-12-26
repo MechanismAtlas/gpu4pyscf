@@ -57,6 +57,25 @@ if (USE_SYCL)
   # overflow 256 GRFs at SIMD32; compile them with native PVC SIMD16 while keeping
   # 4-center rys_contract_k at SIMD32.
   if(SYCL_ARCHITECTURES MATCHES "pvc")
+    # Expand the small angular recurrences without adding a generated
+    # megabyte-scale header to the source tree. A standalone library
+    # build without Python keeps the general three-center evaluator.
+    find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      set(_generator "${CMAKE_CURRENT_SOURCE_DIR}/../_generate_contracted.py")
+      set(_terms "${CMAKE_CURRENT_BINARY_DIR}/contracted_terms.cuh")
+      set(_derivatives "${CMAKE_CURRENT_BINARY_DIR}/derivative_terms.cuh")
+      add_custom_command(OUTPUT "${_terms}" "${_derivatives}"
+        COMMAND "${Python3_EXECUTABLE}" -I -S "${_generator}" "${_terms}" "${_derivatives}"
+        DEPENDS "${_generator}" VERBATIM)
+      set_source_files_properties("${_terms}" "${_derivatives}" PROPERTIES HEADER_FILE_ONLY TRUE)
+      target_sources(gvhf_rys PRIVATE "${_terms}" "${_derivatives}")
+      set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/ejk_int3c2e_ip1.cu"
+        APPEND PROPERTY COMPILE_DEFINITIONS GPU4PYSCF_CONTRACTED_IP1)
+      set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/fill_int3c2e.cu"
+        APPEND PROPERTY COMPILE_DEFINITIONS GPU4PYSCF_CONTRACTED_FILL)
+    endif()
+
     set_source_files_properties(
       ${CMAKE_CURRENT_SOURCE_DIR}/fill_int3c2e.cu
       ${CMAKE_CURRENT_SOURCE_DIR}/ejk_int3c2e_ip1.cu

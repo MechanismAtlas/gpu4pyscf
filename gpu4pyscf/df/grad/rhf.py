@@ -295,17 +295,37 @@ def _dm_oo_from_b_mo(dfobj, b_mo_full, aux_sorting_grad, verbose=None, *, gram_a
     # Map dfobj._aux_coef_host from df_aux_sorting -> unsorted auxmol -> aux_sorting_grad
     df_sort = dfobj._aux_sorting
     aux_coef_df = _gradient_transform(dfobj)
+    factored = False
+    if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        from gpu4pyscf.df._exchange_metric import ExchangeGradientMap
+        factored = isinstance(aux_coef_df, ExchangeGradientMap)
+    if factored:
+        m = aux_coef_df.shape[0]
+        if not isinstance(df_sort, slice) or df_sort.indices(m) != (0, m, 1):
+            raise ValueError('Factored exchange requires the original auxiliary order')
     if isinstance(df_sort, slice):
         aux_coef_unsorted = aux_coef_df
     else:
         aux_coef_unsorted = aux_coef_df[df_sort]
     naux_sorted = aux_coef_unsorted.shape[0]
-    if isinstance(aux_coef_unsorted, cp.ndarray):
+    if factored or isinstance(aux_coef_unsorted, cp.ndarray):
         # Invert the small permutation once on the host. A general-purpose
         # device sort is much more expensive than this indexed assignment.
+        order = cp.asnumpy(aux_sorting_grad)
+        if factored and (order.shape != (naux_sorted,) or order.dtype.kind not in 'iu'
+                         or not np.array_equal(np.sort(order), np.arange(naux_sorted))):
+            raise ValueError('Invalid auxiliary ordering for the exchange gradient')
         indices = np.empty(naux_sorted, dtype=np.int32)
-        indices[cp.asnumpy(aux_sorting_grad)] = np.arange(naux_sorted, dtype=np.int32)
-        aux_coef_gpu = cp.ascontiguousarray(aux_coef_unsorted[cp.asarray(indices)])
+        indices[order] = np.arange(naux_sorted, dtype=np.int32)
+        if factored:
+            if gram_alpha is not None:
+                result = aux_coef_unsorted.symmetric(b_mo_full, indices)
+                if result is not None:
+                    full, packed = result
+                    return full, _auxiliary_gram(packed, gram_alpha)
+            aux_coef_gpu = aux_coef_unsorted.dense(indices)
+        else:
+            aux_coef_gpu = cp.ascontiguousarray(aux_coef_unsorted[cp.asarray(indices)])
     else:
         aux_coef_grad = np.empty_like(aux_coef_unsorted)
         aux_coef_grad[aux_sorting_grad] = aux_coef_unsorted
@@ -340,7 +360,71 @@ def _exchange_gradient_stripes(nao, rys, dm_tol):
     return 1
 
 
-def _exchange_gradient_plan(nao, groups, angular, offsets):
+def _contracted_gradient_available(mol, auxmol, env, omega, lr, sr, tol):
+    # The ordinary Rys kernel also supports alternate operators, smaller
+    # systems and caller-selected density screens. Keep it for those cases.
+    if (not hasattr(libvhf_rys, 'exchange_gradient_partition')
+            or not hasattr(libvhf_rys, 'exchange_gradient_contracted')
+            or os.getenv('GPU4PYSCF_KGRAD_DM_TOL')
+            or not (0. < abs(omega) < 100. and 0. < sr <= 4. and 0. < lr <= 4.
+                    and .2*sr <= lr <= 7.*sr and 1.e-12 < tol <= .1)
+            or not 0 < mol.natm <= 256 or not 0 < mol.nbas <= 32768
+            or not 0 < auxmol.nao <= 16384 or auxmol.natm != mol.natm):
+        return False
+    bas, values, loc = env._env_ref_holder[1:]
+    if (bas.dtype != np.int32 or values.dtype != np.float64 or loc.dtype != np.int32
+            or not all(t.flags.c_contiguous for t in (bas, values, loc))
+            or not 3 <= values.size <= 2**28 or int(env.nbas) != mol.nbas
+            or mol.nbas + auxmol.nbas > 65536 or bas.size != 8*(mol.nbas+auxmol.nbas)
+            or loc.size != mol.nbas + auxmol.nbas + 1):
+        return False
+    for shells in (mol._bas, auxmol._bas):
+        if (not len(shells) or shells[:, 2].min() < 1 or shells[:, 2].max() > 16
+                or (shells[:, 3] != 1).any()):
+            return False
+    return True
+
+
+def _contracted_gradient_partition(plan, jobs):
+    # At most 10 lower-triangular bra classes times 5 ket classes.
+    runs = np.empty((50, 5), dtype=np.int32)
+    if (plan.shape != (7, 4) or jobs.ndim != 2 or jobs.shape[1] != 4
+            or any(a.dtype != np.int32 or not a.flags.c_contiguous for a in (plan, jobs))):
+        raise ValueError('Invalid exchange gradient schedule')
+    ptr = ctypes.c_void_p
+    n = libvhf_rys.exchange_gradient_partition(
+        ptr(plan.ctypes.data), plan.size, ptr(jobs.ctypes.data), jobs.size,
+        ptr(runs.ctypes.data), runs.size)
+    if not 0 <= n <= len(runs):
+        raise RuntimeError('Invalid partition of exchange gradient jobs')
+    return runs[:n]
+
+
+def _contracted_gradient(runs, jobs, env, ij, loc, ksh, offset, density, out, aux, error,
+                         omega, lr, sr, tol):
+    bas, values, ao = env._env_ref_holder[1:]
+    arrays = (bas, values, ao, ij, loc, ksh, jobs, density, out, aux, error)
+    rows, cols = density.shape
+    stripes, natm, xyz = out.shape
+    if (xyz != 3 or aux.shape != out.shape or loc.size != ij.size+1
+            or runs.ndim != 2 or runs.shape[1] != 5 or not runs.flags.c_contiguous
+            or runs.dtype != np.int32 or jobs.ndim != 2 or jobs.shape[1] != 4
+            or any(a.dtype != np.int32 for a in (bas, ao, loc, ksh, jobs, error))
+            or ij.dtype != np.uint32 or any(a.dtype != np.float64 for a in (values, density, out, aux))
+            or any(not a.flags.c_contiguous for a in arrays)):
+        raise ValueError('Invalid contracted exchange derivative layout')
+    cap = np.array([x.size for x in arrays], dtype=np.int64)
+    ptr = ctypes.c_void_p
+    rc = libvhf_rys.exchange_gradient_contracted(
+        ptr(runs.ctypes.data), len(runs), *(ptr(x.data.ptr) for x in arrays),
+        ptr(cap.ctypes.data), int(env.nbas), bas.size//8, values.size, len(ij),
+        len(ksh)-1, len(jobs), rows, cols, int(offset), natm, stripes,
+        *(ctypes.c_double(v) for v in (abs(omega), lr, sr, tol)))
+    if rc:
+        raise RuntimeError(f'Contracted exchange gradient failed ({rc})')
+
+
+def _exchange_gradient_plan(nao, groups, angular, offsets, *, contracted=False):
     """Partition packed shell pairs without changing auxiliary row strides."""
     # Six direct launches plus the remaining general classes. Each row
     # specifies the job offset, job count, threads and auxiliary tile size.
@@ -362,6 +446,9 @@ def _exchange_gradient_plan(nao, groups, angular, offsets):
     jobs = np.empty((count, 4), dtype=np.int32)
     if build(*params, count, ptr(jobs.ctypes.data), stream) != count:
         raise RuntimeError('Inconsistent exchange gradient block count')
+    if contracted:
+        runs = _contracted_gradient_partition(plan, jobs)
+        return plan, cp.asarray(jobs), runs
     return plan, cp.asarray(jobs)
 
 
@@ -859,7 +946,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                 and (blksize >= 64 or (blksize >= 16 and sparse_bytes < mem_avail * .20))
                 and getattr(dfobj_cache, '_fixed_geometry', False)):
             from gpu4pyscf.df._sparse_exchange import ExchangeGradient
-            sparse = ExchangeGradient.plan(pair_addresses, dm_factor_r)
+            sparse = ExchangeGradient.plan(
+                pair_addresses, dm_factor_r, direct=(_use_kgrad_f32 and batch_size <= 32768
+                                                    and dm_factor_l is dm_factor_r))
         if sparse is not None:
             blksize = 64
         elif (can_reuse_cderi and shared and not _use_kgrad_f32 and j_factor == 0
@@ -932,6 +1021,17 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                                   dtype=np.int32)
         ejk = cp.zeros(shape)
         ejk_aux = cp.zeros(shape)
+        # Reuse scheduled buffers and screening, including the bounded
+        # shared-worker batches. Density generation and its precision
+        # precede this dispatch and remain independent of the schedule.
+        contracted = (groups is not None
+                      and (2048 <= nao <= 8192 or (
+                          can_reuse_cderi and shared and 256 <= nao < 2048))
+                      and j_factor == 0 and dm_factor_l is dm_factor_r
+                      and getattr(dfobj_cache, '_fixed_geometry', False)
+                      and _contracted_gradient_available(
+                          mol, auxmol, int3c2e_envs, omega, lr_factor, sr_factor, dm_tol))
+        status = cp.zeros(1, dtype=np.int32) if contracted else None
         pair_addr_i32 = cp.asarray(pair_addresses, dtype=np.int32)
         for kbatch, kend in zip(aux_splits[:-1], aux_splits[1:]):
             naux_in_batch = aux_offsets[kend] - aux_offsets[kbatch]
@@ -1031,9 +1131,17 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             invoke = kern
             if groups is not None:
                 schedule = _exchange_gradient_plan(
-                    nao, groups, uniq_l_ctr_aux[kbatch:kend, 0], ksh_offsets_cpu[kbatch:kend+1])
+                    nao, groups, uniq_l_ctr_aux[kbatch:kend, 0], ksh_offsets_cpu[kbatch:kend+1],
+                    contracted=contracted)
                 if schedule is not None:
-                    plan, jobs = schedule
+                    plan, jobs = schedule[:2]
+                    if contracted and len(schedule[2]):
+                        _contracted_gradient(
+                            schedule[2], jobs, int3c2e_envs, bas_ij_idx, ao_pair_loc,
+                            ksh_offsets_gpu[kbatch:kend+1], aux_ao_offset,
+                            compressed, ejk, ejk_aux, status, omega, lr_factor, sr_factor, dm_tol)
+                        if not plan[:, 1].any():
+                            continue
                     invoke = partial(libvhf_rys.sum_ejk_int3c2e_ip1_scheduled,
                                      ctypes.c_void_p(plan.ctypes.data),
                                      ctypes.c_void_p(jobs.data.ptr), *striped_args)
@@ -1058,6 +1166,10 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             if err != 0:
                 raise RuntimeError('int3c2e_ejk_ip1 failed')
+        if direct and _use_kgrad_f32:
+            sparse.check_projection()
+        if status is not None and int(status.get()[0]):
+            raise RuntimeError('Invalid shell data in contracted exchange gradient')
         buf = buf1 = buf2 = compressed = dm_tensor = tmp = None
         if stripes > 1:
             ejk = ejk.sum(axis=0)

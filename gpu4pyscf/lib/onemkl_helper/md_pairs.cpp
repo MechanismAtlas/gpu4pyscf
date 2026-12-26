@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <new>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -392,4 +393,40 @@ extern "C" int df_pair_addresses(const uint32_t *pairs, int count,
         }
     }
     return pos == size ? ndiag : -1;
+}
+
+// Two adjacent VNNI slots can share one 32-bit store when both
+// producers load their input into the same 32-column local tile.
+// The two output destinations of one input pair are independent.
+extern "C" int spk_adjacent_stores(int *loc, int pairs, int slots) {
+    if (!loc || pairs < 1 || pairs > 16000000 || slots <= 0 ||
+        slots > (1 << 24) || slots % 16 || uintptr_t(loc) % alignof(int))
+        return 0;
+    try {
+        std::vector<int> owner(slots / 2, -1);
+        int merged = 0;
+        for (int a = 0; a < 2 * pairs; ++a) {
+            const int k = loc[a];
+            if (k == -1) continue;
+            if (k < 0 || k >= slots) return -1;
+            int &last = owner[k >> 1];
+            if (last == -1) {
+                last = a;
+                continue;
+            }
+            if (last < 0 || loc[last] != (k ^ 1)) return -1;
+            if ((last >> 6) == (a >> 6)) {
+                const int lo = k & 1 ? last : a;
+                const int hi = k & 1 ? a : last;
+                loc[lo] |= (1 + ((hi >> 1) & 31)) << 24;
+                loc[hi] = -1;
+                ++merged;
+            }
+            last = -2;
+        }
+        return 1 + merged;
+    } catch (const std::bad_alloc &) {
+        // The table is allocated before making any changes.
+        return 0;
+    }
 }

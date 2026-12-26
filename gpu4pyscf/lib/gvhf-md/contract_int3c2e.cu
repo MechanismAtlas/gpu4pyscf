@@ -567,6 +567,65 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, Real *vj_out, const Real *dm
 
 #ifdef USE_SYCL
 #include "gvhf-md/md_direct.cuh"
+
+// The host provides consecutive ranges of pairs with identical total
+// angular momentum. Validate all ranges before submitting any work.
+// Return 1 only when the ordinary path can still run on untouched data.
+extern "C" int sycl_charge_gradient(
+    double *out, double *response, const double *dm, const double *aux,
+    const RysIntEnvVars *envs, const uint32_t *pairs, const int *dm_loc,
+    const int *loc, const int *aux_loc, double ak, int np, int nc,
+    const int *ranges, int nranges, double *scratch, size_t capacity,
+    cudaStream_t stream)
+{
+    if (!out || !response || !dm || !aux || !envs || !pairs || !dm_loc ||
+        !loc || !aux_loc || !ranges || !scratch || !(ak > 0.) ||
+        !sycl::isfinite(ak) || envs->nbas <= 0 || envs->nbas > 46340 ||
+        !envs->bas || !envs->env || np <= 0 || np > (1 << 24) ||
+        nc < 64 || nc > 16384 || capacity < size_t(24)*nc ||
+        nranges < 1 || nranges > 128)
+        return 1;
+    int start = 0;
+    for (int i = 0; i < nranges; ++i) {
+        const int *r = ranges + 3*i;
+        if (r[0] != start || r[1] <= start || r[1] > np || r[2] < 0 || r[2] > 6)
+            return 1;
+        start = r[1];
+    }
+    if (start != np) return 1;
+    try {
+        if (!stream.is_in_order() || !stream.get_device().ext_oneapi_architecture_is(
+                sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc))
+            return 1;
+        stream.memset(scratch, 0, sizeof(double)*24*nc);
+        md_direct::AuxArgs args = {out, scratch, dm, aux, loc, dm_loc, aux_loc};
+        for (int i = nranges - 1; i >= 0; --i) {
+            const int *r = ranges + 3*i;
+#define CHARGE_CASE(L) case L: md_direct::charge_gradient<L>(stream, *envs, args, \
+                                     pairs, r[0], r[1], nc, ak); break
+            switch (r[2]) {
+                CHARGE_CASE(0);
+                CHARGE_CASE(1);
+                CHARGE_CASE(2);
+                CHARGE_CASE(3);
+                CHARGE_CASE(4);
+                CHARGE_CASE(5);
+                CHARGE_CASE(6);
+            }
+#undef CHARGE_CASE
+        }
+        stream.parallel_for(sycl::range<1>(size_t(3)*nc), [=](sycl::id<1> it) {
+            int j = it[0];
+            double value = 0.;
+            for (int r = 0; r < 8; ++r) value += scratch[r*3*nc + j];
+            response[j] += value;
+        });
+    } catch (const std::exception &e) {
+        fprintf(stderr, "sycl_charge_gradient failed (%s)\n", e.what());
+        return 2;
+    }
+    return 0;
+}
 #endif
 
 __global__ static

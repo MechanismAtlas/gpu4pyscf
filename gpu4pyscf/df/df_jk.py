@@ -816,7 +816,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         # A near-converged RKS exchange build already forms B_L C_occ.
         # Contract its small occupied projection before forming the Gram matrix.
         # The gradient consumes it only for *identical* occupied factors.
-        occupied_fit = fit_work = None
+        occupied_fit = fit_work = split_fit = None
         if (with_k and getattr(dfobj, '_capture_occupied_fit', False) and
                 multi_gpu.num_devices == 1 and dm_factor_mode == 0 and
                 (_use_split_fp16 or cderi_dt == numpy.float64) and
@@ -1001,16 +1001,26 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                 elif scale is None:
                                     sparse.contract(rhok, a1, coarse=leading)
                                 else:
+                                    if (ib == 1 and occupied_fit is not None and not leading
+                                            and _use_split_fp16 and nao >= 3072):
+                                        from gpu4pyscf.df._sparse_exchange import SplitOccupiedFit
+                                        split_fit = SplitOccupiedFit.plan(
+                                            (fl_hi, fl_lo), (r_hi, r_lo), rhok, fit_work,
+                                            occupied_fit, 1. / (scale * _fp16_sc_fl[s, i0]))
+                                    keep = occupied_fit is not None and split_fit is None
                                     sparse.contract_split(
                                         r_hi, None if leading else r_lo, a1, scale,
-                                        out=rhok if occupied_fit is not None else None)
+                                        out=rhok if keep else None)
                                 if occupied_fit is not None:
                                     # Gradients need the original auxiliary order.
                                     start = offsets[ib]
                                     stop = start + len(cderi_tril)
-                                    from gpu4pyscf.df._sparse_exchange import project_occupied
-                                    fit_work = project_occupied(
-                                        rhok, fl_c, occupied_fit[start:stop], fit_work)
+                                    if split_fit is not None:
+                                        split_fit.apply(r_hi, r_lo, start, stop)
+                                    else:
+                                        from gpu4pyscf.df._sparse_exchange import project_occupied
+                                        fit_work = project_occupied(
+                                            rhok, fl_c, occupied_fit[start:stop], fit_work)
                                     occ_start += len(cderi_tril)
                             else:
                                 gemm_u16(0, 1, nocc, n_iL, nao, a1, fl_hi_p, nocc, c_hi_p, n_iL, 0.0, r_p, nocc)

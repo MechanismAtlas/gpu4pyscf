@@ -148,7 +148,7 @@ class DF(lib.StreamObject):
             self._rsh_parameters = (omega, lr_factor, sr_factor)
             local = None
             if omega and getattr(self, '_local_exchange_metric', False):
-                from gpu4pyscf.df._exchange_metric import ExchangeMetric
+                from gpu4pyscf.df._exchange_metric import ExchangeMetric, ExchangeGradientMap
                 local = ExchangeMetric()
                 local.request_response = getattr(self, '_request_exchange_response', False)
             res = _cholesky_eri(
@@ -166,7 +166,8 @@ class DF(lib.StreamObject):
                 except cp.cuda.memory.OutOfMemoryError:
                     # The exchange fit is complete. Only skip the preconditioner.
                     self._exchange_response = None
-            if isinstance(coef, cp.ndarray):
+            if (isinstance(coef, cp.ndarray)
+                    or (self._rotated_metric and isinstance(coef, ExchangeGradientMap))):
                 self._aux_coef_device, self._aux_coef_host = coef, None
             else:
                 self._aux_coef_device, self._aux_coef_host = None, coef
@@ -942,6 +943,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     if (local is not None and _is_sycl_build and num_devices == 1
             and sparse_aux and is_i16 and isinstance(aux_sorting, slice)
             and not needs_recontraction and num_batches >= 4 and use_gpu_memory is not False):
+        local.factor_gradient = device_transform and return_aux_coef
         aux_coef = local.prepare(auxmol, omega, lr_factor, sr_factor, mem_avail,
                                  cderi_npairs, batch_size, groups=16)
         if aux_coef is not None:
@@ -989,6 +991,10 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     retain = (device_transform and return_aux_coef and _is_sycl_build and on_gpu
               and num_devices == 1 and is_i16 and isinstance(aux_sorting, slice)
               and cderi_bytes + 4 * aux_coef.nbytes + 2.e9 < word_avail * 8)
+    if not retain and local is not None and local.factor_gradient:
+        from gpu4pyscf.df._exchange_metric import ExchangeGradientMap
+        if isinstance(aux_coef, ExchangeGradientMap):
+            aux_coef = aux_coef.dense()
     aux_coef_host_ret = aux_coef.get() if return_aux_coef and not retain else None
 
     if not on_gpu:
@@ -1404,8 +1410,17 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     work1 = cp.empty(naux_per_device * batch_size)
                     work_rec = cp.empty(naux_d * cderi_batch_size, dtype=gemm_dt) if is_i16 else None
 
+                contracted = None
+                if local is not None:
+                    from gpu4pyscf.df import _contracted_fill
+                    contracted = _contracted_fill.build(
+                        local, intopt, clone_context, ao_pair_offsets, _eval_j3c,
+                        omega, lr_factor, sr_factor)
                 for batch_id in range(num_batches):
-                    j3c = _eval_j3c(batch_id, out=work)
+                    if contracted is None:
+                        j3c = _eval_j3c(batch_id, out=work)
+                    else:
+                        j3c, project = contracted(batch_id, work)
                     p0, p1 = int(cderi_offsets[batch_id]), int(cderi_offsets[batch_id+1])
                     if needs_recontraction:
                         if _use_1t_trgemm:
@@ -1449,7 +1464,8 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                             else:
                                 j3c.dot(c, out=out[p0:p1])
                     if is_i16 and boundary is not None:
-                        _pack_auxiliary_block(out, out_sc, boundary, rec, p0)
+                        if local is None or not local.pack(out, out_sc, boundary, rec, p0):
+                            _pack_auxiliary_block(out, out_sc, boundary, rec, p0)
                     elif is_i16:
                         b_start = (p0 + 63) // 64
                         b_end = nblk_total if p1 == cderi_npairs else (p1 // 64)

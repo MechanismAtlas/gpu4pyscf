@@ -540,4 +540,74 @@ __global__ static void dm_radial_kernel(RysIntEnvVars envs, JKMatrix jk, int *sp
         density<l, a>(envs, jk, sp[p], sp[p + 1], k, pairs, loc, centers);
     });
 }
+// A group handles 128 AO pairs and visits the external charges in
+// blocks. The eight subgroups visit the blocks in different orders
+// to spread the atomic updates over the response array. L is the
+// total angular momentum of a pair. The auxiliary functions are all
+// uncontracted s shells with one common exponent.
+template<int L>
+static void charge_gradient(sycl::queue &queue, RysIntEnvVars envs, AuxArgs args,
+                            const uint32_t *pairs, int first, int last, int nc,
+                            double ak)
+{
+    constexpr int order = L + 1, count = nterms(order);
+    constexpr int width = 128, lanes = 16;
+    int batch = nc < 512 ? 48 : 192;
+    int nk = (nc + batch - 1) / batch;
+    size_t rows = (last - first + width - 1) / width;
+    sycl::nd_range<2> range({size_t(nk), rows*width}, {1, width});
+    queue.parallel_for(range, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = it.get_sub_group();
+        int row = it.get_group(1), group = sg.get_group_linear_id();
+        int lo = first + row*width + group*lanes;
+        if (lo >= last) return;
+        // Even the masked lanes of a partial subgroup enter the reductions.
+        int p = lo + sg.get_local_linear_id();
+        bool valid = p < last;
+        int u = valid ? p : lo;
+        int block = (int(it.get_group(0)) + 17*row + 11*group) % nk;
+        int k0 = block * batch;
+        int k1 = k0 + batch < nc ? k0 + batch : nc;
+        // Eight partial sums per charge keep short lists from contending.
+        double *partial = args.response + ((17*row + group) % 8) * (3*nc);
+        Pair center(envs, pairs[u]);
+        double inv = sycl::rsqrt(center.a + ak);
+        double theta = (center.a * ak) * inv * inv;
+        double factor = PI_FAC * (1./center.a) * (1./ak) * inv;
+        const double *d = args.dm + args.dm_loc[u];
+        double sum[count] = {};
+        for (int k = k0; k < k1; ++k) {
+            const int *b = envs.bas + (envs.nbas + k)*BAS_SLOTS;
+            const double *r = envs.env + b[PTR_BAS_COORD];
+            double x = center.x - r[0], y = center.y - r[1], z = center.z - r[2];
+            double g[order+1], v[count] = {};
+            boys_small::evaluate<order>(theta * (x*x + y*y + z*z), g);
+            double scale = factor;
+#pragma unroll
+            for (int i = 0; i <= order; ++i) {
+                g[i] *= scale;
+                scale *= -2.*theta;
+            }
+            accumulate<false,order,0>(v, args.aux + args.aux_loc[k], g, x, y, z);
+#pragma unroll
+            for (int j = 0; j < count; ++j) sum[j] += v[j];
+            double dx = 0., dy = 0., dz = 0.;
+            if (valid) derivative<L>(v, d, dx, dy, dz);
+            dx = sycl::reduce_over_group(sg, dx, sycl::plus<double>());
+            dy = sycl::reduce_over_group(sg, dy, sycl::plus<double>());
+            dz = sycl::reduce_over_group(sg, dz, sycl::plus<double>());
+            if (sg.leader()) {
+                double *dest = partial + 3*(b[ATOM_OF] - envs.natm);
+                atomicAdd(dest, dx);
+                atomicAdd(dest + 1, dy);
+                atomicAdd(dest + 2, dz);
+            }
+        }
+        if (valid) {
+            double *dest = args.out + args.loc[p];
+#pragma unroll
+            for (int j = 0; j < count; ++j) atomicAdd(dest + j, sum[j]);
+        }
+    });
+}
 } // namespace md_direct

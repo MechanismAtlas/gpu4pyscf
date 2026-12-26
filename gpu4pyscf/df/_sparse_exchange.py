@@ -87,6 +87,66 @@ def project_occupied(panel, coeff, out, work):
     return work
 
 
+class SplitOccupiedFit:
+    """Compute the symmetric occupied fit in the already split RKS build.
+
+    C and R=B C each have two scaled components. The ordinary projection
+    initializes the first panel and the FP32 work array. After that the
+    Gram update reads only the split R. The start of its idle FP32 buffer
+    can therefore hold both transposed halves of C for the entire build.
+    """
+
+    @classmethod
+    def plan(cls, coeff, panel, scratch, work, out, alpha):
+        launch = getattr(libdpnp_helper, 'spk_occupied_fit', None)
+        if launch is None or work is None or not _supported():
+            return None
+        n, occ = coeff[0].shape
+        if (not 3072 <= n <= 4096 or not 32 <= occ <= 512 or occ % 32 or
+                not 0. < alpha <= np.finfo(np.float32).max or len(out) < 1):
+            return None
+        layout = [(c, np.uint16, (n, occ)) for c in coeff]
+        layout.extend((r, np.uint16, (n, occ, 64)) for r in panel)
+        layout.extend(((scratch, np.float32, (n, occ, 64)),
+                       (work, np.float32, (occ, occ * 64)),
+                       (out, np.float32, (len(out), occ, occ))))
+        ranges = []
+        for a, dtype, shape in layout:
+            if (a.shape != shape or a.dtype != dtype or not a.flags.c_contiguous or
+                    a.data.ptr % 64):
+                return None
+            ranges.append((a.data.ptr, a.data.ptr + a.nbytes))
+        ranges.sort()
+        if any(a[1] > b[0] for a, b in zip(ranges, ranges[1:])):
+            return None
+        obj = cls()
+        obj.launch = launch
+        obj.operands = (*coeff, *panel, scratch, work)
+        obj.inputs = tuple(_ptr(a) for a in obj.operands)
+        obj.capacity = tuple(map(ctypes.c_size_t, (coeff[0].size, panel[0].size,
+                                                 2 * scratch.size, work.size)))
+        obj.n, obj.occ = n, occ
+        obj.first = True
+        obj.alpha = ctypes.c_float(alpha)
+        obj.out = out
+        return obj
+
+    def apply(self, high, low, start, stop):
+        # The caller owns the same split operands and scratch until the
+        # last auxiliary panel. Queue order makes previous reads complete
+        # before either of the two panel components is overwritten.
+        if not (0 <= start < stop <= len(self.out) and stop - start <= 64):
+            raise ValueError('Invalid occupied fit range')
+        if high.data.ptr != self.inputs[2].value or low.data.ptr != self.inputs[3].value:
+            raise RuntimeError('Split exchange workspace changed during contraction')
+        dest = self.out[start:stop]
+        if self.launch(*self.inputs, _ptr(dest), self.n, self.occ, stop - start,
+                       self.alpha, int(self.first), *self.capacity,
+                       ctypes.c_size_t(dest.size), _stream()):
+            raise RuntimeError('SYCL occupied fit contraction failed')
+        self.first = False
+
+
 class CenteredGram:
     """Keep one rounded projection H and its leading Gram matrix during SCF.
 
@@ -315,6 +375,7 @@ class Exchange:
 
     block = 64
     direct = False
+    _adjacent = False
 
     @classmethod
     def plan(cls, df, nao, nocc, available):
@@ -356,6 +417,14 @@ class Exchange:
         obj.pitch, obj.shift = pitch, shift
         obj.can_split = hasattr(libdpnp_helper, 'spk_split_gemm')
         obj.gather = cp.asarray(gather)
+        if (not direct and 2048 <= nao and cls.block == 64
+                and hasattr(libdpnp_helper, 'spk_decode_adjacent')):
+            merge = getattr(_index_library(), 'spk_adjacent_stores', None)
+            if merge is not None:
+                count = merge(_host_ptr(loc), len(loc), size)
+                if count < 0:
+                    raise ValueError('Invalid sparse AO pair map')
+                obj._adjacent = count > 1
         obj.loc = cp.asarray(loc)
         obj.meta = cp.asarray(meta, order='C')
         obj.ah = cp.zeros((padded, len(gather)), dtype=np.uint16)
@@ -381,7 +450,9 @@ class Exchange:
             self._panels = {}
             self._fit, self._scale = q, scale
             free = get_avail_mem(exclude_memory_pool=True)
-            cap = 1.95e9 if free < 34.e9 else 9.6e9
+            # Several workers can share a tile for smaller orbitals.
+            # Use the smaller budget even if this worker starts first.
+            cap = 1.95e9 if self.nao < 1024 or free < 34.e9 else 9.6e9
             self._panel_bytes = self.bh.nbytes + self.bl.nbytes
             self._capacity = min(int(cap // self._panel_bytes),
                                  (len(q) + self.block - 1) // self.block)
@@ -447,6 +518,11 @@ class Exchange:
                 err = libdpnp_helper.spk_pack_f32(
                     _ptr(sub if rows is None else q), *args, factor,
                     None if rows is None else _ptr(sub), _stream())
+            elif self._adjacent:
+                err = libdpnp_helper.spk_decode_adjacent(
+                    _ptr(sub if rows is None else q), _ptr(scales[p:] if rows is None else scales),
+                    *args, self.pitch, self.shift, factor, None if rows is None else _ptr(sub),
+                    len(bh), _stream())
             elif rows is None:
                 err = libdpnp_helper.spk_decode_group(
                     _ptr(sub), _ptr(scales[p:]), *args, self.pitch, self.shift, factor, _stream())
@@ -617,8 +693,10 @@ class PackedDoubleGradient:
 class ExchangeGradient:
     """Contract the second occupied factor directly into packed Rys order."""
 
+    _force = None
+
     @classmethod
-    def plan(cls, addr, coeff):
+    def plan(cls, addr, coeff, *, direct=False):
         nao, nocc = map(int, coeff.shape)
         if (nao > 8192 or not len(addr) or len(addr) * 3 > nao**2
                 or not _supported()):
@@ -626,6 +704,10 @@ class ExchangeGradient:
         mapping = _gradient_rows(cp.asnumpy(addr), nao)
         if mapping is None:
             return None
+        if direct and nao >= 2048:
+            projected = cls._projected(mapping, len(addr), coeff)
+            if projected is not None:
+                return projected
         obj = cls()
         obj.nao, obj.nocc = nao, nocc
         obj.padded = _align(nocc, 16)
@@ -639,8 +721,84 @@ class ExchangeGradient:
         obj.bl = cp.empty_like(obj.bh)
         return obj
 
+    @classmethod
+    def _projected(cls, mapping, pairs, coeff):
+        """Fuse the two split projections on PVC with a shared packed layout."""
+        n, occ = map(int, coeff.shape)
+        plan = getattr(libdpnp_helper, 'pvc_force_plan', None)
+        pack = getattr(libdpnp_helper, 'pvc_force_coeff', None)
+        project = getattr(libdpnp_helper, 'pvc_force_project', None)
+        if (plan is None or pack is None or project is None
+                or not 1 <= occ <= 1024 or not 1 <= n <= 8192
+                or not hasattr(libdpnp_helper, 'sycl_spgrad_project')):
+            return None
+        jobs, slots = mapping
+        m = len(jobs)
+        if (jobs.shape != (m, 2) or slots.shape != (m, 32)
+                or any(a.dtype != np.int32 or not a.flags.c_contiguous for a in mapping)):
+            return None
+        starts = np.empty((m, 5), dtype=np.int32)
+        loc = np.empty_like(slots)
+        host = (jobs, slots, starts, loc)
+        count = plan(*map(_host_ptr, host), n, pairs, m, *(int(a.size) for a in host))
+        # Four 8-row starts, one j, 32 scatter slots and four per-thread
+        # error flags must fit in the old two-index, 32-slot reservation.
+        if not 0 < count <= m or 41*count > 34*m:
+            return None
+        obj = cls()
+        obj.nao, obj.nocc, obj.count = n, occ, pairs
+        obj.padded = p = _align(occ, 16)
+        a = cp.zeros((_align(n, 32), p), dtype=np.float32)
+        a[:n, :occ] = coeff
+        obj.ah = cp.empty(a.shape, dtype=np.uint16)
+        obj.al = cp.empty_like(obj.ah)
+        rc = pack(_ptr(a), _ptr(obj.ah), _ptr(obj.al), int(a.shape[0]), p,
+                  int(a.size), int(obj.ah.size), int(obj.al.size), _stream())
+        if rc == 1:
+            return None
+        if rc:
+            raise RuntimeError(f'SYCL exchange force coefficient packing failed ({rc})')
+        del a
+        obj.bh = cp.empty((n, p, 64), dtype=np.uint16)
+        obj.bl = cp.empty_like(obj.bh)
+        obj._d_hi = cp.empty((64, p, p), dtype=np.uint16)
+        obj._d_lo = cp.empty_like(obj._d_hi)
+        obj.ij = cp.asarray(starts[:count])
+        obj.slots = cp.asarray(loc[:count])
+        if (any(x.data.ptr % 64 for x in (obj.bh, obj.bl, obj._d_hi, obj._d_lo))
+                or obj.slots.data.ptr % 32):
+            return None
+        obj._force_error = cp.zeros(4*count, dtype=np.uint32)
+        obj._force = project
+        return obj
+
+    def _project_force(self, density, alpha, out):
+        k = len(density)
+        if (not 0 < k <= 64 or density.shape != (k, self.nocc, self.nocc)
+                or density.dtype != np.float32 or not density.flags.c_contiguous
+                or out.shape != (self.count, k) or out.dtype != np.float64
+                or out.strides[1] != 8 or out.strides[0] % 8
+                or not k <= out.strides[0]//8 <= 32768):
+            raise ValueError('Invalid exchange force panel')
+        stride = int(out.strides[0]//8)
+        arrays = (self.ah, self.al, density, self._d_hi, self._d_lo, self.bh, self.bl,
+                  self.ij, self.slots, self._force_error)
+        span = ctypes.c_int64((self.count-1)*stride + k)
+        rc = self._force(*map(_ptr, arrays), _ptr(out), self.nao, self.nocc, self.padded,
+                         k, self.count, len(self.ij), stride, ctypes.c_float(alpha),
+                         *(int(a.size) for a in arrays), span, _stream())
+        if rc:
+            raise RuntimeError(f'SYCL exchange force projection failed ({rc})')
+
+    def check_projection(self):
+        # Check all panels after the last in-order launch. Use one readback.
+        if self._force is not None and np.any(self._force_error.get()):
+            raise RuntimeError('Invalid sparse exchange force index')
+
     def prepare_projection(self):
         """Reserve the transposed split density instead of a dense AO product."""
+        if self._force is not None:
+            return True
         self._project = getattr(libdpnp_helper, 'sycl_spgrad_project', None)
         if self._project is None or self.nocc > 1024:
             return False
@@ -649,6 +807,8 @@ class ExchangeGradient:
         return True
 
     def project(self, density, alpha, out):
+        if self._force is not None:
+            return self._project_force(density, alpha, out)
         # Factor the density into the same three split BF16 products.
         # The first projection writes both halves of the packed second
         # operand directly, including zeros on every ragged edge.
@@ -663,6 +823,8 @@ class ExchangeGradient:
         self._contract(dk, alpha, out)
 
     def contract(self, tmp, alpha, out):
+        if self._force is not None:
+            raise ValueError('A direct projection requires an occupied density')
         # Transpose and split the first contraction, zeroing both ragged
         # dimensions. The final output is a *view* of a wider Rys batch.
         dk = int(tmp.shape[0])
@@ -718,8 +880,20 @@ class ProjectionReference:
         reserve = 3 * size + (6.e9 if size <= 2.e9 else 25.e9)
         if (not isinstance(source, cp.ndarray) or source.dtype != np.float32
                 or not source.flags.c_contiguous or coeff.dtype != np.float64
-                or size > 6.4e9 or reserve >= available
-                or not hasattr(libdpnp_helper, 'spk_add_projection')):
+                or size > 6.4e9 or not hasattr(libdpnp_helper, 'spk_add_projection')):
+            return None
+        if reserve >= available and size > 2.e9:
+            # The full K contraction has ended. Its optional decoded
+            # panels and the reference below compete for HBM. Retain the
+            # raw integral tensor and prefer the occupied projection.
+            cache = getattr(df, '_sparse_exchange', None)
+            if (getattr(cache, '_fit', None) is source and
+                    (cache.nao, cache.nocc) == (nao, nocc) and cache._panels):
+                from gpu4pyscf.lib.cupy_helper import get_avail_mem
+                cache._panels.clear()
+                cache._capacity = 0
+                available = get_avail_mem(exclude_memory_pool=True)
+        if reserve >= available:
             return None
         try:
             exchange = Exchange.plan(df, nao, nocc, available - size)
