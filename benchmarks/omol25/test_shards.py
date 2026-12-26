@@ -282,8 +282,8 @@ class Shards(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Repeated JSON field'):
             shards.verify(self.out, self.result)
 
-    def seal(self, path, engine, rows, folder):
-        meta = dict(version=1, engine=engine, inputs=shards.digest(path), workers=6, tiles=1,
+    def seal(self, path, engine, rows, folder, workers=6):
+        meta = dict(version=1, engine=engine, inputs=shards.digest(path), workers=workers, tiles=1,
                     method='default')
         save(folder / 'checkpoint.json', [meta])
         prefix = hashlib.sha256(shards.encode(meta)).digest()
@@ -323,6 +323,93 @@ class Shards(unittest.TestCase):
         (stale / 'predictions.jsonl').write_bytes(previous.read_bytes())
         with self.assertRaisesRegex(ValueError, 'Unexpected result directory'):
             shards.verify(self.out, self.result)
+
+    def test_declared_recovery_layout(self):
+        self.split()
+        self.fill()
+        root = self.root / 'attempts'
+        opts = dict(inputs=self.src, recoveries=root)
+        with self.assertRaises(ValueError):
+            shards.verify(self.out, self.result, **opts)
+        root.mkdir()
+        self.assertEqual(shards.verify(self.out, self.result, **opts)['recovered_shards'], 0)
+        for name in ('w000000-r999999', 'w0-r1', 'w000000-r000000.old', 'w000000-r00000'):
+            for tree in (self.result, root):
+                with self.subTest(name=name, tree=tree):
+                    entry = tree / name
+                    entry.mkdir()
+                    with self.assertRaises(ValueError):
+                        shards.verify(self.out, self.result, **opts)
+                    entry.rmdir()
+        for name in (self.files()[0].stem, 'retry.jsonl'):
+            entry = root / name
+            entry.touch()
+            with self.assertRaises(ValueError):
+                shards.verify(self.out, self.result, **opts)
+            entry.unlink()
+        # Numbered attempts and a direct result cannot coexist for one shard.
+        (root / self.files()[0].stem).mkdir()
+        with self.assertRaisesRegex(ValueError, 'Mixed raw'):
+            shards.verify(self.out, self.result, **opts)
+
+    def test_join_worker_metadata(self):
+        import recovery
+        save(self.src, [geom(2 + 9*i) for i in range(4)])
+        shards.split(self.src, self.out, 1, workers=6)
+        source, = self.files()
+        a, b, c, d = load(source)
+        self.assertTrue(all(shards.bucket(g, 6, False)[0] == 6 for g in (a, b, c, d)))
+        retry = self.root / 'retry.jsonl'
+        save(retry, [b, c, d])
+        root = self.root / 'attempts'
+        one = root / source.stem / '1'
+        two = one.with_name('2')
+        folder = self.result / source.stem
+        for path in (one, two, folder):
+            path.mkdir(parents=True)
+        joined = folder / 'predictions.jsonl'
+        expected = 'a' * 64
+        opts = dict(inputs=self.src, recoveries=root, engine=expected)
+
+        def item(g, i, k):
+            return dict(pred(g), start=float(i), end=i+1., seconds=.5, tile=0,
+                        worker=0, cycles=3, limit=k)
+
+        failed = dict(item(b, 1, 6), converged=False, cycles=0)
+        del failed['energy_Ha'], failed['gradient_Ha_Bohr']
+        # The failed SCF must still obey the first attempt's worker limits.
+        # The retry lowers the cap, and its clock starts again at zero.
+        def replay(first=failed, change=None, drop=None):
+            self.seal(source, expected, [item(a, 0, 6), first], one)
+            with (one / 'predictions.jsonl').open('ab') as fp:
+                fp.write(b'{"id":')
+            batch = [item(g, i, 2) for i, g in enumerate((b, c, d))]
+            if change:
+                batch[1].update(change)
+            if drop:
+                del batch[1][drop]
+            self.seal(retry, expected, batch, two, workers=2)
+            joined.unlink(missing_ok=True)
+            recovery.recover(source, [one, two], joined, join=True)
+            return shards.verify(self.out, self.result, **opts)
+
+        self.assertEqual(replay()['recovered_shards'], 1)
+        self.assertEqual([r['source_attempt'] for r in load(joined)], [1, 2, 2, 2])
+        for bad in (dict(limit=1), dict(seconds=1.5), dict(start=.5), dict(seconds=0.)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    replay(change=bad)
+                with self.assertRaises(ValueError):
+                    replay(first=dict(failed, **bad))
+        with self.assertRaises(ValueError):
+            replay(drop='seconds')
+        stats = dict(attempted=3, converged=3, tiles=1, launched_workers=[2])
+        save(two / 'summary.json', [stats])
+        self.assertEqual(replay()['records'], 4)
+        for bad in (dict(tiles=2), dict(launched_workers=[1]), dict(launched_workers=[3])):
+            save(two / 'summary.json', [dict(stats, **bad)])
+            with self.assertRaises(ValueError):
+                replay()
 
     def test_join_replays_attempts(self):
         try:

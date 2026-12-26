@@ -42,6 +42,10 @@ For restartable runs, add --checkpoint to pool.py on **every attempt**, keep the
 
 Include only recovered shard names in the attempts directory. Number each shard's attempts consecutively from 1. If the pending count is zero, skip the second calculation and supply only the first directory to join. Verification rebuilds each join in temporary space and compares the result byte for byte. Size temporary space for one joined shard in addition to the ID index. All other shard directories still require a clean summary. No timing or throughput is assigned to a join.
 
+When --recoveries is set, its directory must exist and every entry must be a planned shard directory containing numbered attempts. Keep retry input files and unrelated logs outside that directory. A shard without an entry there is checked as a direct result. In the results directory, every name matching `w*-r*` must be a canonical planned shard directory.
+
+The verifier checks worker time intervals and per-geometry limits separately within each attempt, including calculations later retried. The same worker on a later attempt can start on a different clock. An attempt may lower its worker cap. Stopped attempts may have no prediction file or an incomplete final line. Keep any original pool summaries with their attempts.
+
 Use --engine with the expected 64-character implementation SHA-256 from the trusted checkpoint to require one implementation across every shard, including retries. Without this option, plain pool results are accepted, and the verifier checks agreement between any available checkpoints. These digests detect mismatches and accidental damage. They do not authenticate an untrusted producer. Preserve the original files until verification and comparison against independent reference data are complete.
 
 ## Single-node scheduler check

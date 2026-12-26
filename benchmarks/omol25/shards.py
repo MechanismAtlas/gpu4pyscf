@@ -220,14 +220,32 @@ def completed(folder, count, counts, workers):
             or not 1 <= stats['tiles'] <= 12 or stats.get('by_worker_limit') != counts
             or any(type(v) is not int for v in stats['by_worker_limit'].values())):
         raise ValueError(f'Invalid pool summary in {folder}')
+    return stats, worker_caps(folder, stats, workers)
+
+
+def worker_caps(folder, stats, workers):
     caps = stats.get('launched_workers', [workers] * stats['tiles'])
     if (not isinstance(caps, list) or len(caps) != stats['tiles']
             or any(type(k) is not int or k not in (1, 2, 3, 4, 6) or k > workers for k in caps)):
         raise ValueError(f'Invalid worker counts in {folder}')
-    return stats, caps
+    return caps
 
 
-def timing(folder, stats, events, count):
+def worker_interval(folder, row, limit, caps, events):
+    start = scalar(row.get('start'))
+    end = scalar(row.get('end'))
+    if (any(type(row.get(k)) is not int for k in ('worker', 'tile', 'cycles', 'limit'))
+            or not 0 <= row['tile'] < len(caps)
+            or row['cycles'] < 0 or (row['converged'] and row['cycles'] == 0)
+            or row['limit'] != limit
+            or not 0 <= row['worker'] < limit <= caps[row['tile']]
+            or not 0 <= start < end or not 0 < scalar(row.get('seconds')) <= end-start):
+        raise ValueError(f"Invalid worker data for {row.get('id')} in {folder}")
+    events[row['tile']].extend([(start, 1, row['worker'], limit),
+                                (end, -1, row['worker'], limit)])
+
+
+def check_intervals(folder, events):
     # End events sort before new starts at the same timestamp.
     for sequence in events.values():
         active = set()
@@ -238,6 +256,10 @@ def timing(folder, stats, events, count):
                 raise ValueError(f'Overlapping work or memory classes in {folder}')
             else:
                 active.add((worker, k))
+
+
+def timing(folder, stats, events, count):
+    check_intervals(folder, events)
     wall = (max(e[0] for seq in events.values() for e in seq)
             - min(e[0] for seq in events.values() for e in seq))
     total = scalar(stats.get('end_to_end_s'))
@@ -252,7 +274,33 @@ def timing(folder, stats, events, count):
             raise ValueError(f'Inconsistent setup or teardown time in {folder}')
 
 
-def recovered(folder, runs, inputs, plan, sha, scratch):
+def attempt_intervals(folder, limits, workers):
+    # recover() checked the seals and retry sequence. Recheck the scheduling
+    # of each attempt separately, including SCF failures that were retried.
+    meta = parse((folder / 'checkpoint.json').read_bytes())
+    stats = folder / 'summary.json'
+    caps = [workers] * meta['tiles']
+    if stats.exists():
+        summary = parse(stats.read_bytes())
+        if type(summary.get('tiles')) is not int or summary['tiles'] != meta['tiles']:
+            raise ValueError(f'Invalid attempt tile count in {folder}')
+        caps = worker_caps(folder, summary, workers)
+    path = folder / 'predictions.jsonl'
+    if not path.exists():
+        return  # Interrupted before the pool could write its first record.
+    events = defaultdict(list)
+    with path.open('rb') as fp:
+        for line in fp:
+            if not line.endswith(b'\n'):
+                break  # recover() permits one torn final line in a stopped run.
+            row = parse(line)
+            # A retry may lower its worker cap without changing the geometry.
+            limit = min(workers, limits[row['id']])
+            worker_interval(folder, row, limit, caps, events)
+    check_intervals(folder, events)
+
+
+def recovered(folder, runs, inputs, plan, sha, scratch, limits):
     # A joined file has no single elapsed time. Require the stopped attempts
     # themselves and compare every byte against a fresh offline reconstruction.
     from recovery import recover
@@ -268,6 +316,8 @@ def recovered(folder, runs, inputs, plan, sha, scratch):
                 or info['source_sha256'] != sha or max(info['workers']) > plan['workers']
                 or digest(actual) != digest(folder / 'predictions.jsonl')):
             raise ValueError(f'Invalid joined predictions in {folder}')
+    for path, cap in zip(attempts, info['workers']):
+        attempt_intervals(path, limits, cap)
     return info['engine']
 
 
@@ -311,16 +361,7 @@ def predictions(folder, batch, limits, plan, sha):
                            for x in grad)):
                 raise ValueError(f'Incomplete or invalid result for {uid}')
             values(batch[uid], row)
-            start = scalar(row.get('start'))
-            end = scalar(row.get('end'))
-            if (any(type(row.get(k)) is not int for k in ('worker', 'tile', 'cycles', 'limit'))
-                    or not 0 <= row['tile'] < len(caps) or row['cycles'] <= 0
-                    or row['limit'] != limits[uid]
-                    or not 0 <= row['worker'] < row['limit'] <= caps[row['tile']]
-                    or not 0 <= start < end or not 0 < scalar(row.get('seconds')) <= end-start):
-                raise ValueError(f'Invalid worker data for {uid}')
-            events[row['tile']].extend([(start, 1, row['worker'], row['limit']),
-                                        (end, -1, row['worker'], row['limit'])])
+            worker_interval(folder, row, limits[uid], caps, events)
             seen.add(uid)
     if seen != batch.keys():
         raise ValueError(f'Incomplete predictions in {path}')
@@ -343,6 +384,25 @@ def expected(inputs, plan):
         raise ValueError('Unexpected additional input')
 
 
+def check_layout(root, plan, attempts=False):
+    # Every entry declaring a recovery must name a planned shard. For a
+    # results tree, also reject malformed names matched by a shard export.
+    if not root.is_dir():
+        raise ValueError(f'Expected a directory at {root}')
+    entries = root.iterdir() if attempts else root.glob('w*-r*')
+    for entry in entries:
+        match = re.fullmatch(r'w([0-9]{6,})-r([0-9]{6,})', entry.name)
+        if match and entry.is_dir():
+            wave, rank = map(int, match.groups())
+            n, waves = plan['records'], plan['waves']
+            count = n // waves + int(wave < n % waves)
+            if (wave < waves and rank < min(count, plan['ranks'])
+                    and entry.name == shard_name(wave, rank)):
+                continue
+        kind = 'recovery' if attempts else 'result'
+        raise ValueError(f'Unexpected {kind} directory {entry.name}')
+
+
 def verify(directory, results=None, scratch=None, inputs=None, recoveries=None, engine=None):
     if (recoveries is not None or engine is not None) and results is None:
         raise ValueError('Recovery or engine check requires results')
@@ -360,16 +420,10 @@ def verify(directory, results=None, scratch=None, inputs=None, recoveries=None, 
     replay = expected(inputs, plan) if inputs is not None else None
     total = joined = 0
     implementations = set()
-    # A stale result from a larger layout must not enter a later glob-based export.
     if results is not None:
-        for entry in results.glob('w*-r*'):
-            match = re.fullmatch(r'w([0-9]{6,})-r([0-9]{6,})', entry.name)
-            if match:
-                w, r = map(int, match.groups())
-                count = plan['records']//plan['waves'] + int(w < plan['records']%plan['waves'])
-                if (w >= plan['waves'] or r >= min(count, plan['ranks'])
-                        or entry.name != shard_name(w, r)):
-                    raise ValueError(f'Unexpected result directory {entry.name}')
+        check_layout(results, plan)
+    if recoveries is not None:
+        check_layout(recoveries, plan, attempts=True)
     with index.open('rb') as fp, identities(scratch, plan['distinct']) as check:
         for wave in range(plan['waves']):
             count = plan['records']//plan['waves'] + int(wave < plan['records']%plan['waves'])
@@ -399,7 +453,7 @@ def verify(directory, results=None, scratch=None, inputs=None, recoveries=None, 
                     runs = recoveries / name if recoveries is not None else None
                     if runs is not None and runs.is_dir():
                         actual = recovered(results / name, runs, directory / (name + '.jsonl'),
-                                           plan, h.hexdigest(), scratch)
+                                           plan, h.hexdigest(), scratch, limits)
                         joined += 1
                     else:
                         actual = predictions(results / name, batch, limits, plan, h.hexdigest())
