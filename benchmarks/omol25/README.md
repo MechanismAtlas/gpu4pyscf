@@ -259,6 +259,13 @@ take a new record from the same packing group immediately. Before a tile
 changes groups, all of its active workers release their arrays. Each
 process keeps its runtime but computes a new SCF and gradient for every
 record. No worker reads target values.
+For a shard within a single window, the parent estimates how many
+tiles to assign to each group. It starts only the processes those tiles
+need. Each tile can begin as soon as its own workers are ready. The
+parent waits for surplus processes to exit before it assigns a heavier
+group to a tile. For longer streams the workers remain available for
+later windows.
+
 The default window is 4,096 records. The input reader also keeps a set
 of IDs for the whole shard to reject duplicates.
 
@@ -269,6 +276,18 @@ and teardown. Only comparisons against reference data establish accuracy.
 Nonconvergence produces a complete output with a nonzero exit status.
 Treat a directory without a summary as incomplete. Keep the failed run
 for diagnosis and use a fresh directory for a retry.
+
+### Splitting and recovering large runs
+
+Use the [sharding and recovery guide](SHARDS.md) to prepare independent
+node inputs and verify a complete result set. For recoverable runs,
+add `--checkpoint` to the original `pool.py` command. Preserve the
+original ordered inputs and use the same implementation for retries.
+Run recovery only after the failed attempt has stopped. An incomplete
+last line has no credit, and the retry input includes any missing or
+unconverged frame. Joined predictions preserve their source attempt.
+Report the total allocation time spent on all attempts separately.
+A recovered file has no standalone throughput measurement.
 
 ### Reading the comparison
 

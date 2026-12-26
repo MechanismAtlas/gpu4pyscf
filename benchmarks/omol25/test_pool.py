@@ -154,6 +154,63 @@ class Dispatch(unittest.TestCase):
         for i, pipe in enumerate(pipes[0]):
             self.assertEqual(pipe.send.call_args.args[0]['id'], str(i))
 
+    def test_reopen_unused_rank_after_window_change(self):
+        # Start one light job, then one job that needs an entire tile.
+        # The next window again supplies enough work for a second light job.
+        windows = [pool.plan([record(0, 4)], 2), pool.plan([record(1, 64)], 2),
+                   pool.plan([record(i, 4) for i in range(2, 6)], 2)]
+        pipes = [[Mock(), Mock()], [Mock(), Mock()]]
+        with patch.object(pool, 'wait', return_value=[]):
+            with self.assertRaises(TimeoutError):
+                list(pool.dispatch(windows, pipes, 0.))
+        self.assertEqual(pipes[0][0].send.call_args.args[0]['id'], '0')
+        self.assertEqual(pipes[1][0].send.call_args.args[0]['id'], '1')
+        self.assertIsNotNone(pipes[0][1].send.call_args)
+        self.assertEqual(pipes[0][1].send.call_args.args[0]['id'], '2')
+        pipes[1][1].send.assert_not_called()
+
+    def test_complete_shard_limits(self):
+        # Three classes with work shares of 1 / 4, 1 / 2, 1 / 4.
+        q = {k: [(50, i, {}) for i in range(n)]
+             for k, n in ((1, 2), (2, 4), (4, 2))}
+        self.assertEqual(sorted(pool.tile_limits(q, 8)), [1, 1, 2, 2, 2, 2, 4, 4])
+        self.assertEqual(pool.tile_limits(q, 1), [4])
+        self.assertEqual(pool.tile_limits({2: q[2]}, 4), [2] * 4)
+        # A very rare class still gets a tile.
+        q[6] = [(5, 0, {})]
+        self.assertIn(6, pool.tile_limits(q, 3))
+
+    def test_whole_tile_downgrade(self):
+        self.args.window = 100
+        self.args.tiles = 1
+        inputs = [record(i, n) for i, n in enumerate([64, 43, 7, 7, 7, 7, 7, 43, 64])]
+        with self.args.inputs.open('x') as fp:
+            for row in inputs:
+                labels.emit(fp, row)
+        self.assertTrue(pool.run(self.args, worker=simulate))
+        results = list(labels.records([self.args.output / 'predictions.jsonl']))
+        self.assertEqual(len(results), len(inputs))
+        self.assertEqual([r['limit'] for r in results], [4] * 5 + [2] * 2 + [1] * 2)
+        self.assertEqual({r['id'] for r in results}, {g['id'] for g in inputs})
+        stats = json.loads((self.args.output / 'summary.json').read_text())
+        self.assertEqual(stats['launched_workers'], [4])
+        self.assertAlmostEqual(stats['setup_s'] + stats['evaluation_wall_s'] +
+                               stats['teardown_s'], stats['end_to_end_s'])
+
+    def test_larger_future_window(self):
+        # The first window only sees k=1. A later one needs k=4.
+        self.args.window = 2
+        inputs = [record(i, n) for i, n in enumerate([64, 65, 6, 6, 6, 43])]
+        with self.args.inputs.open('x') as fp:
+            for row in inputs:
+                labels.emit(fp, row)
+        self.assertTrue(pool.run(self.args, worker=simulate))
+        stats = json.loads((self.args.output / 'summary.json').read_text())
+        self.assertEqual(stats['attempted'], 6)
+        self.assertEqual(stats['launched_workers'], [4, 4])
+        self.assertEqual(stats['by_worker_limit'], {'1': 2, '2': 1, '4': 3})
+
+
     def test_duplicate_across_windows(self):
         self.args.tiles = self.args.workers = self.args.window = 1
         row = json.dumps(record(11)) + '\n'

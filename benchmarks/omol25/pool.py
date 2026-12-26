@@ -1,8 +1,8 @@
 # Licensed under the Apache License, Version 2.0.
 """Run an independent shard of geometry records on one Aurora node.
 
-Every frame is independent. Within a tile, all workers leave a more
-memory-intensive class before additional workers start the next class.
+Every frame is independent. A tile drains all its workers before a change
+in memory class. A shard that fits in one window can specialize its tiles.
 The scheduler only uses elements, dimensions, charge and spin to order jobs.
 """
 
@@ -10,7 +10,7 @@ import argparse
 from collections import Counter, defaultdict
 from functools import lru_cache, partial
 import gc
-from itertools import islice
+from itertools import chain, islice
 import json
 import multiprocessing as mp
 from multiprocessing.connection import wait
@@ -77,6 +77,30 @@ def plan(rows, cap, grid_response=False):
     return dict(sorted(levels.items()))
 
 
+def tile_limits(levels, tiles):
+    """Right-size persistent worker counts for one complete shard.
+
+    Give each memory class enough eligible tiles for its approximate
+    share of the work. A tile capable of k workers can also consume the
+    smaller classes after its unused processes have exited. Always round
+    up, so even a single job in the largest class can be dispatched.
+    """
+    # Allow for work per frame that does not scale with the integral
+    # tensor. The fixed term is comparable to about 530 x 530 x 1060.
+    costs = {k: sum(w + 300_000_000 for w, _, _ in queue)
+             for k, queue in levels.items() if queue}
+    total = sum(costs.values())
+    limits = [0] * tiles
+    remaining = total
+    for k in sorted(costs):
+        count = (tiles * remaining + total - 1) // total
+        limits[:count] = [k] * count
+        remaining -= costs[k]
+    # Spread the wider pools across sockets.
+    slots = sorted(range(tiles), key=lambda t: t % 6)
+    return [limit for _, limit in sorted(zip(slots, limits))]
+
+
 def perform(pipe, tile, limit, grid_response=False):
     # Spawn imports only stdlib before pinning threads. Each process owns
     # one in-order queue for its entire lifetime.
@@ -109,13 +133,15 @@ def perform(pipe, tile, limit, grid_response=False):
         pipe.send(result)
 
 
-def dispatch(windows, pipes, timeout, *, grid_response=False):
+def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=False):
     """Keep tiles busy across windows, draining each tile before a class change."""
     from labels import method, values
     # Every active worker owns exactly one outstanding request. A tile
     # can advance independently once all its workers release their arrays.
     requests = {}
     running = Counter()
+    active = {}
+    retiring = {}
     levels = {}
     waiting = 0
     windows = iter(windows)
@@ -137,34 +163,82 @@ def dispatch(windows, pipes, timeout, *, grid_response=False):
         requests[p] = tile, rank, k, g
         running[tile] += 1
 
+    def fill(tile, k):
+        for rank in range(k):
+            if pipes[tile][rank] in requests:
+                continue
+            refill()
+            if not levels.get(k):
+                break
+            send(tile, rank, k, levels[k].pop()[2])
+
     def advance(tile):
         refill()
-        for k, queue in levels.items():
-            if queue:
-                for rank in range(k):
-                    refill()
-                    if not levels.get(k):
-                        break
-                    send(tile, rank, k, levels[k].pop()[2])
-                break
+        group = pipes[tile]
+        # For an entire known shard, dispatch wider groups first. Once
+        # such a queue is exhausted, no future request can reopen it.
+        order = reversed(levels) if whole else iter(levels)
+        for k in order:
+            if levels[k] and k <= len(group):
+                if whole and jobs is not None and len(group) > k:
+                    # Before a heavier class starts, wait for the unused
+                    # processes to relinquish their device contexts. Other
+                    # tiles can keep working during teardown.
+                    for p in group[k:]:
+                        p.send(None)
+                        proc = jobs.pop(p)
+                        retiring[proc.sentinel] = tile, proc, p
+                        running[tile] += 1
+                    del group[k:]
+                    return
+                active[tile] = k
+                fill(tile, k)
+                return
 
-    for tile in range(len(pipes)):
-        advance(tile)
-    while requests:
-        finished = wait(requests, timeout=timeout)
+    for tile, group in enumerate(pipes):
+        if jobs is None:
+            advance(tile)
+        else:
+            # A tile need not wait for workers on the other socket.
+            running[tile] = len(group)
+            for rank, p in enumerate(group):
+                requests[p] = tile, rank, None, 'ready'
+    while requests or retiring:
+        # Another tile can consume the end of a window. A previously
+        # underfilled tile may now have work for its idle ranks. Keep
+        # draining tiles out of this loop until all releases complete.
+        while True:
+            before = len(requests)
+            for tile, k in active.items():
+                if running[tile] < k:
+                    fill(tile, k)
+            if len(requests) == before:
+                break
+        finished = wait([*requests, *retiring], timeout=timeout)
         if not finished:
             raise TimeoutError('No progress from the worker pool')
         for p in finished:
+            if p in retiring:
+                tile, proc, conn = retiring.pop(p)
+                conn.close()
+                proc.join(timeout=10)
+                if proc.exitcode != 0:
+                    raise RuntimeError(f'Worker exit status {proc.exitcode}')
+                running[tile] -= 1
+                if not running[tile]:
+                    advance(tile)
+                continue
             tile, rank, k, g = requests.pop(p)
             running[tile] -= 1
             try:
                 item = p.recv()
             except (EOFError, ConnectionError) as error:
-                name = 'release' if g == 'release' else g['id']
+                name = g if isinstance(g, str) else g['id']
                 raise RuntimeError(f'Lost tile {tile} worker {rank} during {name}') from error
-            if g == 'release':
-                if item != 'released':
-                    raise ValueError('Expected release acknowledgement')
+            if isinstance(g, str):
+                expected = 'released' if g == 'release' else 'ready'
+                if item != expected:
+                    raise ValueError(f'Expected {expected} acknowledgement')
                 if not running[tile]:
                     advance(tile)
                 continue
@@ -177,6 +251,7 @@ def dispatch(windows, pipes, timeout, *, grid_response=False):
             if levels.get(k):
                 send(tile, rank, k, levels[k].pop()[2])
             elif not running[tile]:
+                del active[tile]
                 for other in range(k):
                     send(tile, other, k, 'release')
 
@@ -198,50 +273,68 @@ def run(args, worker=perform):
             levels = plan(islice(rows, args.window), args.workers, grid_response)
 
     # Validate the first window before creating files or spawning workers.
-    batches = windows(plan(islice(rows, args.window), args.workers, grid_response))
+    initial = plan(islice(rows, args.window), args.workers, grid_response)
+    peek = next(rows, None)
+    whole = peek is None
+    if not whole:
+        rows = chain([peek], rows)
+    batches = windows(initial)
+    # Do not constrain a stream from the distribution in just its first
+    # window. Later inputs can require a completely different worker mix.
+    caps = tile_limits(initial, args.tiles) if whole else [args.workers] * args.tiles
     args.output.mkdir()
+    prefix = None
+    if getattr(args, 'checkpoint', False):
+        from recovery import checkpoint, seal
+        prefix = checkpoint(args)
     ctx = mp.get_context('spawn')
     limits = Counter()
     first = float('inf')
     last = -float('inf')
     passed = 0
-    jobs = []
+    jobs = {}
+    processes = []
     pipes = [[] for _ in range(args.tiles)]
     try:
-        for rank in range(args.workers):
+        for rank in range(max(caps)):
             for tile, group in enumerate(pipes):
+                if rank >= caps[tile]:
+                    continue
                 master, child = ctx.Pipe()
-                proc = ctx.Process(target=worker, args=(child, tile, args.workers))
+                proc = ctx.Process(target=worker, args=(child, tile, caps[tile]))
                 proc.start()
                 child.close()
-                jobs.append(proc)
+                jobs[master] = proc
+                processes.append(proc)
                 group.append(master)
-                time.sleep(.04)
-        for group in pipes:
-            for p in group:
-                if not p.poll(600) or p.recv() != 'ready':
-                    raise RuntimeError('Worker startup failed')
+                time.sleep(.02)
         with (args.output / 'predictions.jsonl').open('x') as fp:
-            for item in dispatch(batches, pipes, 3600, grid_response=grid_response):
+            for item in dispatch(batches, pipes, 3600, grid_response=grid_response,
+                                 jobs=jobs, whole=whole):
+                begin, end = item['start'], item['end']
+                if not (start <= begin < end <= time.perf_counter()):
+                    raise ValueError('Invalid worker timing interval')
                 passed += int(item['converged'])
                 limits[item['limit']] += 1
                 first = min(first, item['start'])
                 last = max(last, item['end'])
+                if prefix is not None:
+                    item['sha256'] = seal(prefix, item)
                 emit(fp, item)
             if expected != sum(limits.values()):
                 raise ValueError('Incomplete input')
         for group in pipes:
             for p in group:
                 p.send(None)
-        for proc in jobs:
+        for proc in jobs.values():
             proc.join(timeout=120)
             if proc.exitcode != 0:
                 raise RuntimeError(f'Worker exit status {proc.exitcode}')
     finally:
-        for p in jobs:
+        for p in processes:
             if p.is_alive():
                 p.terminate()
-        for p in jobs:
+        for p in processes:
             p.join(timeout=10)
             if p.is_alive():
                 p.kill()
@@ -255,11 +348,15 @@ def run(args, worker=perform):
         raise ValueError('Invalid timing interval')
     count = sum(limits.values())
     stats = dict(attempted=count, converged=passed, by_worker_limit=limits,
-                 tiles=args.tiles, end_to_end_s=elapsed, evaluation_wall_s=wall,
+                 tiles=args.tiles, launched_workers=caps, setup_s=first-start,
+                 teardown_s=start+elapsed-last, end_to_end_s=elapsed, evaluation_wall_s=wall,
                  end_to_end_converged_per_hour=3600*passed/elapsed,
                  evaluation_converged_per_hour=3600*passed/wall)
-    with (args.output / 'summary.json').open('x') as fp:
+    summary = args.output / 'summary.json'
+    tmp = summary.with_suffix('.tmp')
+    with tmp.open('x') as fp:
         emit(fp, stats)
+    tmp.replace(summary)
     print(json.dumps(stats, allow_nan=False), flush=True)
     return passed != count
 
@@ -273,6 +370,8 @@ if __name__ == '__main__':
     p.add_argument('--tiles', type=int, choices=range(1, 13), default=12)
     p.add_argument('--workers', type=int, choices=(1, 2, 3, 4, 6), default=1,
                    help='Maximum concurrent processes per tile')
+    p.add_argument('--checkpoint', action='store_true',
+                   help='Record implementation and per-result checksums for recovery.py')
     p.add_argument('--window', type=int, default=4096,
                    help='Number of successive inputs to schedule together')
     args = p.parse_args()
