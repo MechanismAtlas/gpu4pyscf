@@ -65,11 +65,13 @@ if (USE_SYCL)
       set(_generator "${CMAKE_CURRENT_SOURCE_DIR}/../_generate_contracted.py")
       set(_terms "${CMAKE_CURRENT_BINARY_DIR}/contracted_terms.cuh")
       set(_derivatives "${CMAKE_CURRENT_BINARY_DIR}/derivative_terms.cuh")
-      add_custom_command(OUTPUT "${_terms}" "${_derivatives}"
-        COMMAND "${Python3_EXECUTABLE}" -I -S "${_generator}" "${_terms}" "${_derivatives}"
+      set(_auxiliary "${CMAKE_CURRENT_BINARY_DIR}/auxiliary_terms.cuh")
+      add_custom_command(OUTPUT "${_terms}" "${_derivatives}" "${_auxiliary}"
+        COMMAND "${Python3_EXECUTABLE}" -I -S "${_generator}" "${_terms}" "${_derivatives}" "${_auxiliary}"
         DEPENDS "${_generator}" VERBATIM)
-      set_source_files_properties("${_terms}" "${_derivatives}" PROPERTIES HEADER_FILE_ONLY TRUE)
-      target_sources(gvhf_rys PRIVATE "${_terms}" "${_derivatives}")
+      set_source_files_properties("${_terms}" "${_derivatives}" "${_auxiliary}" PROPERTIES HEADER_FILE_ONLY TRUE)
+      target_sources(gvhf_rys PRIVATE "${_terms}" "${_derivatives}" "${_auxiliary}"
+        auxiliary_gradient.cpp)
       set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/ejk_int3c2e_ip1.cu"
         APPEND PROPERTY COMPILE_DEFINITIONS GPU4PYSCF_CONTRACTED_IP1)
       set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/fill_int3c2e.cu"

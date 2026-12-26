@@ -21,6 +21,9 @@ The rescaling is unity at |k|=L and m=0. The horizontal translation and
 spherical transformation act on the bra only. Emit each common expression
 once. The C++ compiler can keep the small angular recurrences in registers.
 """
+from collections import defaultdict
+from itertools import product
+from math import factorial, prod
 from pathlib import Path
 import sys
 
@@ -308,8 +311,90 @@ def generate_derivatives():
     return text + 'using Schedule = Dispatch<' + ', '.join(map(str, keys)) + '>;\n'
 
 
+def _hermite_terms(powers):
+    """Hermite expansion of one Cartesian primitive about its own center.
+
+    In one dimension x**l times a Gaussian of exponent a contributes the
+    (l-2h)-th center derivative with coefficient
+    l! / (2**h h! (l-2h)!) times (1/(2a))**(l-h).
+    """
+    def factor(l, h):
+        return factorial(l) // (2**h * factorial(h) * factorial(l-2*h))
+
+    for h in product(*(range(t//2+1) for t in powers)):
+        index = tuple(t-2*k for t, k in zip(powers, h))
+        yield index, sum(powers)-sum(h), prod(factor(t, k) for t, k in zip(powers, h))
+
+
+def _auxiliary_pair(a, b):
+    # R=A-B. The (-1)**b from all ket derivatives is in the primitive
+    # prefactor. Collect equal total orders before differentiating in R.
+    terms = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+    for i, left in enumerate(cartesian(a)):
+        for j, right in enumerate(cartesian(b)):
+            for ix, p, fi in _hermite_terms(left):
+                for jx, q, fj in _hermite_terms(right):
+                    index = tuple(x+y for x, y in zip(ix, jx))
+                    terms[index][p, q][i, j] += fi*fj
+
+    out = [f'template<> struct Pair<{a},{b}> {{',
+           '    template<class Read> static inline __attribute__((always_inline))',
+           '    void eval(double x,double y,double z,double u,double v,const double *F,Read read,double *sum) {']
+
+    def emit(s):
+        out.append('        ' + s)
+
+    def power(s, k):
+        return '1.' if k == 0 else s if k == 1 else s+str(k)
+
+    for s, n in [('u', a), ('v', b)]:
+        for k in range(2, n+1):
+            emit(f'double {s}{k}={power(s,k-1)}*{s};')
+
+    seen = set()
+
+    def derivative(t, k=0):
+        if not sum(t):
+            return f'F[{k}]'
+        name = 'r' + ''.join(map(str, t)) + '_' + str(k)
+        if name in seen:
+            return name
+        # A unit power needs no second branch in the recurrence.
+        d = next((i for i in range(3) if t[i] == 1), axis(t))
+        first = derivative(shift(t, d), k+1)
+        x = 'xyz'[d]
+        if t[d] == 1:
+            expr = f'{x}*{first}'
+        else:
+            second = derivative(shift(t, d, -2), k+1)
+            expr = f'fma({x},{first},{t[d]-1}.*{second})'
+        emit(f'double {name}={expr};')
+        seen.add(name)
+        return name
+
+    for n, t in enumerate(sorted(terms, key=lambda t: (sum(t), t), reverse=True)):
+        factors = []
+        for (p, q), weights in sorted(terms[t].items()):
+            acc = []
+            for (i, j), w in weights.items():
+                term = f'read({i},{j})'
+                acc.append(term if w == 1 else f'{w}.*{term}')
+            factors.append('('+power('u', p)+'*'+power('v', q)+')*('+'+'.join(acc)+')')
+        force = [derivative(shift(t, d, 1)) for d in range(3)]
+        emit(f'double d{n}=' + '+\n            '.join(factors) + ';')
+        for d, val in enumerate(force):
+            emit(f'sum[{d}]=fma(d{n},{val},sum[{d}]);')
+    out += ['    }', '};']
+    return '\n'.join(out)
+
+
+def generate_auxiliary():
+    return '\n'.join(_auxiliary_pair(a, b) for a in range(5) for b in range(a+1)) + '\n'
+
 
 if __name__ == '__main__':
     Path(sys.argv[1]).write_text(generate(), encoding='ascii')
     if len(sys.argv) > 2:
         Path(sys.argv[2]).write_text(generate_derivatives(), encoding='ascii')
+    if len(sys.argv) > 3:
+        Path(sys.argv[3]).write_text(generate_auxiliary(), encoding='ascii')

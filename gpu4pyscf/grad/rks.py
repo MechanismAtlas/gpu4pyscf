@@ -741,7 +741,8 @@ def get_nlc_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
 
     exc_vv, vxc = numint._vv10nlc(rho, grids.coords, grids.weights, nlc_pars,
                                   symmetric=combine or getattr(ni, '_device_wb97mv', False),
-                                  motion=motion, pair_budget=compact.pair_budget if compact else None)
+                                  motion=motion, pair_budget=compact.pair_budget if compact else None,
+                                  scalar_energy=(nset == 1 and not combine and motion is None))
     ni._last_nlc_energy = float(cupy.sum(rho[0] * grids.weights * exc_vv))
     vv_vxc = xc_deriv.transform_vxc(rho, vxc, 'GGA', spin=0)
 

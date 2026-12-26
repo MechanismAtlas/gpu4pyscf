@@ -10,7 +10,7 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [twenty-first PVC checkpoint](#twenty-first-pvc-checkpoint) for the latest
+See the [twenty-second PVC checkpoint](#twenty-second-pvc-checkpoint) for the latest
 throughput, verification and timing breakdown.
 
 ## Starting point
@@ -3660,3 +3660,220 @@ passed all 144 evaluations. The packed numbers above come from new
 runs of the installed build. A separate experimental change to
 quadrature accumulation produced a failed SCF in one test. We could not reproduce the failure or
 attribute it to a specific cause. This build excludes that experiment.
+
+## Twenty-second PVC checkpoint
+
+Pine600 completed 48 consecutive enzyme evaluations in 102.05 s
+on one Aurora node. That gives **1,693.3 frames per node-hour**.
+All 48 sustained frames took 11 SCF cycles. One of the twelve cold
+workers needed 12 cycles, which increased the cold wall time even
+though mean evaluation time fell. The single cold run took 11 cycles. The six-system
+reference is the project's FP64 calculation. The
+[comparison with published labels](COMPATIBILITY.md) remains a separate
+test of dataset compatibility.
+
+| 136-atom QM/MM | Starting build | Twenty-first | Twenty-second | Speedup from start |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 25.30 | 24.81 | 6.42× |
+| Twelve cold workers, wall, s | 198.22 | 34.86 | 36.30 | 5.46× |
+| Twelve cold workers, mean evaluation, s | 173.91 | 27.70 | 27.43 | 6.34× |
+| Cold wall rate, frames per node-hour | 217.9 | 1,239.4 | 1,190.2 | 5.46× |
+| Mean evaluation rate, frames per node-hour | 248.4 | 1,559.7 | 1,575.1 | 6.34× |
+| Sustained wall rate, frames per node-hour | — | 1,657.2 | 1,693.3 | — |
+
+The single evaluation used 20.27 s for SCF, 3.86 s for the QM
+gradient and 0.05 s for the MM gradient. The single-process
+wall was 26.08 s. The 12-worker wall includes the original staggered
+launches. Mean evaluation time across the sustained run was
+25.18 s. Each evaluation used the default settings.
+
+The fixed-geometry test passed 72/72. On the 60 changed fields, SCF and
+gradients averaged 15.38 s, with a range of 10.53 to 22.05 s.
+Including setup, the incremental mean was 15.42 s.
+
+### What changed in the twenty-second build
+
+* The fixed-grid VV10 calculation combines two pointwise response
+  fields to recover the integrated pair energy by homogeneity. It
+  preserves the original local energy density for callers that need it.
+  The native preparation retains signed weights and point order.
+* Coulomb and exchange gradients now evaluate the auxiliary metric
+  derivative directly. They share a kernel but retain distinct
+  operators. The Coulomb call reads a vector. The exchange call reads
+  the symmetric occupied Gram matrix. On the enzyme this avoids moving
+  a 529 MB matrix. Unsupported inputs use the earlier implementation.
+* The exchange fit groups similar auxiliary functions within each
+  32-row panel before applying the existing absolute screening bound.
+  The Coulomb calculation reorders density contractions to reduce
+  memory traffic. Both keep the reference arithmetic for unsupported
+  layouts.
+* The fixed-geometry evaluator can reuse the semilocal gradient from
+  the last fine integration when the occupied factors still match.
+  A new geometry or density requires a fresh calculation.
+
+The sustained rate increased by 2.18% over Isle564. A second
+comparison alternated the two builds on each tile. All 24 calculations
+passed. Pine600 was faster on 12/12 tiles. The median paired savings
+were 0.347 s overall and 0.072 s for the QM gradient.
+Mean SCF time changed by -0.277 s. Cycle counts matched on
+12/12 tiles.
+
+### Packed throughput on the twenty-second build
+
+| Atoms | Workers per tile | Timed / all | Wall, s | Twenty-first per tile-hour | Per tile-hour | Per node-hour | Speedup from start |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 17.976 | 5,899.5 | 6,007.9 | 72,094 | 6.67× |
+| 42 | 4 | 192 / 240 | 31.392 | 1,806.3 | 1,834.9 | 22,019 | 4.57× |
+| 63 | 2 | 96 / 120 | 43.471 | 653.6 | 662.5 | 7,950 | 3.96× |
+| 63 | 3 | 144 / 180 | 68.803 | 615.8 | 627.9 | 7,535 | 3.76× |
+
+All 972 evaluations passed including warmups, with no device memory
+failures. The largest differences from FP64 were
+0.001845 meV/atom and 2.2555 meV/Å. Two workers per tile were faster than three on the 63-atom molecule.
+
+The packed rates omit one warmup per worker. The following estimates
+include worker startup, warmup and shutdown. Timestamps have one-second
+resolution. Only frames after warmup count toward useful throughput.
+Longer jobs can amortize startup over more frames.
+
+| Atoms | Workers per tile | Timed frames | Driver wall, s | Useful frames per node-hour |
+|---|---:|---:|---:|---:|
+| 21 | 6 | 360 | 34 | 38,118 |
+| 42 | 4 | 192 | 49 | 14,106 |
+| 63 | 2 | 96 | 62 | 5,574 |
+| 63 | 3 | 144 | 95 | 5,457 |
+
+### Numerical checks for the twenty-second build
+
+The certification scripts passed 10/10 and 12/12. The core SYCL suite
+passed 69 tests. The additional suite passed 162 tests and 60 subtests.
+The table lists maximum absolute differences from FP64.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1862 | — |
+| Iodomethane | 0.057115 | 0.7806 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2425 | — |
+| Zinc complex | 0.017076 | 0.3660 | — |
+| Iron quintet | 0.001793 | 0.0679 | — |
+| Enzyme, one cold evaluation | 0.008116 | 1.0250 | — |
+| Enzyme, twelve cold workers | 0.008625 | 1.1230 | — |
+| Enzyme, sustained | 0.008954 | 1.2363 | 0.1892 |
+| Enzyme, 24 displaced geometries | 0.011976 | 2.4509 | 0.4113 |
+| Native and changed charges | 0.006259 | 3.5169 | 0.4424 |
+| Small systems, 60 evaluations | 0.057115 | 0.8604 | — |
+
+The independent CPU comparison used 20 geometries from the five small
+systems and included auxiliary-basis response.
+
+| Aurora result vs CPU | Passed | Max energy, meV/atom | Max force, meV/Å |
+|---|---:|---:|---:|
+| FP64 | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001772 | 0.42224 |
+| i16 | 20/20 | 0.056665 | 0.84124 |
+| f32 | 20/20 | 0.001984 | 0.84574 |
+
+### Component times for the twenty-second build
+
+Each cell compares mean exclusive seconds from the original build
+and Pine600, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 74 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.207 | 0.823 → 0.413 | 1.662 → 0.999 | 40.020 → 6.740 |
+| Coulomb builds and solves | 0.560 → 0.233 | 0.943 → 0.744 | 2.631 → 1.199 | 23.321 → 3.081 |
+| Density-fitting construction | 0.799 → 0.429 | 0.975 → 0.858 | 1.489 → 0.918 | 18.822 → 4.293 |
+| Integral setup | 1.131 → 0.100 | 1.157 → 0.122 | 1.252 → 0.143 | 8.013 → 0.536 |
+| Semilocal potential and grid setup | 2.532 → 0.346 | 2.391 → 0.613 | 5.038 → 1.560 | 17.793 → 5.161 |
+| VV10 potential and gradient | 0.216 → 0.083 | 0.579 → 0.221 | 0.919 → 0.646 | 5.157 → 2.293 |
+| Overlap and orbital solves | 0.718 → 0.184 | 1.166 → 0.281 | 1.930 → 0.495 | 14.915 → 0.999 |
+| SCF updates and initial density | 0.285 → 0.375 | 0.307 → 0.366 | 0.439 → 1.476 | 1.013 → 1.157 |
+| Core Hamiltonian and embedding | 0.177 → 0.046 | 0.172 → 0.051 | 0.236 → 0.076 | 1.759 → 0.248 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.003 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.057 | 0.147 → 0.017 | 0.513 → 0.040 | 8.429 → 0.607 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.013 | 1.057 → 0.016 | 13.723 → 0.089 |
+| Other Coulomb and exchange forces | 0.473 → 0.185 | 0.630 → 0.293 | 0.985 → 0.452 | 9.859 → 2.148 |
+| Other gradient and evaluation | 0.385 → 0.410 | 0.465 → 0.504 | 0.390 → 0.448 | 0.590 → 0.105 |
+| Total | 8.619 → 2.665 | 10.752 → 4.499 | 19.454 → 8.472 | 167.818 → 27.461 |
+| Mean cycles | 10.500 → 10.000 | 8.000 → 11.000 | 12.500 → 13.000 | 14.500 → 11.000 |
+
+### Training panel results for the twenty-second build
+
+All 446 distinct geometries passed against independent FP64 controls.
+Only 2 met both limits against their published labels. The inputs
+contained geometry, charge and spin only. These are the three
+additional training panels in the [label audit](COMPATIBILITY.md).
+
+| Panel | FP64 passes | Max energy, meV/atom | Max force, meV/Å | Evaluation wall, s | End to end, s |
+|---|---:|---:|---:|---:|---:|
+| First neutral | 144/144 | 0.001571 | 1.6952 | 38.808 | 41.063 |
+| Second neutral | 192/192 | 0.001812 | 1.7634 | 54.116 | 56.388 |
+| Charged | 110/110 | 0.004052 | 3.0134 | 33.558 | 35.817 |
+
+### Mixed throughput on the twenty-second build
+
+Each job used all 12 tiles. The scheduler assigned up to six workers
+per tile according to memory demand. Each worker evaluated independent
+inputs. The first row repeats the three training panels above as one
+batch. The other rows use the disjoint sets described in the
+[label audit](COMPATIBILITY.md). These runs check the current code on
+known inputs. The first 768-frame set informed solver development.
+
+The wall clock starts before the program copies the inputs and verifies
+their checksums. It ends after worker shutdown and process exit. It
+excludes queue time, package staging and compilation. All rows passed
+identity, checkpoint, occupancy, finite-output and FP64 checks.
+Energy and force columns show the largest absolute differences.
+
+| Inputs | FP64 passes | meV/atom | meV/Å | Evaluation, s | Pool, s | Full wall, s | Frames per node-hour |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed training | 446/446 | 0.004052 | 2.9877 | 99.31 | 102.01 | 102.28 | 15,698 |
+| First 768 | 768/768 | 0.009473 | 2.4226 | 194.83 | 197.43 | 197.60 | 13,992 |
+| Second 768 | 768/768 | 0.004447 | 4.2102 | 197.36 | 200.06 | 200.26 | 13,806 |
+| Neutral pairs | 384/384 | 0.001949 | 1.6928 | 65.29 | 68.21 | 68.44 | 20,199 |
+
+The neutral set comprises 192 same-composition pairs. Their relative
+energy ordering agreed with FP64 in 192/192 cases. The mean absolute
+gap error was 0.003608 meV per pair and the maximum was
+0.029153 meV. The smallest absolute reference gap was
+1.18342 meV. On the 64 pairs with matching inferred bonding
+graphs the mean and maximum were 0.001717 and
+0.011315 meV. The other pairs can include different
+connectivities. These figures do not establish interchangeability with
+published OMol25 labels.
+
+### Validation record for the twenty-second build
+
+PBS 9264314 used prefix `022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1zji`.
+
+| Suffix family | Measurement |
+|---|---|
+| `600a`, `600b`, `600c`, `600h` | Tests and parity, one and twelve cold workers, sustained |
+| `600d`, `600e`, `600f`, `600ga` | Packed systems including the three-worker trial |
+| `600g`, `600i` | Changed MM fields and repeated small-system checks |
+| `600j`, `600k`, `600l` | Enzyme and gas profiles, CPU comparisons |
+| `600m0`, `600m1` | Displaced enzyme geometries |
+| `600zz0`, `600zz1` | Paired comparison with Isle564 |
+| `6040` to `6042` | Three training panels |
+| `6060` to `6063` | Mixed batches with checkpoint verification |
+
+The fresh build took 732 s. Its source archive SHA-256 was
+`b56bc91770f5a507f664dfc7bcb69593c7ea93ac3ba06d0af41bf43c27a5477e`.
+The 74 source and test files matched the checkout. The sorted manifest
+SHA-256 was
+`93aeef009be295498879959c2219f3f693aacbc0bf1a0c52cb65c82e2ea50cd7`.
+All 14 libraries and the Libxc dependency matched the clean build.
+The four mixed runs shared engine identifier
+`61ebda9f6e8bf9ca7ffd175bc2d26638073f3b40dc9f97f0c61b783e70b34f7f`.
+
+An earlier VV10 trial raised TypeError during a simulated allocation
+failure. The backend already exposed a tuple of exception classes. Pine600
+uses that tuple directly. The corrected version passed the allocation
+tests before integration. The results above use the corrected code.

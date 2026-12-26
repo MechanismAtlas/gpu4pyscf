@@ -418,6 +418,62 @@ extern "C" int exchange_pack_terms(const double *u, double *packed, double *boun
     }
 }
 
+// Reorder only the common product axis within 32-term blocks. Read the
+// original upper triangle before permuting it, then rebuild both bounds
+// on the new eight-term groups. Return the applied order for verification.
+extern "C" int exchange_pack_by_field(const double *u, const int *order, double *packed,
+                                       double *bound, int *check, int n, int pitch,
+                                       int un, int on, int pn, int bn, int cn) {
+    if (!layout(n, pitch) || !aligned(packed)) return 1;
+    int nb = (n+31)/32, nk = nb*parts;
+    if (un != n*n || on != n || pn != pitch*pitch || bn != 9*nb*nk || cn != n) return 1;
+    const void *ptr[] = {u, order, packed, bound, check};
+    size_t bytes[] = {8ul*un, 4ul*on, 8ul*pn, 8ul*bn, 4ul*cn};
+    for (int i = 0; i < 5; ++i) {
+        if (!ptr[i] || uintptr_t(ptr[i]) % (i == 1 || i == 4 ? 4 : 8)) return 1;
+        for (int j = 0; j < i; ++j) {
+            uintptr_t a = uintptr_t(ptr[i]), b = uintptr_t(ptr[j]);
+            if (a >= b ? a-b < bytes[j] : b-a < bytes[i]) return 1;
+        }
+    }
+    try {
+        auto q = static_cast<sycl::queue*>(sycl_get_queue_ptr());
+        if (!q || !q->is_in_order()) return 2;
+        int span = pitch/span_k;
+        q->parallel_for(sycl::nd_range<1>(size_t(pitch)*span, 32),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int b = it.get_group_linear_id(), lane = it.get_local_linear_id();
+                int j = b/span, k = b%span, col = j*32+lane;
+                int base = (col/16*pitch)*16+col%16;
+                int entry = j*nk+k;
+                double sum = 0.;
+#pragma unroll
+                for (int p = 0; p < span_k; ++p) {
+                    int h = span_k*k+p;
+                    double value = 0.;
+                    if (h < n && col < n) {
+                        int src = order[h];
+                        bool valid = unsigned(src) < unsigned(n) && src/32 == h/32;
+                        if (valid && src <= col) value = u[src*n+col];
+                        if (!col) check[h] = valid ? src : -1;
+                    }
+                    packed[base+16*h] = value;
+                    double d = sycl::isfinite(value) ? sycl::fabs(value)
+                                                     : std::numeric_limits<double>::infinity();
+                    sum += d;
+                    double hi = sycl::reduce_over_group(it.get_group(), d, sycl::maximum<double>());
+                    if (!lane && j < nb && k < nk) bound[(p+1)*nb*nk+entry] = hi;
+                }
+                double hi = sycl::reduce_over_group(it.get_group(), sum, sycl::maximum<double>());
+                if (!lane && j < nb && k < nk) bound[entry] = hi;
+            });
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Packing reordered exchange metric failed: %s\n", e.what());
+        return 3;
+    }
+}
+
 // Same-support auxiliary coordinates. All index tables are private to a
 // single fit and are consumed synchronously before their storage is reused.
 extern "C" int exchange_coordinate_gram(const double *u, const int *pairs, double *g,

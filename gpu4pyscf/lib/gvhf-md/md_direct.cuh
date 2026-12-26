@@ -517,6 +517,111 @@ __device__ inline void density_double(const RysIntEnvVars &envs, const JKMatrix 
     }
 }
 
+// For a fixed product center the Boys table switches to its large-T
+// branch monotonically with the auxiliary exponent. In that branch
+// the only remaining exponent dependence before the Cartesian transform
+// is a common inverse 3/2 power. Start at the most diffuse shell. Reuse
+// each term only when both exponents are safely past the switch.
+template <int L, int A>
+__device__ inline void four_density(const RysIntEnvVars &envs, const JKMatrix &jk, int p0, int p1,
+                                    int k, const int *loc, const Pair *centers) {
+    setup_context();
+    constexpr int n = nterms(A), nc = (A + 1) * (A + 2) / 2;
+    constexpr double bound = .125 * boys_small::bin_count<L + A> * (1. + 1.e-12);
+    const int *b = envs.bas + k * BAS_SLOTS;
+    const double *r = envs.env + b[PTR_BAS_COORD];
+    double a[4], weight[3];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        a[j] = envs.env[b[j * BAS_SLOTS + PTR_EXP]];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        double f = a[j + 1] / a[j];
+        weight[j] = f * sycl::sqrt(f);
+    }
+    double q[4][n] = {};
+    for (int p = p0 + threadIdx_x; p < p1; p += blockDim_x) {
+        const Pair c = centers[p];
+        const double *v = jk.dm + loc[p];
+        const double x = c.x - r[0], y = c.y - r[1], z = c.z - r[2];
+        const double test = (x * x + y * y + z * z) * c.a;
+        double t[n] = {};
+        contract<true, L, A>(c, r, a[3], PI_FAC, v, t);
+#pragma unroll
+        for (int i = 0; i < n; ++i)
+            q[3][i] += t[i];
+#pragma unroll
+        for (int j = 2; j >= 0; --j) {
+            if (test * a[j + 1] >= bound * (c.a + a[j + 1])) {
+#pragma unroll
+                for (int i = 0; i < n; ++i)
+                    t[i] *= weight[j];
+            } else {
+#pragma unroll
+                for (int i = 0; i < n; ++i)
+                    t[i] = 0.;
+                contract<true, L, A>(c, r, a[j], PI_FAC, v, t);
+            }
+#pragma unroll
+            for (int i = 0; i < n; ++i)
+                q[j][i] += t[i];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        double z[nc];
+        _dot_Et<A>(z, q[j], a[j]);
+        const double w = envs.env[b[j * BAS_SLOTS + PTR_COEFF]] * (A % 2 ? -1. : 1.);
+        const int address = envs.ao_loc[k + j] - envs.ao_loc[envs.nbas];
+#pragma unroll
+        for (int i = 0; i < nc; ++i) {
+            double val = sycl::reduce_over_group(item.get_group(), z[i], sycl::plus<double>());
+            if (threadIdx_x == 0) atomicAdd(jk.vj + address + i, val * w);
+        }
+    }
+}
+
+// A launch covers contiguous runs of pair batches and auxiliary shells
+// with fixed angular orders. Pair offsets still refer to the full lists.
+// In particular, do not span a run boundary with a radial contraction.
+template <int key>
+__global__ static void dm_ordered_kernel(RysIntEnvVars envs, JKMatrix jk, const int *offsets,
+                                        const uint32_t *pairs, const int *loc,
+                                        const Pair *centers, int base, int nk) {
+    setup_context();
+    constexpr int l = key / 5, a = key % 5;
+    int p = gridDim_y - blockIdx_y - 1;
+    int u = gridDim_x - blockIdx_x - 1;
+    int k = envs.nbas + base + u;
+    if constexpr (a <= 1 && l + a <= 6) {
+        int first = k - (u & 3);
+        if ((u & ~3) + 3 < gridDim_x && siblings(envs, first, nk) &&
+            siblings(envs, first + 1, nk) && siblings(envs, first + 2, nk)) {
+            if (!(u & 3))
+                four_density<l, a>(envs, jk, offsets[p], offsets[p + 1], k, loc, centers);
+            return;
+        }
+    }
+    if constexpr (a <= 2 && l + a <= 6) {
+        if ((u | 1) < gridDim_x && siblings(envs, k - (u & 1), nk)) {
+            if (!(u & 1))
+                density_double<l, a>(envs, jk, offsets[p], offsets[p + 1], k, pairs, loc, centers);
+            return;
+        }
+    }
+    density<l, a>(envs, jk, offsets[p], offsets[p + 1], k, pairs, loc, centers);
+}
+
+template <int I = 0, typename F>
+static void select_orders(int key, const F &launch) {
+    if (key == I) {
+        launch(std::integral_constant<int, I>{});
+    } else if constexpr (I < 34) {
+        select_orders<I + 1>(key, launch);
+    }
+}
+
+
 template <int Limit>
 __global__ static void dm_radial_kernel(RysIntEnvVars envs, JKMatrix jk, int *sp, uint32_t *pairs,
                                         int *loc, const Pair *centers) {

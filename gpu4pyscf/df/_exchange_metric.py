@@ -409,6 +409,120 @@ class ExchangeGradientMap:
         return full, packed
 
 
+def _field_probes(mol, projected, room):
+    """Sample up to 48 existing s rows of the transformed Coulomb metric."""
+    n = mol.nao
+    # The sample is temporary. Allow both index vectors, a readback, the
+    # sample itself and the maximum optional Cartesian fill map concurrently.
+    if (room < 4*n*(128+3) + 48*(8*n+4) or projected.shape != (n, n)
+            or projected.dtype != np.float64 or mol.cart):
+        return None
+    try:
+        starts = mol.ao_loc_nr()
+        log_target = np.log(.8)
+        probes = []
+        for a, b, _, _ in mol.aoslice_by_atom():
+            ids = [i for i in range(a, b) if mol.bas_angular(i) == 0]
+            if ids:
+                # A diffuse probe sensitive to spatial extent. The probes
+                # affect only the order of the common contraction axis.
+                def distance(i):
+                    return abs(np.log(mol.bas_exp(i)).mean() - log_target)
+                probes.append(starts[min(ids, key=distance)])
+        count = min(48, len(probes))
+        if count == 0:
+            return None
+        rows = np.asarray(probes, dtype=np.int32)[np.arange(count)*len(probes)//count]
+        if rows.min() < 0 or rows.max() >= n:
+            return None
+        return projected[cp.asarray(rows)].get()
+    except (MemoryError, FloatingPointError):
+        return None
+    except cp.cuda.memory.OutOfMemoryError:
+        return None
+
+
+def _field_order(probes, weights):
+    """Group similar field magnitudes in eights within each 32-term prefix."""
+    n = len(weights)
+    if (not 0 < n <= 7168 or probes.ndim != 2 or probes.shape[1] != n
+            or not 0 < probes.shape[0] <= 48
+            or not np.isfinite(probes).all() or not np.isfinite(weights).all()
+            or not np.all(weights > 0)):
+        return None
+    f = len(probes)
+    with np.errstate(over='raise', invalid='raise', under='ignore'):
+        x = np.log2(np.maximum(np.abs(probes.T * weights[:, None]), 2.**-50))
+        x = np.pad(np.ascontiguousarray(x), ((0, (-n) % 32), (0, 0)))
+        order = np.arange(len(x), dtype=np.int32)
+        # Balanced binary partitions. Three power iterations estimate the
+        # largest-variance direction without an eigensolver or random seed.
+        for size in (32, 16):
+            a = x.reshape(-1, size, f)
+            perm = order.reshape(-1, size)
+            a -= a.mean(axis=1, keepdims=True)
+            pivot = np.einsum('rmf,rmf->rf', a, a).argmax(axis=1)
+            t = a[np.arange(len(a)), :, pivot].copy()
+            for _ in range(3):
+                p = np.einsum('rmf,rm->rf', a, t)
+                t = np.einsum('rmf,rf->rm', a, p)
+                t /= np.sqrt(np.einsum('rm,rm->r', t, t)).clip(min=1.e-12)[:, None]
+            idx = np.argsort(t, axis=1, kind='stable')
+            row = np.arange(len(a))[:, None]
+            perm[:] = perm[row, idx]
+            if size == 32:
+                a[:] = a[row, idx, :]
+    return order[order < n]
+
+
+def _pack_by_field(lib, probes, weights, order, u, packed, bounds):
+    """Permute both operands before either Cartesian fill layout is created."""
+    if probes is None:
+        return None
+    try:
+        n = len(weights)
+        nb = (n+31)//32
+        pitch = 32*nb + 64
+        if (u.shape != (n, n) or packed.shape != (pitch, pitch)
+                or bounds.shape != (9, nb, 4*nb)
+                or any(a.dtype != np.float64 for a in (u, packed, bounds))):
+            return None
+        q = _field_order(probes, weights)
+        ids = np.arange(n, dtype=np.int32)
+        if (q is None or q.dtype != np.int32 or not np.array_equal(q//32, ids//32)
+                or not np.array_equal(np.sort(q), ids) or np.array_equal(q, ids)
+                or not np.array_equal(np.sort(order), ids)):
+            return None
+        # Gather still reads the same sorted Cartesian columns. It writes
+        # original column k at inv[k], opposite the row permutation of U.
+        inv = np.empty_like(q)
+        inv[q] = ids
+        destination = inv[order]
+        if not np.array_equal(q[destination], order):
+            return None
+        source = cp.asarray(q)
+        perm = cp.asarray(destination)
+        check = cp.full(n, -1, dtype=np.int32)
+    except (MemoryError, FloatingPointError):
+        return None
+    except cp.cuda.memory.OutOfMemoryError:
+        return None
+
+    args = (u, source, packed, bounds, check)
+    if not all(a.flags.c_contiguous for a in args) or perm.dtype != np.int32:
+        return None
+    rc = lib.exchange_pack_by_field(*map(_pointer, args), n, packed.shape[1],
+                                    *(a.size for a in args))
+    if rc == 1:
+        return None
+    if rc:
+        raise RuntimeError(f'Packing reordered exchange metric failed ({rc})')
+    if (not np.array_equal(check.get(), q)
+            or not np.array_equal(perm.get(), destination)):
+        return None
+    return perm
+
+
 class ExchangeMetric:
     """Workspace owned by one build. The gradient map may outlive it."""
     factor_gradient = False
@@ -497,8 +611,13 @@ class ExchangeMetric:
         if self.probe_pairs:
             self.response = ExchangeResponse.plan(
                 lib, aux.mol, metric, cart, self.probe_pairs)
-        h = _right_product(_right_product(metric, rotation).T, rotation)
+        first = _right_product(metric, rotation)
+        probes = None
+        if self.term_bounds and hasattr(lib, 'exchange_pack_by_field'):
+            probes = _field_probes(aux.mol, first, self.map_room)
         del metric
+        h = _right_product(first.T, rotation)
+        del first
         try:
             lower = cholesky((h+h.T)*.5)
         except NotPositiveDefinite as exc:
@@ -545,11 +664,14 @@ class ExchangeMetric:
             work = cp.empty_like(u) if isinstance(coef, ExchangeGradientMap) else u
             scaled, weight = _exchange_coordinates(lib, scaled, work, self.bounds, index, weight)
             del work
-        rc = pack(_pointer(scaled), _pointer(self.inverse), _pointer(self.bounds), n, pitch)
-        if rc:
-            raise _Unsupported('Cannot pack the metric on this queue')
         order = np.lexsort((index[0], (index >= 0).sum(axis=0)))
-        self.perm = cp.asarray(order.astype(np.int32))
+        perm = _pack_by_field(lib, probes, weights, order, scaled, self.inverse, self.bounds)
+        if perm is None:
+            rc = pack(_pointer(scaled), _pointer(self.inverse), _pointer(self.bounds), n, pitch)
+            if rc:
+                raise _Unsupported('Cannot pack the metric on this queue')
+            perm = cp.asarray(order.astype(np.int32))
+        self.perm = perm
         self.index = cp.asarray(np.ascontiguousarray(index[:, order]))
         self.weight = cp.asarray(np.ascontiguousarray(weight[:, order]))
         self.panel = cp.empty((self.limit, pitch), dtype=np.float64)

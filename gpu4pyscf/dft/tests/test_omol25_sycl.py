@@ -1544,6 +1544,146 @@ class DeviceKernels(unittest.TestCase):
             self.assertIsNone(numint._nlc_assembly(ni, grid, vv, coeff, saved, compact=cache,
                                                     vsigma=cp.asarray(sigma)))
 
+    def test_vv10_fixed_fields(self):
+        """Stable filter boundaries, signed sources, strided inputs and pointwise responses."""
+        from unittest.mock import patch
+        if not hasattr(numint.libgdft, 'VXC_vv10_index') or numint.num_devices != 1:
+            self.skipTest('single tile VV10 grid')
+        n = 65536 + 385
+        rng = np.random.default_rng(518)
+        cut = numint.NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD
+        rho = rng.normal(0., .04, (4, n))
+        rho[0] = rng.uniform(.005, .18, n)
+        rho[:, :8] = 0.
+        rho[0, 8:11] = (cut, np.nextafter(cut, 0.), np.nextafter(cut, 1.))
+        rho[1:, 8:11] *= cut
+        xyz = rng.normal(size=(n, 3))
+        weights = rng.normal(0., .12, n)
+        weights[[126, 127, 128, 129, 16383, 16384, n-1]] = (
+            0., -1.e-14, 1.e-14, np.nextafter(-1.e-14, -1.), -.01, .01, 0.)
+        live = (rho[0] >= cut) & (np.abs(weights) > 1.e-14)
+        r = rho[0, live]
+        sigma = (rho[1:, live]**2).sum(axis=0)
+        pref, coeff, beta = 6.25, .007, .004
+        a = 4 * np.pi / 3
+        t = coeff * sigma**2 / r**4
+        omega = np.sqrt(a*r + t)
+        kappa = pref * r**(1./6)
+        u, v, e = rng.uniform(-.5, .5, (3, len(r)))
+        expected = np.zeros((3, n))
+        expected[0, live] = beta + .5*e
+        expected[1, live] = beta + e + kappa*u/6 + .5*(a*r - 4*t)*v/omega
+        expected[2, live] = coeff * sigma * v / (r**3 * omega)
+
+        def verify(first, second, third, pos, source, freq, k, limit):
+            np.testing.assert_array_equal(pos.get(), xyz[live])
+            np.testing.assert_array_equal(source.get(), r*weights[live])
+            np.testing.assert_allclose(freq.get(), omega, rtol=2.e-13, atol=0.)
+            np.testing.assert_allclose(k.get(), kappa, rtol=2.e-13, atol=0.)
+            self.assertEqual(limit, 48 << 20)
+            first[:] = cp.asarray(u)
+            second[:] = cp.asarray(v)
+            third[:] = cp.asarray(e)
+            return True
+
+        for order in ('C', 'F'):
+            rr = cp.asarray(rho, order=order)
+            x = cp.asarray(xyz, order=order)
+            w = cp.asarray(np.repeat(weights, 2))[::2]
+            args = rr, x, w, pref, coeff, beta, 48 << 20
+            with patch.object(numint, 'get_avail_mem', return_value=4 << 30):
+                with patch.object(numint, '_vv10_pairs', side_effect=verify) as pairs:
+                    energy, potential = numint._vv10_fixed(*args)
+                    pairs.assert_called_once()
+                np.testing.assert_allclose(energy.get(), expected[0], rtol=2.e-13, atol=1.e-13)
+                np.testing.assert_allclose(potential.get(), expected[1:], rtol=2.e-13, atol=1.e-13)
+                with patch.object(numint.libgdft, 'VXC_vv10_index', None):
+                    self.assertIsNone(numint._vv10_fixed(*args))
+                with patch.object(cp, 'empty', side_effect=MemoryError):
+                    self.assertIsNone(numint._vv10_fixed(*args))
+                with patch.object(cp, 'empty', side_effect=RuntimeError('device')):
+                    with self.assertRaisesRegex(RuntimeError, 'device'):
+                        numint._vv10_fixed(*args)
+                with patch.object(numint, '_vv10_pairs', return_value=False):
+                    self.assertIsNone(numint._vv10_fixed(*args))
+                self.assertIsNone(numint._vv10_fixed(rr[:, :10], *args[1:]))
+                self.assertIsNone(numint._vv10_fixed(rr, x.astype(np.float32), *args[2:]))
+                self.assertIsNone(numint._vv10_fixed(*args[:-1], 0))
+            with patch.object(numint, 'get_avail_mem', return_value=1 << 30):
+                self.assertIsNone(numint._vv10_fixed(*args))
+
+    def test_vv10_fixed_scalar(self):
+        """Check both derivatives and the signed energy integral against ordered pairs."""
+        import ctypes as ct
+        kernel = getattr(numint.libgdft, 'VXC_vv10_scalar', None)
+        if kernel is None or numint.num_devices != 1:
+            self.skipTest('single tile VV10 response')
+        ptr = ct.c_void_p
+        size = ct.c_size_t
+        stream = ptr(cp.cuda.get_current_stream().ptr)
+        beta = .003
+        rng = np.random.default_rng(3819)
+        for m in (1, 17, 63, 65, 1025):
+            n = m + 2
+            ix = np.full(n + (n + 127) // 128 + 1, -1, np.int32)
+            ix[1:n-1] = np.arange(m)
+            index = cp.asarray(ix)
+            buf = np.zeros((12, m))
+            xyz = buf[:3].reshape(m, 3)
+            xyz[:] = rng.normal(0., .8, (m, 3))
+            q, omega, k, r, dk, dn, ds = buf[3:10]
+            q[:] = rng.uniform(-.1, .1, m)
+            omega[:] = rng.uniform(.01, 2., m)
+            k[:] = rng.uniform(.4, 3., m)
+            r[:] = rng.uniform(.001, 1., m)
+            dn[:] = rng.normal(size=m)
+            ds[:] = rng.normal(size=m)
+            if m == 65:
+                # Pairs with the same sources and nearly cancelling quadrature.
+                buf[:3].reshape(m, 3)[1::2] = xyz[2::2]
+                buf[4:7, 1::2] = buf[4:7, 2::2]
+                q[1::2] = -(1. + 1.e-12) * q[2::2]
+            dk[:] = k / (6. * r)
+            data = cp.asarray(buf)
+            stripe = 16
+            row = m + 64*((m + 1023) // 1024)
+            work = cp.empty(2 * stripe * row)
+            out = cp.asarray(np.full((3, n), np.nan))
+
+            def run(slots=index.size, count=data.size, capacity=work.nbytes, extent=out.size):
+                return kernel(n, m, ptr(index.data.ptr), size(slots), ptr(data.data.ptr),
+                              size(count), ct.c_double(beta), ptr(work.data.ptr), size(capacity),
+                              stripe, ptr(out.data.ptr), size(extent), stream)
+
+            for key, limit in (('slots', index.size), ('count', data.size),
+                               ('capacity', work.nbytes), ('extent', out.size)):
+                self.assertEqual(run(**{key: limit-1}), 1)
+            first = float(dk[0])
+            data[7, 0] = 0.
+            self.assertEqual(run(), 1)
+            self.assertTrue(np.isnan(out.get()).all())
+            data[7, 0] = first
+            self.assertEqual(run(), 0)
+            raw = out.get()
+            self.assertTrue(np.isfinite(raw).all())
+            np.testing.assert_array_equal(raw[:, [0, -1]], np.zeros((3, 2)))
+            value, grad, sigma = raw[:, 1:-1]
+            expected = np.empty(m)
+            for start in range(0, m, 32):
+                a = slice(start, start+32)
+                d = ((xyz[a, None] - xyz[None])**2).sum(axis=2)
+                g = d*omega[a, None] + k[a, None]
+                h = d*omega + k
+                t = (1.5*q) / (g*h*(g+h))
+                z = t*(1./g + 1./(g+h))
+                e = -t.sum(axis=1)
+                u, w = z.sum(axis=1), (z*d).sum(axis=1)
+                expected[a] = beta + .5*e
+                v = beta + e + r[a]*(dk[a]*u + dn[a]*w)
+                np.testing.assert_allclose(grad[a], v, rtol=2.e-12, atol=2.e-13)
+                np.testing.assert_allclose(sigma[a], r[a]*ds[a]*w, rtol=2.e-12, atol=2.e-13)
+            np.testing.assert_allclose(q @ value, q @ expected, rtol=2.e-12, atol=2.e-13)
+
     def test_vv10_optional_workspace(self):
         """Only an allocation refusal may divert a pair launch to the ordered sum."""
         from unittest.mock import Mock, patch
@@ -1922,7 +2062,8 @@ class DeviceKernels(unittest.TestCase):
         coeff = rng.normal(size=aux.nao)
         with patch.object(md, '_radial_plan', return_value=True):
             opt = md.Int3c2eOpt(mol, aux).build(cutoff=1.e-14)
-        with patch.object(md.libvhf_md, 'sycl_contract_dm_radial',
+        with patch.object(md.libvhf_md, 'sycl_contract_dm_ordered', None), \
+                patch.object(md.libvhf_md, 'sycl_contract_dm_radial',
                           wraps=md.libvhf_md.sycl_contract_dm_radial) as kernel:
             for hermi, d in ((0, dm), (1, dm + dm.T)):
                 actual = md.contract_int3c2e_dm(mol, aux, cp.asarray(d), hermi, opt)
@@ -1932,6 +2073,38 @@ class DeviceKernels(unittest.TestCase):
         actual = md.contract_int3c2e_auxvec(mol, aux, cp.asarray(coeff), opt)
         ref = np.einsum('ijp,p->ij', ints, coeff)
         np.testing.assert_allclose(actual.get(), ref, atol=1.e-10, rtol=1.e-10)
+
+    def test_ordered_coulomb(self):
+        """Check radial runs, irregular tails and the cooperative high orders."""
+        from unittest.mock import patch
+        from pyscf import df as cpu_df, gto
+        from gpu4pyscf.df import j_engine_3c2e as md
+
+        mol = gto.M(atom='O 0 0 0; H 1 0 0; H 0 1 0; He 0 0 15.4', basis='def2-tzvpd', verbose=0)
+        basis = [[l, [a, 1.]] for l in range(5)
+                 for a in (36., 17., 8., 2., .27, .16, .063)[:7-l]]
+        aux = cpu_df.addons.make_auxmol(mol, {'O': basis, 'H': basis[:3],
+                                                  'He': basis[:1] + basis[7:9]})
+        ints = cpu_df.incore.aux_e2(mol, aux)
+        rng = np.random.default_rng(73105)
+        dm = rng.normal(size=(mol.nao, mol.nao))
+        with patch.object(md, '_radial_plan', return_value=True):
+            opt = md.Int3c2eOpt(mol, aux).build(cutoff=1.e-14)
+        with patch.object(md.libvhf_md, 'sycl_contract_dm_ordered',
+                          wraps=md.libvhf_md.sycl_contract_dm_ordered) as kernel:
+            for hermi, d in ((0, dm), (1, dm + dm.T)):
+                got = md.contract_int3c2e_dm(mol, aux, cp.asarray(d), hermi, opt)
+                ref = np.einsum('ijp,ji->p', ints, d)
+                np.testing.assert_allclose(got.get(), ref, atol=1.e-10, rtol=1.e-10)
+            self.assertEqual(kernel.call_count, 2)
+        loc = np.array([0, 1, 5, 9, 44, 128], dtype=np.int32)
+        offsets = np.array([0, 1, 3, 4, 5], dtype=np.int32)
+        orders = md._coulomb_orders(offsets, loc, aux)
+        np.testing.assert_array_equal(orders[:4], [0, 1, 4, 6])
+        np.testing.assert_array_equal(orders[4:], aux._bas[:, gto.ANG_OF])
+        loc[-1] += 1
+        self.assertIsNone(md._coulomb_orders(offsets, loc, aux))
+
 
     def test_spatial_coulomb_pairs(self):
         """Ordering must preserve angular classes and exact pair-to-bound mapping."""
@@ -2848,6 +3021,72 @@ class DeviceKernels(unittest.TestCase):
                                      exchange_coordinate_mix=None)
             em._exchange_coordinates(broken, u, dest, bounds, index, weight)
 
+    def test_exchange_field_order(self):
+        """Verify the common permutation, all nine bounds, and both gather layouts."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from gpu4pyscf.df import _exchange_metric as em
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        lib = em._library()
+        if not _supported() or not hasattr(lib, 'exchange_pack_by_field'):
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(90531)
+        for m, n in ((1, 33), (95, 256), (67, 173)):
+            nr, nb = (m+31)//32, (n+31)//32
+            pitch, nk = 32*nb+64, 4*nb
+            samples = rng.normal(size=(48, n))
+            scales = np.exp2(rng.integers(-12, 12, size=n))
+            order = rng.permutation(n).astype(np.int32)
+            q = em._field_order(samples, scales)
+            np.testing.assert_array_equal(np.sort(q), np.arange(n))
+            np.testing.assert_array_equal(q//32, np.arange(n)//32)
+            u = np.triu(rng.uniform(-1., 1., (n, n)))
+            # Poison the unused lower triangle. Some permuted rows of
+            # the packed upper triangle fall below the scalar diagonal.
+            src = np.where(np.tri(n, k=-1, dtype=bool), np.nan, u)
+            packed = cp.empty((pitch, pitch), dtype=np.float64)
+            bound = cp.empty((9, nb, nk), dtype=np.float64)
+            args = (scales, order, cp.asarray(src), packed, bound)
+            self.assertIsNone(em._pack_by_field(lib, None, *args))
+            self.assertIsNone(em._pack_by_field(lib, samples*np.nan, *args))
+            self.assertIsNone(em._field_probes(SimpleNamespace(nao=n), args[2], 0))
+            with patch.object(em, '_field_order', return_value=np.roll(q, 1)):
+                self.assertIsNone(em._pack_by_field(lib, samples, *args))
+            with patch.object(em, '_field_order', side_effect=MemoryError):
+                self.assertIsNone(em._pack_by_field(lib, samples, *args))
+
+            perm = em._pack_by_field(lib, samples, *args)
+            self.assertIsNotNone(perm)
+            np.testing.assert_array_equal(q[perm.get()], order)
+            padded = np.zeros((pitch, pitch))
+            padded[:n, :n] = u[q]
+            restored = packed.get().reshape(-1, pitch, 16).transpose(1, 0, 2)
+            np.testing.assert_array_equal(restored.reshape(pitch, pitch), padded)
+            data = abs(padded[:32*nb, :32*nb]).reshape(nk, 8, nb, 32)
+            b = bound.get()
+            np.testing.assert_allclose(b[0], data.sum(axis=1).max(axis=2).T,
+                                       rtol=2.e-15, atol=0.)
+            np.testing.assert_array_equal(b[1:], data.max(axis=3).transpose(1, 2, 0))
+
+            x = rng.uniform(-1., 1., (m, n))
+            x *= np.exp2(-rng.uniform(0., 37., size=(nr, n)).repeat(32, axis=0)[:m])
+            for sources in (np.arange(n, dtype=np.int32), rng.permutation(n).astype(np.int32)):
+                y = np.empty_like(x)
+                y[:, sources] = x
+                dest = cp.full((m+1, n), 19., dtype=np.float64)
+                params = (cp.asarray(y), cp.asarray(sources[order]), cp.ones(n, dtype=np.float64), perm,
+                          packed, bound, cp.empty((nr*32, pitch), dtype=np.float64),
+                          cp.empty((nr*4, pitch), dtype=np.float64),
+                          cp.empty((8, nr, pitch//8), dtype=np.float64),
+                          cp.empty((nr, nb, (nk+31)//32), dtype=np.uint32), dest)
+                self.assertEqual(lib.exchange_project_terms(
+                    *map(em._pointer, params), 1, n, m, n, pitch), 0)
+                result = dest.get()
+                np.testing.assert_array_equal(result[m], 19.)
+                budget = 1.25e-9*np.minimum(4*(np.arange(nb)+1), (n+7)//8)
+                self.assertTrue((abs(result[:m]-x@u) <= np.repeat(budget, 32)[:n]+1.e-11).all())
+
     def test_exchange_term_bounds(self):
         """Check all omitted blocks against independently recomputed FP64 bounds."""
         from gpu4pyscf.df._exchange_metric import _library, _pointer
@@ -2966,6 +3205,101 @@ class DeviceKernels(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'failed'):
                 em._radial_blocks(('H',))
             fail.assert_called_once_with('H')
+
+    def test_molecular_coulomb_gradient(self):
+        """Direct Cartesian rank-one contraction, plus the stock fallback."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.df.grad import rhf
+        from gpu4pyscf.df.grad._auxiliary import molecular_auxiliary
+        from gpu4pyscf.df._sparse_exchange import _supported
+        from gpu4pyscf.gto.mole import SortedMole
+
+        lib = rhf.libvhf_rys
+        if not _supported() or not hasattr(lib, 'molecular_coulomb_gradient'):
+            self.skipTest('Rank-one molecular auxiliary gradient unavailable')
+        basis = [[l, [.24, .7], [.58, -.31], [1.2, .29]] for l in range(5)]
+        xyz = [('He', (i*.71, i%2*.25, i%3*-.4)) for i in range(8)]
+        m = gto.M(atom=xyz, unit='Bohr', basis={'He': basis}, cart=True, verbose=0)
+        aux = SortedMole.from_mol(m)
+        v = np.random.default_rng(738633).uniform(-.5, .5, aux.nao)
+        vec = cp.asarray(v)
+        gram = np.outer(v, v)
+        atom = aux._bas[:, gto.ATOM_OF].repeat(np.diff(aux.ao_loc_nr(cart=True)))
+        expected = np.zeros((aux.natm, 3))
+        deriv = -aux.intor('int2c2e_ip1_cart', comp=3)
+        np.add.at(expected, atom, np.einsum('xij,ji->ix', deriv, gram))
+        val = molecular_auxiliary(lib, aux, vec, None, 0., 1., 1.)
+        self.assertIsNotNone(val)
+        np.testing.assert_allclose(val.get(), expected, atol=2.e-10, rtol=2.e-11)
+        self.assertIsNone(molecular_auxiliary(lib, aux, vec, None, .3, 1., 1.))
+        self.assertIsNone(molecular_auxiliary(lib, aux, vec[:-1], None, 0., 1., 1.))
+        # The generic exchange contraction can be used only if symmetric.
+        gram[0, -1] += 1.e-12
+        self.assertIsNone(molecular_auxiliary(lib, aux, cp.asarray(gram),
+                                             cp.asarray(np.arange(aux.nao)), 0., 1., 1.))
+
+        with patch.object(rhf, 'int2c2e_ip1_per_atom', return_value=expected) as original:
+            for fixed in (True, False):
+                df = SimpleNamespace(_fixed_geometry=fixed)
+                with patch.object(rhf, 'libvhf_rys', SimpleNamespace()):
+                    value = rhf._coulomb_auxiliary(aux, aux, vec, 1, df)
+                np.testing.assert_array_equal(value.get(), expected)
+                np.testing.assert_array_equal(original.call_args[0][1].get(), np.outer(v, v))
+            self.assertEqual(original.call_count, 2)
+
+    def test_molecular_auxiliary_gradient(self):
+        """Signed symmetric, interleaved Gram and the full s through g metric."""
+        from pyscf import gto
+        from gpu4pyscf.df.grad import rhf
+        from gpu4pyscf.df.grad._auxiliary import molecular_auxiliary
+        from gpu4pyscf.df._sparse_exchange import _supported
+        from gpu4pyscf.gto.mole import SortedMole
+
+        lib = rhf.libvhf_rys
+        if not _supported() or not hasattr(lib, 'molecular_auxiliary_gradient'):
+            self.skipTest('Direct molecular auxiliary gradient unavailable')
+        basis = [[l, [.19, -.24], [.83, .6], [2.1, .79]] for l in range(5)]
+        # Distinct atoms at identical coordinates exercise the origin limit.
+        m = gto.M(atom='He 0 0 0; He .728 .123 .333; He 0 0 0; He -2 1 1.5',
+                  unit='Bohr', basis={'He': basis}, cart=True, verbose=0)
+        aux = SortedMole.from_mol(m)
+        loc = aux.ao_loc_nr(cart=True)
+        order = np.concatenate([np.arange(loc[i], loc[i+4]).reshape(-1, 4).T.ravel()
+                                for i in range(0, aux.nbas, 4)])
+        atom = aux._bas[:, gto.ATOM_OF].repeat(np.diff(loc))
+        rng = np.random.default_rng(652093)
+        gram = rng.uniform(-.5, .5, size=(aux.nao, aux.nao))
+        gram += gram.T
+
+        def reference(w):
+            with aux.with_range_coulomb(w):
+                # int2c2e_ip1 differentiates the electron, not its center.
+                d = -aux.intor('int2c2e_ip1_cart', comp=3)
+            out = np.zeros((aux.natm, 3))
+            np.add.at(out, atom, np.einsum('xij,ji->ix', d, gram))
+            return out
+
+        permuted = np.empty_like(gram)
+        permuted[np.ix_(order, order)] = gram
+        dm, index = cp.asarray(permuted), cp.asarray(order)
+        full, lr = reference(0.), reference(.3)
+        for omega, a, b in [(0., 1., 1.), (-.3, 1., .15), (.3, 0., 1.), (-.3, .7, -.15)]:
+            response = molecular_auxiliary(lib, aux, dm, index, omega, a, b)
+            self.assertIsNotNone(response)
+            np.testing.assert_allclose(response.get(), b*full+(a-b)*lr,
+                                       rtol=2.e-11, atol=2.e-10)
+        bad = order.copy()
+        bad[-1] = bad[-2]
+        self.assertIsNone(molecular_auxiliary(lib, aux, dm, cp.asarray(bad), 0., 1., 1.))
+        self.assertIsNone(molecular_auxiliary(lib, aux, dm.T, index, 0., 1., 1.))
+        self.assertIsNone(molecular_auxiliary(lib, aux, dm.astype(np.float32), index, 0., 1., 1.))
+        for rc in (1, 2):
+            decline = SimpleNamespace(molecular_auxiliary_gradient=lambda *args: rc)
+            self.assertIsNone(molecular_auxiliary(decline, aux, dm, index, 0., 1., 1.))
+        fail = SimpleNamespace(molecular_auxiliary_gradient=lambda *args: 4)
+        with self.assertRaisesRegex(RuntimeError, 'auxiliary gradient failed'):
+            molecular_auxiliary(fail, aux, dm, index, 0., 1., 1.)
 
     def test_contracted_exchange_gradient(self):
         """Compare both analytic centers and the auxiliary force to libcint."""

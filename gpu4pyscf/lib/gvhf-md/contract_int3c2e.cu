@@ -345,7 +345,7 @@ void _dot_aux(Real& out, Real *Rt, Real *auxvec,
 template <int LK, int RT_SIZE, typename Real = double> __device__ inline
 void unrolled_contract_int3c2e(RysIntEnvVars& envs, Real *vj_out, const Real *dm_in,
                                double omega, int *shl_pair_offsets, uint32_t *bas_ij_idx,
-                               int *pair_ij_loc, int *nsp_lookup)
+                               int *pair_ij_loc, int *nsp_lookup, int kbase)
 {
     setup_context();
 
@@ -365,7 +365,7 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, Real *vj_out, const Real *dm
     constexpr int nfk = (lk + 1) * (lk + 2) / 2;
     constexpr int nf3k = nfk * (lk + 3) / 3;
     int sp_block_id = gridDim_y - blockIdx_y - 1;
-    int ksh = gridDim_x - blockIdx_x - 1 + envs.nbas;
+    int ksh = gridDim_x - blockIdx_x - 1 + envs.nbas + kbase;
     int thread_id = threadIdx_x;
     int *bas = envs.bas;
     double *env = envs.env;
@@ -631,10 +631,10 @@ extern "C" int sycl_charge_gradient(
 __global__ static
 void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
                              int *shl_pair_offsets, uint32_t *bas_ij_idx,
-                             int *pair_ij_loc, int *nsp_lookup)
+                             int *pair_ij_loc, int *nsp_lookup, int kbase)
 {
     setup_context();
-    int ksh = gridDim_x - blockIdx_x - 1 + envs.nbas;
+    int ksh = gridDim_x - blockIdx_x - 1 + envs.nbas + kbase;
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
 #ifdef USE_SYCL
     int p = shl_pair_offsets[gridDim_y - blockIdx_y - 1];
@@ -642,13 +642,13 @@ void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
         lk + md_direct::pair_order(envs, bas_ij_idx[p]) <= md_direct::max_order) return;
 #endif
     switch (lk) {
-    case 0: unrolled_contract_int3c2e<0,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 1: unrolled_contract_int3c2e<1,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 2: unrolled_contract_int3c2e<2,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 3: unrolled_contract_int3c2e<3,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 4: unrolled_contract_int3c2e<4,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 5: unrolled_contract_int3c2e<5,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
-    case 6: unrolled_contract_int3c2e<6,30,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup); break;
+    case 0: unrolled_contract_int3c2e<0,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, kbase); break;
+    case 1: unrolled_contract_int3c2e<1,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, kbase); break;
+    case 2: unrolled_contract_int3c2e<2,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, kbase); break;
+    case 3: unrolled_contract_int3c2e<3,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, kbase); break;
+    case 4: unrolled_contract_int3c2e<4,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, kbase); break;
+    case 5: unrolled_contract_int3c2e<5,42,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, kbase); break;
+    case 6: unrolled_contract_int3c2e<6,30,double>(envs, jk.vj, jk.dm, jk.omega, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, kbase); break;
     }
 }
 
@@ -1224,7 +1224,7 @@ static int contract_dm_impl(bool radial, int npair, void *scratch, double *vj, d
     }
 #endif
     LAUNCH_KERNEL( contract_int3c2e_kernel, blocks, threads, shm_size, stream,
-                        *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup);
+                        *envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, 0);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in contract_int3c2e_dm, error message = %s\n", cudaGetErrorString(err));
@@ -1255,6 +1255,53 @@ int sycl_contract_dm_centers(int npair, double *scratch, double *vj, double *dm,
                             nbatches_shl_pair, nksh, shl_pair_offsets, bas_ij_idx,
                             pair_ij_loc, nsp_lookup, omega, stream);
 }
+
+// orders is host-only and valid until submission returns. The first
+// nbatches entries describe the pair list after any density screening.
+// The remaining nk entries describe auxiliary shells in storage order.
+int sycl_contract_dm_ordered(const int *orders, int size, int npair, double *scratch,
+                            double *vj, double *dm, int n_dm, int naux,
+                            RysIntEnvVars *envs, int shm_size, int nbatches, int nk,
+                            int *sp, uint32_t *pairs, int *loc, int *lookup,
+                            double omega, cudaStream_t stream)
+{
+    if (!orders || nbatches <= 0 || nk <= 0 || nbatches > size || nk != size - nbatches ||
+        !scratch || npair < 256 || npair > (1 << 20) || !vj || !dm || n_dm != 1 ||
+        !envs || !sp || !pairs || !loc || !lookup || naux < nk || omega != 0.)
+        return 1;
+    for (int i = 0; i < size; ++i)
+        if (orders[i] < 0 || orders[i] > (i < nbatches ? 6 : 4)) return 1;
+
+    JKMatrix jk = {vj, NULL, dm, 1, 0, omega};
+    auto centers = reinterpret_cast<md_direct::Pair *>(scratch);
+    auto threads = make_block(THREADS, 1);
+    auto direct = make_block(npair >= 16384 ? 64 : 128, 1);
+    auto prep = make_grid((npair + THREADS - 1) / THREADS);
+    LAUNCH_KERNEL(md_direct::prepare_centers, prep, threads, 0, stream,
+                  *envs, npair, pairs, centers);
+
+    const int *aux = orders + nbatches;
+    for (int k = 0, end; k < nk; k = end) {
+        for (end = k + 1; end < nk && aux[end] == aux[k]; ++end) {}
+        for (int p = 0, next; p < nbatches; p = next) {
+            for (next = p + 1; next < nbatches && orders[next] == orders[p]; ++next) {}
+            auto blocks = make_grid(end - k, next - p);
+            auto offsets = sp + p;
+            md_direct::select_orders(5 * orders[p] + aux[k], [&](auto tag) {
+                constexpr int key = decltype(tag)::value;
+                if constexpr (key / 5 + key % 5 <= md_direct::max_order) {
+                    LAUNCH_KERNEL(md_direct::dm_ordered_kernel<key>, blocks, direct, 0, stream,
+                                  *envs, jk, offsets, pairs, loc, centers, k, nk);
+                } else {
+                    LAUNCH_KERNEL(contract_int3c2e_kernel, blocks, threads, shm_size, stream,
+                                  *envs, jk, offsets, pairs, loc, lookup, k);
+                }
+            });
+        }
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+
 
 int sycl_contract_dm_radial(int npair, double *scratch, double *vj, double *dm,
                              int n_dm, int naux, RysIntEnvVars *envs, int shm_size,

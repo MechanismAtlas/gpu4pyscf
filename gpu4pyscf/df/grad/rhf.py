@@ -1198,15 +1198,42 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         else:
             dm_aux = contract('rij,sji->rs', dm_oo, dm_oo,
                               alpha=-.5*k_factor, beta=j_factor, out=dm_aux)
-        dm_aux = dm_aux[aux_sorting[:,None], aux_sorting]
-        #ejk_aux += .5*contract_h1e_dm(auxmol, auxmol.intor('int2c2e_ip1'), dm_aux)
-        ejk_aux -= cp.asarray(
-            int2c2e_ip1_per_atom(auxmol, dm_aux, omega, lr_factor, sr_factor))
+        # Read the symmetric Gram directly, skipping a dense permutation.
+        # Large inputs require SYRK and an explicit triangle copy above.
+        # Smaller generic contractions are checked for exact symmetry.
+        response = None
+        if (j_factor == 0 and hermi == 1 and dm_factor_l is dm_factor_r
+                and n_devs == 1 and can_reuse_cderi and naux >= 256
+                and getattr(dfobj_cache, '_fixed_geometry', False)
+                and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                and (exchange_gram is not None or naux < 2048
+                     or (dm_oo.dtype == np.float64 and dm_oo.flags.c_contiguous))):
+            from gpu4pyscf.df.grad._auxiliary import molecular_auxiliary
+            response = molecular_auxiliary(libvhf_rys, auxmol, dm_aux, aux_sorting,
+                                           omega, lr_factor, sr_factor)
+        if response is None:
+            dm_aux = dm_aux[aux_sorting[:,None], aux_sorting]
+            response = int2c2e_ip1_per_atom(auxmol, dm_aux, omega, lr_factor, sr_factor)
+        ejk_aux -= cp.asarray(response)
         t0 = log.timer_debug1('contract int2c2e_ip1', *t0)
         ejk += ejk_aux
 
     ejk = ejk.get()
     return ejk
+
+
+def _coulomb_auxiliary(mol, auxmol, auxvec, hermi, dfobj):
+    """Differentiate the molecular auxiliary metric at a rank-one J fit."""
+    if (hermi == 1 and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+            and getattr(dfobj, '_fixed_geometry', False) and multi_gpu.num_devices == 1
+            and auxmol.nao >= 256 and mol.mol.omega == 0 and auxmol.omega == 0):
+        from gpu4pyscf.df.grad._auxiliary import molecular_auxiliary
+        response = molecular_auxiliary(libvhf_rys, auxmol, auxvec, None, 0., 1., 1.)
+        if response is not None:
+            return response
+    dm_aux = auxvec[:, None] * auxvec
+    return cp.asarray(int2c2e_ip1_per_atom(auxmol, dm_aux))
+
 
 def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose=None, dfobj_j=None):
     '''
@@ -1275,8 +1302,7 @@ def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose
             t0 = log.timer_debug1('contract md ej_int3c2e_ip1', *t0)
             if auxbasis_response:
                 ej_aux *= 2
-                dm_aux = auxvec[:, None] * auxvec
-                ej_aux -= cp.asarray(int2c2e_ip1_per_atom(auxmol, dm_aux))
+                ej_aux -= _coulomb_auxiliary(mol, auxmol, auxvec, hermi, dfobj_j)
                 ej += ej_aux.get()
             t0 = log.timer_debug1('contract int2c2e_ip1', *t0)
             return ej
@@ -1424,8 +1450,7 @@ def _j_energy_per_atom(int3c2e_opt, dm, hermi=0, auxbasis_response=True, verbose
     if auxbasis_response:
         ej_aux *= 2
         #ej_aux += .5*contract_h1e_dm(auxmol, auxmol.intor('int2c2e_ip1'), dm_aux)
-        dm_aux = auxvec[:,None] * auxvec
-        ej_aux -= cp.asarray(int2c2e_ip1_per_atom(auxmol, dm_aux))
+        ej_aux -= _coulomb_auxiliary(mol, auxmol, auxvec, hermi, dfobj_j)
         ej += ej_aux.get()
     t0 = log.timer_debug1('contract int2c2e_ip1', *t0)
     return ej

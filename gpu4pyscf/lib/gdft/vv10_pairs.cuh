@@ -1,6 +1,8 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 #include <cstdint>
+#include <cmath>
+#include <exception>
 #include <type_traits>
 
 // Each subgroup owns 64 rows and up to 1024 columns. Visit one triangle
@@ -202,13 +204,45 @@ static inline SumType interact(const Point (&a)[4], Point b, SumType (&out)[4]) 
     return result;
 }
 
+// Fixed-grid scalar energy plus two pointwise responses. Here u stores
+// D = E + (kappa/6) U. For each ordered pair, g = kappa + omega*r^2,
+// s = g + h, so g(1/g+1/s) + h(1/h+1/s) = 3. The signed double sum
+// therefore satisfies sum(q E/2) = (2/3) sum(q (D + omega W/6)).
+// This identity is for a scalar integral only. A grid derivative or a
+// pointwise energy density still needs the original three fields.
+struct FixedSum {
+    double u, w;
+    void add(const FixedSum &v) {
+        u += v.u;
+        w += v.w;
+    }
+    FixedSum reduce(sycl::sub_group sg) const {
+        return {sycl::reduce_over_group(sg, u, sycl::plus<double>()),
+                sycl::reduce_over_group(sg, w, sycl::plus<double>())};
+    }
+};
+static_assert(sizeof(FixedSum) == 2 * sizeof(double));
+
+template <typename Out, typename Raw>
+static inline Out fields(const Point &p, const Raw &sum) {
+    if constexpr (std::is_same_v<Out, FixedSum>)
+        return {sycl::fma(p.kappa * (1. / 6.), sum.u, -sum.e), sum.w};
+    else
+        return sum;
+}
+
+
 template <typename SumType>
 static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid, SumType *work,
                      int stripe, double *shift = nullptr) {
     int n = grid.n;
     int nr = (n + rows - 1) / rows, nc = (n + columns - 1) / columns;
     const size_t capacity = size_t(stripe) * (size_t(n) + size_t(rows) * nc);
-    const bool adaptive = std::is_same_v<SumType, Sum> && n >= 8192 && n <= 2000000 &&
+    constexpr bool fixed = std::is_same_v<SumType, FixedSum>;
+    constexpr bool moving = std::is_same_v<SumType, MovingSum>;
+    constexpr int components = fixed ? 2 : 3;
+    using Raw = std::conditional_t<fixed, Sum, SumType>;
+    const bool adaptive = !moving && n >= 8192 && n <= 2000000 &&
                           stripe >= 16 && stripe <= 128;
     // No column gets a contribution from its own or a later row.
     // Column 0 of row 0 is therefore unused across all stripes. Keep
@@ -247,7 +281,7 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                     return;
                 auto sg = it.get_sub_group();
                 Point a[4];
-                SumType left[4] = {};
+                Raw left[4] = {};
 #pragma unroll
                 for (int k = 0; k < 4; ++k)
                     a[k] = grid.read(i0 + lane + k * lanes);
@@ -264,18 +298,18 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                                     sycl::select_from_group(sg, b.omega, l),
                                     sycl::select_from_group(sg, b.kappa, l),
                                     sycl::select_from_group(sg, b.weight, l)};
-                        SumType x = interact<bounded, weighted>(a, other, left).reduce(sg);
+                        Raw pair = interact<bounded, weighted>(a, other, left);
+                        SumType x = fields<SumType>(other, pair).reduce(sg);
                         if (lane == l)
                             right = x;
                     }
                     if (j >= i0 + rows && j < n) {
-                        if constexpr (std::is_same_v<SumType, Sum>) {
-                            // Keep all three columns contiguous. Entry zero
-                            // of the first column is still the scan flag.
-                            size_t offset = size_t(3 * row) * pitch + (j - begin);
+                        if constexpr (!moving) {
+                            size_t offset = size_t(components * row) * pitch + (j - begin);
                             planes[offset] = right.u;
                             planes[offset + pitch] = right.w;
-                            planes[offset + 2 * pitch] = right.e;
+                            if constexpr (!fixed)
+                                planes[offset + 2 * pitch] = right.e;
                         } else {
                             work[size_t(row) * n + j] = right;
                         }
@@ -283,16 +317,21 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
                 }
 #pragma unroll
                 for (int k = 0; k < 4; ++k)
-                    by_row[(size_t(col - c0) * height + row) * rows + lane + k * lanes] = left[k];
+                    by_row[(size_t(col - c0) * height + row) * rows + lane + k * lanes] =
+                        fields<SumType>(a[k], left[k]);
             });
         };
-        if constexpr (std::is_same_v<SumType, Sum>) {
-            if (bad) {
-                launch(std::integral_constant<unsigned, 0>{});
-                launch(std::integral_constant<unsigned, 1>{});
+        if constexpr (fixed) {
+            launch(std::integral_constant<unsigned, 0>{});
+        } else {
+            if constexpr (!moving) {
+                if (bad) {
+                    launch(std::integral_constant<unsigned, 0>{});
+                    launch(std::integral_constant<unsigned, 1>{});
+                }
             }
+            launch(std::integral_constant<unsigned, 2>{});
         }
-        launch(std::integral_constant<unsigned, 2>{});
         // Earlier rows contribute to a column. The row owning i and
         // all later columns contribute to i in the second reduction.
         q.parallel_for(sycl::range<1>(n - first * rows), [=](sycl::id<1> id) {
@@ -300,16 +339,20 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
             SumType sum = {};
             int end = sycl::min(i / rows - first, height);
             for (int row = 0; row < end; ++row) {
-                if constexpr (std::is_same_v<SumType, Sum>) {
-                    size_t offset = size_t(3 * row) * pitch + (i - begin);
-                    sum.add({planes[offset], planes[offset + pitch], planes[offset + 2 * pitch]});
+                if constexpr (!moving) {
+                    size_t offset = size_t(components * row) * pitch + (i - begin);
+                    sum.u += planes[offset];
+                    sum.w += planes[offset + pitch];
+                    if constexpr (!fixed)
+                        sum.e += planes[offset + 2 * pitch];
                 } else {
                     sum.add(work[size_t(row) * n + i]);
                 }
             }
             u[i] = (first ? u[i] : 0.) + 1.5 * sum.u;
             w[i] = (first ? w[i] : 0.) + 1.5 * sum.w;
-            e[i] = (first ? e[i] : 0.) - 1.5 * sum.e;
+            if constexpr (!fixed)
+                e[i] = (first ? e[i] : 0.) - 1.5 * sum.e;
             if constexpr (std::is_same_v<SumType, MovingSum>) {
                 shift[3 * i] = (first ? shift[3 * i] : 0.) + sum.x;
                 shift[3 * i + 1] = (first ? shift[3 * i + 1] : 0.) + sum.y;
@@ -329,14 +372,16 @@ static void evaluate(sycl::queue &q, double *u, double *w, double *e, Grid grid,
             if (lane == 0) {
                 u[i] += 1.5 * sum.u;
                 w[i] += 1.5 * sum.w;
-                e[i] -= 1.5 * sum.e;
+                if constexpr (!fixed)
+                    e[i] -= 1.5 * sum.e;
                 // This row is complete. Later stripes only update higher rows.
-                if constexpr (std::is_same_v<SumType, Sum>) {
-                    if (bad && *bad == 0) {
+                if constexpr (!moving) {
+                    if (fixed || (bad && *bad == 0)) {
                         double inv = 1. / grid.weight[i];
                         u[i] *= inv;
                         w[i] *= inv;
-                        e[i] *= inv;
+                        if constexpr (!fixed)
+                            e[i] *= inv;
                     }
                 } else {
                     shift[3 * i] += sum.x;
@@ -388,4 +433,237 @@ extern "C" int VXC_vv10_move(double *u, double *w, double *e, double *shift, con
         return 2;
     }
     return 0;
+}
+
+// Fixed-grid VV10 uses one stable, signed list in both the scalar and
+// potential calculation. The original order, cutoffs and pointwise energies
+// are preserved. Each group counts its contributions before the global scan.
+namespace vv10_grid {
+constexpr int group = 128;
+constexpr int max_rows = 2000000;
+inline bool valid(int n, int stride)
+{
+    return n > 0 && n <= max_rows && stride > 0 && stride <= INT32_MAX / n;
+}
+inline size_t blocks(int n) { return (size_t(n) + group - 1) / group; }
+static void classify(sycl::queue &q, int n, const double *rho, int ps, const double *weight, int ws,
+                     double cutoff, int *lookup, int *prefix, int *host)
+{
+    int b = int(blocks(n));
+    q.parallel_for(sycl::nd_range<1>(b * group, group),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                       int i = it.get_global_linear_id();
+                       int keep =
+                           i < n && rho[i * ps] >= cutoff && sycl::fabs(weight[i * ws]) > 1.e-14;
+                       int used =
+                           sycl::inclusive_scan_over_group(it.get_group(), keep, sycl::plus<int>());
+                       if (i < n)
+                           lookup[i] = keep ? used - 1 : -1;
+                       if (it.get_local_linear_id() == group - 1)
+                           prefix[it.get_group_linear_id()] = used;
+                   });
+    q.parallel_for(sycl::nd_range<1>(group, group),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                       int lane = it.get_local_linear_id(), carry = 0;
+                       for (int base = 0; base < b; base += group) {
+                           int j = base + lane, count = j < b ? prefix[j] : 0;
+                           int used = sycl::inclusive_scan_over_group(it.get_group(), count,
+                                                                      sycl::plus<int>());
+                           if (j < b)
+                               prefix[j] = carry + used - count;
+                           carry += sycl::group_broadcast(it.get_group(), used, size_t(group - 1));
+                       }
+                       if (lane == 0)
+                           prefix[b] = carry;
+                   });
+    q.memcpy(host, prefix + b, sizeof(int)).wait_and_throw();
+}
+static void gather(sycl::queue &q, int n, int m, int *lookup, const int *prefix, const double *rho,
+                   const double *xyz, const double *weight, int rs, int ps, int xs, int ax, int ws,
+                   double pref, double cf, double *out)
+{
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> item) {
+        int i = item[0], pos = lookup[i];
+        if (pos < 0)
+            return;
+        int j = prefix[i / group] + pos;
+        if (j < 0 || j >= m)
+            return;
+        lookup[i] = j;
+        auto p = rho + size_t(i) * ps;
+        double r = p[0], sigma = 0.;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            double v = p[size_t(k + 1) * rs];
+            sigma += v * v;
+            out[3 * j + k] = xyz[size_t(i) * xs + size_t(k) * ax];
+        }
+        const double inverse = 1. / r;
+        const double r2 = inverse * inverse, r4 = r2 * r2, r5 = inverse * r4;
+        const double gamma2 = sigma * sigma;
+        constexpr double a = 4.0 / 3.0 * 3.141592653589793238462643383279502884;
+        double omega = sycl::sqrt(cf * gamma2 * r4 + a * r);
+        double inv = 1. / omega;
+        out[3 * m + j] = r * weight[i * ws];
+        out[4 * m + j] = omega;
+        out[5 * m + j] = pref * sycl::pow(r, 1. / 6.);
+        out[6 * m + j] = r;
+        out[7 * m + j] = pref * (1. / 6.) * sycl::pow(r, -5. / 6.);
+        out[8 * m + j] = .5 * (a - 4. * cf * gamma2 * r5) * inv;
+        out[9 * m + j] = cf * sigma * r4 * inv;
+    });
+}
+template <bool scalar = false>
+static void scatter(sycl::queue &q, int n, int m, const int *lookup, const double *packed,
+                    const double *u, const double *w, const double *e, double beta, double *out)
+{
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> item) {
+        int i = item[0], j = lookup[i];
+        double x = 0., y = 0., z = 0.;
+        if (j >= 0 && j < m) {
+            double r = packed[6 * m + j], dk = packed[7 * m + j];
+            double dn = packed[8 * m + j], dg = packed[9 * m + j];
+            if constexpr (scalar) {
+                double omega = packed[4 * m + j];
+                x = beta + (2. / 3.) * sycl::fma(omega * (1. / 6.), w[j], u[j]);
+                y = beta + u[j] + r * (dn * w[j]);
+            } else {
+                x = beta + .5 * e[j];
+                y = beta + e[j] + r * (dk * u[j] + dn * w[j]);
+            }
+            z = r * dg * w[j];
+        }
+        out[i] = x;
+        out[n + i] = y;
+        out[2 * n + i] = z;
+    });
+}
+// These internal calls run on one in-order queue. Index and fields are
+// private scratch. Decline unsupported layouts before submitting any work.
+template <class A, class B> static bool overlap(const A *a, size_t n, const B *b, size_t m)
+{
+    uintptr_t x = uintptr_t(a), y = uintptr_t(b);
+    return x <= y ? y - x < n * sizeof(A) : x - y < m * sizeof(B);
+}
+static bool contiguous(const void *p, size_t width) { return p && uintptr_t(p) % width == 0; }
+} // namespace vv10_grid
+
+extern "C" int VXC_vv10_index(int n, const double *rho, int ps, const double *weights, int ws,
+                              double cutoff, int *index, size_t size, int *host, cudaStream_t q)
+{
+    using namespace vv10_grid;
+    if (!q.is_in_order() || !valid(n, ps) || !valid(n, ws) || !host || !contiguous(rho, 8) ||
+        !contiguous(weights, 8) || !contiguous(index, 4) || size < size_t(n) + blocks(n) + 1 ||
+        !std::isfinite(cutoff) || cutoff <= 0.)
+        return 1;
+    if (overlap(index, size, rho, size_t(n - 1) * ps + 1) ||
+        overlap(index, size, weights, size_t(n - 1) * ws + 1))
+        return 1;
+    try {
+        classify(q, n, rho, ps, weights, ws, cutoff, index, index + n, host);
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "SYCL VV10 index failed: %s\n", e.what());
+        return 2;
+    }
+}
+
+// Ten compact double fields. Coordinates are packed as consecutive triples,
+// then signed source, omega, kappa, density, and the three derivatives.
+extern "C" int VXC_vv10_gather(int n, int m, int *index, size_t size, const double *rho,
+                               const double *xyz, const double *weight, int rs, int ps, int xs,
+                               int ax, int ws, double pref, double cf, double *packed, size_t words,
+                               cudaStream_t q)
+{
+    using namespace vv10_grid;
+    if (!q.is_in_order() || !valid(n, ps) || !valid(n, xs) || !valid(n, ws) || m < 1 || m > n ||
+        rs <= 0 || ax <= 0 || !contiguous(index, 4) || !contiguous(rho, 8) || !contiguous(xyz, 8) ||
+        !contiguous(weight, 8) || !contiguous(packed, 8) || size < size_t(n) + blocks(n) + 1 ||
+        words < size_t(10) * m || !std::isfinite(pref) || !std::isfinite(cf) || pref <= 0. ||
+        cf <= 0.)
+        return 1;
+    const size_t nr = size_t(n - 1) * ps + size_t(3) * rs + 1;
+    const size_t nx = size_t(n - 1) * xs + size_t(2) * ax + 1;
+    const size_t nw = size_t(n - 1) * ws + 1;
+    if (nr > INT32_MAX || nx > INT32_MAX || overlap(index, size, packed, words) ||
+        overlap(index, size, rho, nr) || overlap(index, size, xyz, nx) ||
+        overlap(index, size, weight, nw) || overlap(packed, words, rho, nr) ||
+        overlap(packed, words, xyz, nx) || overlap(packed, words, weight, nw))
+        return 1;
+    try {
+        gather(q, n, m, index, index + n, rho, xyz, weight, rs, ps, xs, ax, ws, pref, cf, packed);
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "SYCL VV10 gather failed: %s\n", e.what());
+        return 2;
+    }
+}
+
+extern "C" int VXC_vv10_scatter(int n, int m, const int *index, size_t size, const double *packed,
+                                size_t words, double beta, double *out, size_t extent,
+                                cudaStream_t q)
+{
+    using namespace vv10_grid;
+    if (!q.is_in_order() || m < 1 || m > n || n > max_rows || !contiguous(index, 4) ||
+        !contiguous(packed, 8) || !contiguous(out, 8) || !std::isfinite(beta) ||
+        size < size_t(n) + blocks(n) + 1 || words < size_t(13) * m || extent < size_t(3) * n ||
+        overlap(out, extent, index, size) || overlap(out, extent, packed, words))
+        return 1;
+    try {
+        scatter(q, n, m, index, packed, packed + 10 * m, packed + 11 * m, packed + 12 * m, beta,
+                out);
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "SYCL VV10 scatter failed: %s\n", e.what());
+        return 2;
+    }
+}
+
+// Work fits inside the existing three-field budget, including the final
+// response. The scan must succeed before any pair or output writes.
+extern "C" int VXC_vv10_scalar(int n, int m, const int *index, size_t slots, double *packed,
+                               size_t words, double beta, void *work, size_t bytes, int stripe,
+                               double *out, size_t extent, cudaStream_t q)
+{
+    using namespace vv10_pairs;
+    using namespace vv10_grid;
+    if (!q.is_in_order() || m < 1 || m > n || n > max_rows || stripe < 16 || stripe > 128 ||
+        !contiguous(index, 4) || !contiguous(packed, 8) || !contiguous(out, 8) ||
+        !contiguous(work, 8) || !std::isfinite(beta) || slots < size_t(n) + blocks(n) + 1 ||
+        words < size_t(12) * m || extent < size_t(3) * n)
+        return 1;
+    const size_t capacity = size_t(stripe) * (m + size_t(rows) * ((m + columns - 1) / columns));
+    auto *pairs = static_cast<FixedSum *>(work);
+    if (bytes < sizeof(FixedSum) * capacity || overlap(packed, words, index, slots) ||
+        overlap(packed, words, out, extent) || overlap(packed, words, pairs, capacity) ||
+        overlap(index, slots, out, extent) || overlap(index, slots, pairs, capacity) ||
+        overlap(out, extent, pairs, capacity))
+        return 1;
+    try {
+        Grid grid{packed, packed + 3 * m, packed + 4 * m, packed + 5 * m, m};
+        check_bounds(q, grid, work);
+        auto *status = static_cast<unsigned *>(work);
+        q.parallel_for(sycl::range<1>(m), [=](sycl::id<1> id) {
+            int i = id[0];
+            double r = packed[6 * m + i], dk = packed[7 * m + i], k = packed[5 * m + i];
+            if (!(r > 0. && r <= 0x1p60 &&
+                  sycl::fabs(sycl::fma(r, dk, -k * (1. / 6.))) <= k * 0x1p-46 &&
+                  sycl::fabs(packed[8 * m + i]) <= 0x1p100 &&
+                  sycl::fabs(packed[9 * m + i]) <= 0x1p100))
+                sycl::atomic_ref<unsigned, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(*status)
+                    .fetch_max(1u);
+        });
+        unsigned bad = 0;
+        q.memcpy(&bad, status, sizeof(unsigned)).wait_and_throw();
+        if (bad)
+            return 1;
+        double *d = packed + 10 * m, *w = packed + 11 * m;
+        evaluate(q, d, w, nullptr, grid, pairs, stripe);
+        scatter<true>(q, n, m, index, packed, d, w, nullptr, beta, out);
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "SYCL VV10 fixed-grid response failed: %s\n", e.what());
+        return 2;
+    }
 }

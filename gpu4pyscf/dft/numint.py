@@ -398,9 +398,99 @@ def _vv10_pairs(u, w, e, coords, rho_weight, omega, kappa, budget):
     return True
 
 
+def _vv10_fixed(rho, coords, weights, prefactor, coeff, beta, budget, scalar_energy=False):
+    """Use one stable index for the fixed-grid pair kernel and its response."""
+    n = len(weights)
+    scan = getattr(libgdft, 'VXC_vv10_index', None)
+    gather = getattr(libgdft, 'VXC_vv10_gather', None)
+    scatter = getattr(libgdft, 'VXC_vv10_scatter', None)
+    if (scan is None or gather is None or scatter is None or num_devices != 1
+            or not 65536 <= n <= 2000000 or rho.shape != (4, n) or coords.shape != (n, 3)
+            or weights.shape != (n,) or not np.isfinite([prefactor, coeff, beta]).all()
+            or min(prefactor, coeff) <= 0. or (budget is not None and budget <= 0)):
+        return None
+    arrays = (rho, coords, weights)
+    for a in arrays:
+        if (a.dtype != np.float64 or not a.data.ptr or a.data.ptr % 8
+                or any(s <= 0 or s % 8 or s // 8 >= 2**31 for s in a.strides)
+                or sum((int(d) - 1) * (int(s) // 8) for d, s in zip(a.shape, a.strides)) >= 2**31):
+            return None
+    rs, ps, xs, ax, ws = (int(s) // 8 for a in arrays for s in a.strides)
+    if max(ps, xs, ws) * n >= 2**31:
+        return None
+    if get_avail_mem(exclude_memory_pool=True) <= 1500000000 + 192 * n:
+        return None
+
+    ptr, size, real = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_double
+    r, x, w = (ptr(a.data.ptr) for a in arrays)
+    q = ptr(cupy.cuda.get_current_stream().ptr)
+    try:
+        # One ordinal per point, one prefix per 128-point group, and a count.
+        index = cupy.empty(n + (n + 127) // 128 + 1, dtype=np.int32)
+        ix, slots = ptr(index.data.ptr), size(index.size)
+        active = ctypes.c_int()
+        rc = scan(n, r, ps, w, ws, real(NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD), ix, slots,
+                  ctypes.byref(active), q)
+        if rc == 1:
+            return None
+        if rc:
+            raise RuntimeError('SYCL VV10 index failed')
+        m = int(active.value)
+        # The existing filtered FP64 path holds at least 15 doubles and
+        # an integer index per live point. Retain that memory envelope.
+        if not 65536 <= m <= n or index.nbytes > 16 * m:
+            return None
+        buf = cupy.empty((13, m), dtype=np.float64)
+        data, words = ptr(buf.data.ptr), size(buf.size)
+        rc = gather(n, m, ix, slots, r, x, w, rs, ps, xs, ax, ws,
+                    real(prefactor), real(coeff), data, words, q)
+        if rc == 1:
+            return None
+        if rc:
+            raise RuntimeError('SYCL VV10 gather failed')
+        # Use the same memory cap as the regular path. Allocate outputs
+        # only after the pair workspace has been released.
+        limit = min(2 << 30, get_avail_mem(exclude_memory_pool=True) // 16,
+                    (2 << 30) if budget is None else budget)
+        scalar = getattr(libgdft, 'VXC_vv10_scalar', None)
+        if scalar_energy and scalar is not None:
+            # Reuse the same stripe count. Two fields per stripe leave room
+            # for all three output arrays even at the minimum active density.
+            row = m + 64 * ((m + 1023) // 1024)
+            stripe = min(128, int(limit) // (24 * row))
+            if stripe >= 16:
+                work = cupy.empty(2 * stripe * row, dtype=np.float64)
+                out = cupy.empty((3, n), dtype=np.float64)
+                rc = scalar(n, m, ix, slots, data, words, real(beta), ptr(work.data.ptr),
+                            size(work.nbytes), stripe, ptr(out.data.ptr), size(out.size), q)
+                if rc == 0:
+                    return out[0], out[1:]
+                if rc != 1:
+                    raise RuntimeError('SYCL VV10 scalar response failed')
+                del work, out
+        if not _vv10_pairs(buf[10], buf[11], buf[12], buf[:3].reshape(m, 3),
+                           buf[3], buf[4], buf[5], limit):
+            return None
+        out = cupy.empty((3, n), dtype=np.float64)
+        rc = scatter(n, m, ix, slots, data, words, real(beta), ptr(out.data.ptr), size(out.size), q)
+        if rc == 1:
+            return None
+        if rc:
+            raise RuntimeError('SYCL VV10 scatter failed')
+        return out[0], out[1:]
+    except cupy.cuda.memory.OutOfMemoryError:
+        return None
+
+
 def _vv10nlc(rho_drho, coords, weights, nlc_pars,
              vv10_emulation_mode=VV10EmulationMode.FULL_DOUBLE, *, symmetric=False, motion=None,
-             pair_budget=None):
+             pair_budget=None, scalar_energy=False):
+    """Return energy and the two pointwise potential components.
+
+    With scalar_energy enabled, integrate the first result against rho * weights.
+    The integrand can differ from the pointwise energy density. Grid response
+    and callers using local values retain the original energy density.
+    """
     assert isinstance(vv10_emulation_mode, VV10EmulationMode)
 
     kappa_prefactor = nlc_pars[0] * 1.5 * np.pi * (9 * np.pi)**(-1.0/6.0)
@@ -411,6 +501,12 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars,
     assert rho_drho.shape == (4, ngrids_full)
     assert coords.shape == (ngrids_full, 3)
     assert weights.shape == (ngrids_full,)
+
+    if symmetric and motion is None and vv10_emulation_mode == VV10EmulationMode.FULL_DOUBLE:
+        fixed = _vv10_fixed(rho_drho, coords, weights, kappa_prefactor, C_in_omega, beta,
+                            pair_budget, scalar_energy)
+        if fixed is not None:
+            return fixed
 
     rho_i = rho_drho[0]
 
@@ -3096,7 +3192,9 @@ def nr_nlc_vxc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     for nlc_pars, fac in nlc_coefs:
         e, v = _vv10nlc(rho, grids.coords, grids.weights, nlc_pars, vv10_emulation_mode,
                         symmetric=(getattr(ni, '_device_wb97mv', False) or
-                                   getattr(ni, '_spin_density', False)))
+                                   getattr(ni, '_spin_density', False)),
+                        scalar_energy=(getattr(ni, '_device_wb97mv', False)
+                                       and not getattr(ni, '_spin_density', False)))
         exc += e * fac
         vxc += v * fac
     t1 = log.timer_debug1('eval vv on grids', *t1)

@@ -132,6 +132,20 @@ def _spatial_pairs(mol, pairs, bounds, classes):
     return out, q
 
 
+def _coulomb_orders(offsets, loc, auxmol):
+    """Recover the orders of the surviving homogeneous pair batches."""
+    # A pair of order L has (L+1)(L+2)(L+3)/6 Hermite components.
+    sizes = np.array([1, 4, 10, 20, 35, 56, 84], dtype=np.int32)
+    first = offsets[:-1]
+    lengths = loc[first+1] - loc[first]
+    pair = np.searchsorted(sizes, lengths)
+    aux = auxmol._bas[:, ANG_OF]
+    if (np.any(pair == len(sizes)) or not np.array_equal(sizes[pair], lengths)
+            or np.any(aux < 0) or np.any(aux > 4)):
+        return None
+    return np.concatenate((pair, aux)).astype(np.int32)
+
+
 def _radial_offsets(auxmol, start):
     """Group complete runs of co-centered primitives within each angular class."""
     offsets = []
@@ -473,6 +487,16 @@ class Int3c2eOpt:
                     centers = cp.empty((npair, 4), dtype=np.float64)
                     fn_dm = prepared
                     prefix = (ctypes.c_int(npair), ctypes.c_void_p(centers.data.ptr))
+                    # Submit only the matching angular kernels for long
+                    # radial lists. The host array is read during launch.
+                    if self._radial:
+                        ordered = getattr(libvhf_md, 'sycl_contract_dm_ordered', None)
+                        if ordered is not None:
+                            orders = _coulomb_orders(shl_pair_offsets_h, pair_loc_h, auxmol)
+                            if orders is not None:
+                                fn_dm = ordered
+                                prefix = (ctypes.c_void_p(orders.ctypes.data),
+                                          ctypes.c_int(orders.size), *prefix)
             for i_dm in range(n_dm):
                 _dm_to_Rt(mol, dm[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz)
                 err = fn_dm(*prefix,

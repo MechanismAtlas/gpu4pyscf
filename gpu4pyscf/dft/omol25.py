@@ -876,7 +876,9 @@ def evaluate_omol25(
             capture = st['fine'] and st['last_gradient'] < capture_threshold
             # The fixed-grid semilocal force can reuse this SCF integration.
             # Discard it on every subsequent density, including a failed check.
-            if not grid_response and not warm:
+            # A changed MM field also gets a fresh gradient on its own
+            # fine grid. Reuse requires identical occupied coefficients.
+            if not grid_response and (not warm or large):
                 mf._numint._capture_xc_gradient = grids_fine if capture and hermi == 1 else None
                 vars(mf._numint).pop('_occupied_gradient', None)
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
