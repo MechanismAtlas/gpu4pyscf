@@ -2,10 +2,82 @@
 
 **Keep the proposed labels separate from OMol25.** The six-system
 tests check the accelerated solver against the specified FP64
-calculation. Of 1,388 distinct geometries, only two FP64 controls
-met both absolute limits against the stored labels. On 1,195 inputs,
-the two references are too far apart for any result to meet both
-sets of tolerances. A faster solver cannot remove that discrepancy.
+calculation. Only four of 2,156 independent FP64 controls met both
+absolute limits against the stored labels. On 1,910 inputs the two
+references are too far apart for any result to meet both sets of
+tolerances. These deliberately varied panels do not estimate the
+fraction of the full dataset that would pass.
+
+## Fixed-grid check on 768 new singlets
+
+We selected 768 more training geometries before reading their labels. They
+include 621 neutral molecules, 77 cations and 70 anions. The four memory
+classes each contain 192 molecules. All 768 have different combinations
+of elemental composition, charge and multiplicity. None of those combinations
+or IDs appears in the earlier nine panels. We also excluded repeated sets of
+nuclear positions. This sample tests the absolute limits. It adds no pairs
+to the relative-energy comparison.
+
+The restricted FP64 controls converged on all 768 with the original
+functional, basis, auxiliary basis and fixed grids. We used the ASE 2014
+units for the stored labels. Individual columns count structures, including
+those that failed the other check. A conflict means the two permitted
+intervals do not overlap for the energy or for at least one force component.
+
+| FP64 vs published | Compared | Energy passes | Force passes | Both pass | Energy conflicts | Force conflicts | Either conflict |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Earlier nine panels | 1,388 | 5 | 699 | 2 | 1,183 | 137 | 1,195 |
+| Additional singlets | 768 | 5 | 361 | 2 | 712 | 29 | 715 |
+| **Total** | **2,156** | **10** | **1,060** | **4** | **1,895** | **166** | **1,910** |
+
+On the new panel, the median absolute energy discrepancy was 0.4133 meV/atom.
+The median largest force discrepancy was 5.109 meV/Å. The median magnitude
+of the net force was 4.173 meV/Å for the fixed-grid controls and
+0.000115 meV/Å in the published data.
+
+The first accelerated pass failed one force check against FP64. A second
+solver version and a different packing schedule reproduced the miss.
+For this 28-atom structure, the restricted density had changed substantially
+since the VV10 potential was built. Tightening the SCF stopping thresholds
+alone exhausted the 40-cycle budget. Recomputing the VV10 potential near
+convergence reduced the error from 17.98 to 1.37 meV/Å in a diagnostic run.
+
+A subsequent run checked motion of the occupied subspace and refreshed
+VV10 when needed. It passed 768/768 against FP64, with maximum errors of
+0.009473 meV/atom and 2.424 meV/Å. Only two accelerated results met both
+limits against the published labels. This panel is now development evidence
+because its failure informed the refresh check. All counts include the
+original difficult geometry. No published energy or force enters the solver.
+
+The SHA-256 of the ordered geometry-only JSONL is
+`4b134f16f2e08bc0dd93ecf088f099129b6ec1a2ad9e584cc6f8227cf6e43cd1`.
+Aurora logs share the prefix
+`022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm`. The eight FP64 batches
+are `0a_HoldRef` through `0h_HoldRef`. The original runs are `1_HoldAuto`
+and `1z0_Seal409`. The replay is `1zbbcz0_HoldDrift460`. Compare the
+geometry fingerprints before joining shuffled predictions by ID.
+
+### Two open-shell starting protocols
+
+The earlier nine panels include 107 higher-multiplicity geometries with
+at least one partner of the same composition, charge and multiplicity.
+We repeated all 107 independent unrestricted FP64 solves from two initial
+densities. Both protocols used the same level 3 and level 1 grids, a
+1e-10 integral cutoff, 1e-9 energy and 1e-6 orbital-gradient tolerances
+and a budget of 165 cycles. MINAO used eight DIIS vectors and no level
+shift. The atomic guess used 18 vectors and a 0.2 Hartree shift.
+
+MINAO converged on 103 geometries and the atomic protocol on 97.
+Both converged on 94, but for eight of those the two results differed
+by at least 0.15 meV/atom **and** 5 meV/Å. Neither converged on one
+geometry. Selecting the lower converged energy produced 83 usable
+pairs out of the original 84. All 21 earlier relative-energy misses
+at 0.5 meV/atom remained, and six additional pairs missed. We rejected
+this rule. The controls and counts in the nine-panel comparison below
+are unchanged.
+
+The two 107-record runs are `0fz00_UKS363` and `0fz10_UKS363` under
+the same log prefix. The attempts include all failures.
 
 ## Expanded comparison with published labels
 
