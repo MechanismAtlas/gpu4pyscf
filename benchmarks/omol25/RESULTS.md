@@ -10,7 +10,7 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [twenty-second PVC checkpoint](#twenty-second-pvc-checkpoint) for the latest
+See the [twenty-third PVC checkpoint](#twenty-third-pvc-checkpoint) for the latest
 throughput, verification and timing breakdown.
 
 ## Starting point
@@ -3877,3 +3877,254 @@ An earlier VV10 trial raised TypeError during a simulated allocation
 failure. The backend already exposed a tuple of exception classes. Pine600
 uses that tuple directly. The corrected version passed the allocation
 tests before integration. The results above use the corrected code.
+
+## Twenty-third PVC checkpoint
+
+Cliff621 ran on two separate one-node allocations. Both used the same
+74 source files, 14 compiled libraries and Libxc. Each cold run launched
+new workers. The sustained test starts one process per tile and runs four
+independent enzyme evaluations in each. The baseline has no equivalent
+48-frame measurement. The reference is the project's FP64 calculation.
+The [published-label audit](COMPATIBILITY.md) remains a separate check.
+
+| 136-atom QM/MM | Starting build | Pine600 | Cliff621, first node | Cliff621, repeat |
+|---|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 24.81 | 24.44 | 24.29 |
+| Twelve cold workers, wall, s | 198.22 | 36.30 | 33.94 | 34.00 |
+| Twelve cold workers, mean evaluation, s | 173.91 | 27.43 | 26.62 | 26.91 |
+| Cold wall rate per node-hour | 217.9 | 1,190.2 | 1,272.8 | 1,270.7 |
+| Mean evaluation rate per node-hour | 248.4 | 1,575.1 | 1,622.9 | 1,605.3 |
+| Sustained wall for 48 frames, s | — | 102.05 | 100.19 | 101.49 |
+| Sustained rate per node-hour | — | 1,693.3 | 1,724.7 | 1,702.6 |
+| Cold workers × SCF cycles | 13–19 cycles | 11 × 11, 1 × 12 | 12 × 11 | 12 × 11 |
+| Sustained frames × SCF cycles | — | 48 × 11 | 48 × 11 | 48 × 11 |
+
+On the repeat, single-tile SCF took 19.61 s, the QM gradient
+3.89 s and the MM gradient 0.05 s. Wall time for that
+process was 25.54 s. The cold 12-worker wall includes the original
+staggered launches. Mean evaluation time across the sustained run was
+25.12 s. The repeat was 6.56× faster than the
+starting build on one tile and 5.83× faster by cold full-node wall.
+
+On the second allocation, a profiled comparison switched the two
+builds between tiles and reversed the order on the next run. All 24
+evaluations passed. Cliff621 finished sooner on
+12/12 tiles, with median paired savings of
+0.760 s overall. Mean savings in the two orders were
+0.826 and 0.659 s.
+SCF saved a median 0.939 s. Computing the QM gradient
+took 0.177 s longer. Cycle counts matched on
+12/12 tiles.
+The sustained rates differed by 1.3%
+between nodes. Small rate differences need further repeats.
+
+The fixed-geometry test passed 72/72. On the 60 changed fields, SCF and
+gradients averaged 15.647 s, with a range of 10.709 to 22.366 s.
+Including setup, the incremental mean was 15.689 s.
+
+### Changes in Cliff621
+
+* The first semilocal potential uses the FP64 atomic guess directly
+  when the grid and workspace permit it. Grid construction can run
+  while the independent overlap eigensolve is pending. Failure paths
+  still join the solve and preserve the eigenpair checks.
+* Shell screening checks radial bounds for each block. Ambiguous cases
+  use the original pointwise test at the same threshold. On four sizes
+  the old and new routines agreed on every entry in 144 real and 84
+  synthetic masks, including exact cutoff ties.
+* Selected small density fits use the existing contracted Cartesian
+  integrals. The FP64 case can assemble the spherical rows and apply
+  the inverse factor once. This reduced the raw buffer from 75,682 to
+  17,145 rows on the 21-atom fixture.
+* The large exchange fit can retain a matched rotation of both
+  occupied indices for the force calculation. Incompatible consumers
+  rebuild in their requested basis.
+* Compact exchange batches combine adjacent stores and add the previous
+  occupied projection during the contraction. Across 24 live 42- and
+  63-atom solves, all 224,815,398,912 packed entries and 22,575,062,016
+  updated values matched the original calculations bit for bit.
+
+### Packed throughput on the twenty-third build
+
+Each rate uses all 12 tiles. Each worker completed one checked warmup
+before its timed frames. The wall and speedup columns use the repeat.
+
+| Atoms | Workers per tile | Timed / all | Wall, s | Per tile-hour | First node-hour | Repeat node-hour | Speedup from start |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 17.672 | 6,111.5 | 73,293 | 73,338 | 6.79× |
+| 42 | 4 | 192 / 240 | 30.236 | 1,905.0 | 22,828 | 22,860 | 4.75× |
+| 63 | 2 | 96 / 120 | 42.522 | 677.3 | 8,276 | 8,128 | 4.05× |
+| 63 | 3 | 144 / 180 | 68.262 | 632.9 | — | 7,594 | 3.79× |
+
+All 792 packed calculations on the first allocation and all 972 on the
+second passed, including warmups. Neither logged a device memory failure.
+On the second allocation the largest differences from FP64 were
+0.001867 meV/atom and 2.5409 meV/Å.
+
+The following estimates include startup, warmup and shutdown on the
+second node. Timestamps have one-second resolution. Only timed frames
+contribute to useful throughput.
+
+| Atoms | Workers per tile | Timed frames | Driver wall, s | Useful frames per node-hour |
+|---|---:|---:|---:|---:|
+| 21 | 6 | 360 | 34 | 38,118 |
+| 42 | 4 | 192 | 48 | 14,400 |
+| 63 | 2 | 96 | 61 | 5,666 |
+| 63 | 3 | 144 | 95 | 5,457 |
+
+### Numerical checks for the twenty-third build
+
+The certification scripts passed 10/10 and 12/12. The core SYCL suite
+passed 69 tests and 2 subtests. The additional suite passed 169 tests
+and 73 subtests.
+The table lists maximum absolute differences from FP64.
+
+| System or run | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1635 | — |
+| Iodomethane | 0.057115 | 0.8175 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2313 | — |
+| Zinc complex | 0.017076 | 0.3657 | — |
+| Iron quintet | 0.001793 | 0.0678 | — |
+| Enzyme, one cold evaluation | 0.007993 | 0.9998 | — |
+| Enzyme, twelve cold workers | 0.008620 | 1.0951 | — |
+| Enzyme, sustained | 0.008679 | 1.1733 | 0.1871 |
+| Enzyme, 24 displaced geometries | 0.012338 | 2.4051 | 0.3986 |
+| Native and changed charges | 0.006198 | 3.5155 | 0.4432 |
+| Small systems, 60 evaluations | 0.057115 | 0.8626 | — |
+
+The independent CPU comparison used 20 geometries from the five small
+systems and included auxiliary-basis response.
+
+| Aurora result vs CPU | Passed | Max energy, meV/atom | Max force, meV/Å |
+|---|---:|---:|---:|
+| FP64 | 20/20 | 0.000458 | 0.01061 |
+| Automatic | 20/20 | 0.001772 | 0.42250 |
+| i16 | 20/20 | 0.056665 | 0.85513 |
+| f32 | 20/20 | 0.001984 | 0.84450 |
+
+### Component times for the twenty-third build
+
+Each cell compares mean exclusive seconds from the original build
+and Cliff621, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 63 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.208 | 0.823 → 0.388 | 1.662 → 1.014 | 40.020 → 6.718 |
+| Coulomb builds and solves | 0.560 → 0.226 | 0.943 → 0.735 | 2.631 → 1.201 | 23.321 → 3.079 |
+| Density-fitting construction | 0.799 → 0.466 | 0.975 → 0.851 | 1.489 → 0.863 | 18.822 → 4.407 |
+| Integral setup | 1.131 → 0.100 | 1.157 → 0.120 | 1.252 → 0.143 | 8.013 → 0.511 |
+| Semilocal potential and grid setup | 2.532 → 0.344 | 2.391 → 0.607 | 5.038 → 1.699 | 17.793 → 4.156 |
+| VV10 potential and gradient | 0.216 → 0.082 | 0.579 → 0.229 | 0.919 → 0.645 | 5.157 → 2.354 |
+| Overlap and orbital solves | 0.718 → 0.188 | 1.166 → 0.299 | 1.930 → 0.482 | 14.915 → 1.043 |
+| SCF updates and initial density | 0.285 → 0.374 | 0.307 → 0.375 | 0.439 → 1.428 | 1.013 → 1.243 |
+| Core Hamiltonian and embedding | 0.177 → 0.044 | 0.172 → 0.050 | 0.236 → 0.075 | 1.759 → 0.254 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.002 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.057 | 0.147 → 0.017 | 0.513 → 0.040 | 8.429 → 0.613 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.013 | 1.057 → 0.016 | 13.723 → 0.087 |
+| Other Coulomb and exchange forces | 0.473 → 0.187 | 0.630 → 0.291 | 0.985 → 0.456 | 9.859 → 2.253 |
+| Other gradient and evaluation | 0.385 → 0.422 | 0.465 → 0.510 | 0.390 → 0.437 | 0.590 → 0.529 |
+| Total | 8.619 → 2.707 | 10.752 → 4.485 | 19.454 → 8.501 | 167.818 → 27.249 |
+| Mean cycles | 10.500 → 10.000 | 8.000 → 11.000 | 12.500 → 13.500 | 14.500 → 11.000 |
+
+### Training panel results for the twenty-third build
+
+All 446 distinct geometries passed against independent FP64 controls.
+Only 2 met both limits against their published labels. The inputs
+contained geometry, charge and spin only. These are the three
+additional training panels in the [label audit](COMPATIBILITY.md).
+
+| Panel | FP64 passes | Max energy, meV/atom | Max force, meV/Å | Evaluation wall, s | End to end, s |
+|---|---:|---:|---:|---:|---:|
+| First neutral | 144/144 | 0.001571 | 1.6952 | 38.439 | 40.686 |
+| Second neutral | 192/192 | 0.001812 | 1.7617 | 52.983 | 55.252 |
+| Charged | 110/110 | 0.004052 | 3.0113 | 33.152 | 35.460 |
+
+### Mixed throughput on the twenty-third build
+
+Each job used all 12 tiles. The scheduler assigned up to six workers
+per tile according to memory demand. Each worker evaluated independent
+inputs. The first row repeats the three training panels above as one
+batch. The other rows use the disjoint sets described in the
+[label audit](COMPATIBILITY.md). These runs check the current code on
+known inputs. The first 768-frame set informed solver development.
+
+The wall clock starts before the program copies the inputs and verifies
+their checksums. It ends after worker shutdown and process exit. It
+excludes queue time, package staging and compilation. All rows passed
+identity, checkpoint, occupancy, finite-output and FP64 checks.
+Energy and force columns show the largest absolute differences.
+
+| Inputs | FP64 passes | meV/atom | meV/Å | Evaluation, s | Pool, s | Full wall, s | Frames per node-hour |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed training | 446/446 | 0.004052 | 3.0032 | 98.40 | 101.11 | 101.35 | 15,843 |
+| First 768 | 768/768 | 0.009473 | 2.4238 | 193.20 | 195.80 | 195.99 | 14,107 |
+| Second 768 | 768/768 | 0.004447 | 4.2100 | 197.69 | 200.32 | 200.49 | 13,790 |
+| Neutral pairs | 384/384 | 0.001949 | 1.6928 | 64.35 | 67.25 | 67.41 | 20,508 |
+
+The neutral set comprises 192 same-composition pairs. Their relative
+energy ordering agreed with FP64 in 192/192 cases. The mean absolute
+gap error was 0.003593 meV per pair and the maximum was
+0.028946 meV. The smallest absolute reference gap was
+1.18342 meV. On the 64 pairs with matching inferred bonding
+graphs the mean and maximum were 0.001715 and
+0.011303 meV. The other pairs can include different
+connectivities. These figures do not establish interchangeability with
+published OMol25 labels.
+
+### Validation record for the twenty-third build
+
+Both allocations used log prefix `022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1zji`.
+
+| PBS job | Suffix family | Measurement |
+|---|---|---|
+| 9264314 | `6089a`, `6089b`, `6089c`, `6089h` | Tests and parity, cold evaluations and sustained |
+| 9264314 | `6089zd`, `6089ze`, `6089zf` | Packed systems |
+| 9264314 | `6089d00`, `6089d10` | Exchange updates and joined fit |
+| 9265436 | `610a`, `610b`, `610c`, `610h` | Repeated tests and parity, cold evaluations and sustained |
+| 9265436 | `610d`, `610e`, `610f`, `610ga` | Repeated packed systems and three-worker trial |
+| 9265436 | `610g`, `610i` | Changed MM fields and repeated small systems |
+| 9265436 | `610j`, `610k`, `610l` | Enzyme and gas profiles, CPU comparisons |
+| 9265436 | `610m0`, `610m1` | Displaced enzyme geometries |
+| 9265436 | `610zz0`, `610zz1` | Paired comparison with Pine600 |
+| 9265436 | `6110` to `6112` | Three training panels |
+| 9265436 | `6120` to `6123` | Mixed batches with checkpoint verification |
+
+The clean build took 724 s. Its source archive SHA-256 was
+`810cbf43094d45e469a9465b160a53e18b20d0128dfb8aa9a59c856aa90cc2c4`.
+The 74 source and test files matched the checkout. The sorted manifest
+SHA-256 was
+`40ab07ab0ef5a6244f8b03b85f6b17494f99f66f4a430f3a35107b0e2884db28`.
+Both nodes verified the same 14 libraries and Libxc dependency. The
+four mixed runs shared engine identifier
+`b7aaf7b484a2b1139652dd7b307fc464ba811926b8b1215be6b535e1aab5bb17`.
+
+A failure injection exposed an invalid nested tuple of allocation
+exceptions in the first-potential path in Dune616. Cliff621 handles the
+backend's exception tuple directly and tests the fallback before kernel
+submission. Unrelated exceptions propagate.
+
+### Separate 63-atom diagnostic
+
+An experimental direct spherical fill on Glen620 stalled during a
+two-worker crossover on tile 6 of job 9264314 (`6081zz630`). The last
+trace came from the control arm while the Python caller was waiting
+after a Coulomb density contraction. The workers completed 138 of 144
+evaluations. No memory exhaustion was reported. We excluded this
+incomplete experiment from the rates.
+
+On job 9265436 the first tracing script (`613a0`) rejected an extra
+density transform used by the gradient. After correcting that trace
+check, the repeat (`613cz0`) completed all 144 evaluations. All 2,174
+Coulomb density calls returned, including 1,086 with an added queue
+wait on half the tiles. The largest force error was 2.230 meV/Å
+rounded up. The stall remains unexplained. Cliff621 uses the Cartesian
+fill for this system. Its packed measurements above include only
+completed runs.

@@ -233,13 +233,14 @@ static void multiply(sycl::queue &q, const F *ah, const F *al, const F *bh, cons
 // 32-column input tile. It supplies the odd slot of an aligned pair.
 // An unpaired destination only writes its own half, including when
 // the two contributing input columns fall in different workgroups.
-extern "C" int spk_decode_adjacent(const int16_t *q, const float *scales, const int *loc,
+template <bool direct, typename T>
+static int unpack_adjacent(const T *q, const float *scales, const int *loc,
                                     uint16_t *bh, uint16_t *bl, int np, int dl, int valid,
                                     int pitch, int shift, float scale, const int *rows,
                                     int slots, cudaStream_t stream) {
-    if (!q || !scales || !loc || !bh || !bl || np < 1 || np > 16000000 ||
+    if (!q || (!direct && !scales) || !loc || !bh || !bl || np < 1 || np > 16000000 ||
         dl != 64 || valid < 1 || valid > dl || shift < 0 || shift > 16 ||
-        pitch < ((np + (1 << shift) - 1) >> shift) || slots <= 0 ||
+        (!direct && pitch < ((np + (1 << shift) - 1) >> shift)) || slots <= 0 ||
         slots > (1 << 24) || slots % 16 || ((uintptr_t(bh) | uintptr_t(bl)) & 3))
         return 1;
     try {
@@ -259,7 +260,9 @@ extern "C" int spk_decode_adjacent(const int16_t *q, const float *scales, const 
                         float v = 0.f;
                         if (p < np && l < valid) {
                             size_t row = rows ? rows[l] : l;
-                            v = float(q[row * np + p]) * scales[row * pitch + (p >> shift)];
+                            v = float(q[row * np + p]);
+                            if constexpr (!direct)
+                                v *= scales[row * pitch + (p >> shift)];
                         }
                         uint16_t hi, lo;
                         _split_f32_to_fp16_pair_scaled(v, scale, hi, lo);
@@ -298,6 +301,21 @@ extern "C" int spk_decode_adjacent(const int16_t *q, const float *scales, const 
         return 2;
     }
     return 0;
+}
+
+extern "C" int spk_decode_adjacent(const int16_t *q, const float *scales, const int *loc,
+                                    uint16_t *bh, uint16_t *bl, int np, int dl, int valid,
+                                    int pitch, int shift, float scale, const int *rows,
+                                    int slots, cudaStream_t stream) {
+    return unpack_adjacent<false>(q, scales, loc, bh, bl, np, dl, valid, pitch, shift, scale,
+                                  rows, slots, stream);
+}
+
+extern "C" int spk_pack_adjacent(const float *q, const int *loc, uint16_t *bh, uint16_t *bl,
+                                 int np, int dl, int valid, float scale, const int *rows,
+                                 int slots, cudaStream_t stream) {
+    return unpack_adjacent<true>(q, nullptr, loc, bh, bl, np, dl, valid, 0, 0, scale, rows,
+                                 slots, stream);
 }
 
 extern "C" int spk_decode_selected(const int16_t *q, const float *scale, const int *loc,

@@ -65,7 +65,7 @@ def _gen_metric_solver(int2c, decompose_j2c='CD', lindep=df.LINEAR_DEP_THR):
         return x.reshape(b.shape)
     return j2c_solver
 
-def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
+def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None, *, rotations=None):
     '''Compute b_mo_full[R, i, j] = (B_R . C_r . C_l) directly from the SCF-cached
     cderi tensor across all devices in FP32 (when cderi is float32/int16) or FP64.'''
     log = logger.new_logger(dfobj.mol, verbose)
@@ -92,11 +92,20 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None):
     saved = getattr(dfobj, '_occupied_fit', None)
     if saved is not None:
         dfobj._occupied_fit = None
-        fit, factor = saved
-        if ((not precise or fit.dtype == np.float64) and n_devs == 1 and dm_l is dm_r and
+        fit, factor = saved[:2]
+        # A consumer must explicitly support the matched orbital rotation.
+        # Other callers rebuild in the requested basis.
+        compatible = (len(saved) == 2 or
+                      (len(saved) == 3 and rotations is not None and
+                       saved[2].shape == (dm_l.shape[1],) * 2 and
+                       saved[2].dtype == dm_l.dtype == np.float64))
+        if (compatible and (not precise or fit.dtype == np.float64) and
+                n_devs == 1 and dm_l is dm_r and
                 not hasattr(dm, 'symmetrize') and factor.shape == dm_l.shape and
                 bool(cp.all(factor == dm_l)) and
                 get_avail_mem(exclude_memory_pool=True) > 2*fit.nbytes + 1e9):
+            if len(saved) == 3:
+                rotations.append(saved[2])
             b_mo_full = fit if fit.dtype == np.float64 else fit.astype(np.float64)
             b = b_mo_full.ravel()
             dfobj._last_grad_ek = -0.25 * float(b.dot(b))
@@ -511,7 +520,12 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     )
     exchange_gram = None
     if can_reuse_cderi:
-        b_mo_full = _b_mo_from_cderi(dfobj_cache, dm, hermi, verbose=log)
+        rotations = [] if dm_factor_l is dm_factor_r and dm_factor_l.dtype == np.float64 else None
+        b_mo_full = _b_mo_from_cderi(dfobj_cache, dm, hermi, verbose=log, rotations=rotations)
+        if rotations:
+            # The Cartesian transform acts on AO rows and commutes with
+            # this orthogonal rotation on both occupied indices.
+            dm_factor_l = dm_factor_r = cp.ascontiguousarray(dm_factor_l @ rotations[0])
         # A fixed-geometry batch can keep the integral tensor for the next
         # environment. Always leave room for dm_oo and the gradient buffers.
         if multi_gpu.num_devices == 1 or get_avail_mem(exclude_memory_pool=True) < 28e9:

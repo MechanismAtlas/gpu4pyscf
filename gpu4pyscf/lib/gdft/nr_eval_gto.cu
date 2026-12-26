@@ -443,13 +443,101 @@ extern "C" int GDFTnlc_weights(double *wv, double *work, const double *phi, cons
 
 #include "rks_panels.cuh"
 
+#ifdef GPU4PYSCF_PVC_RKS
+// A block may be classified from its two sampled radius extrema. Both
+// extrema are actual grid points, so a sufficiently large value at either
+// is an activation witness. No points are discarded from an active shell.
+namespace shell_screen {
+constexpr int unresolved = 2;
+
+static inline int classify(double lo, double hi, double cutoff,
+                           const int *shell, const double *env)
+{
+    const int l = shell[ANG_OF], n = shell[NPRIM_OF];
+    if (!(lo > 0 && lo <= hi && hi <= 1e12) || l < 0 || l > 6 || n < 1 || n > 64)
+        return unresolved;
+    const double *a = env + shell[PTR_EXP], *c = env + shell[PTR_COEFF];
+    double amin = 1e30;
+    double near_sum = 1e-300, far_sum = 1e-300, near_abs = 0, far_abs = 0;
+    for (int p = 0; p < n; ++p) {
+        if (!(a[p] >= 1e-12 && a[p] <= 1e12 && fabs(c[p]) <= 1e16))
+            return unresolved;
+        amin = a[p] < amin ? a[p] : amin;
+        double u = c[p] * exp(-a[p] * lo), v = c[p] * exp(-a[p] * hi);
+        near_sum += u;
+        far_sum += v;
+        near_abs += fabs(u);
+        far_abs += fabs(v);
+    }
+    // Keep cancellation, threshold ties and small margins on the original
+    // pointwise path. The guard is in log amplitude, not the shell cutoff.
+    constexpr double guard = 1e-5;
+    const double left = .5 * l * log(lo), right = .5 * l * log(hi);
+    if ((fabs(near_sum) > 1e-4 * near_abs && log(fabs(near_sum)) + left > cutoff + guard)
+        || (fabs(far_sum) > 1e-4 * far_abs && log(fabs(far_sum)) + right > cutoff + guard))
+        return 1;
+    // Bound the sum of absolute terms. For t >= l/(2*a) each Gaussian
+    // times t^(l/2) is nonincreasing. Otherwise use separate maxima of the
+    // exponential and power. Even after multiplication by hi^3 <= 1e36,
+    // the 1e-300 offset and possible underflow tails are negligible at
+    // cutoff >= -80. The extra 1e-225 covers both in the radial bound.
+    const bool decreasing = amin * lo >= .5 * l + 1e-8;
+    double upper = log(near_abs + 1e-225) + (decreasing ? left : right);
+    return upper < cutoff - guard ? 0 : unresolved;
+}
+
+// Each (block, atom) owns exactly the shells centered on this atom.
+// The existing mask stores the three states until the pointwise pass.
+// Enqueue only on an in-order queue. No scratch or host round trip.
+static bool prepare(sycl::queue &queue, int8_t *mask, double cutoff,
+                    const double *coords, int ngrids, int block_size,
+                    const int *atm, int natm, const int *bas, int nbas, const double *env)
+{
+    if (ngrids < 1 || ngrids > (1 << 23) || block_size < 512 || block_size > 65536
+        || natm < 1 || natm > 512 || nbas < 1 || nbas > 8192
+        || !(cutoff >= -80 && cutoff <= 0) || !queue.is_in_order())
+        return false;
+    constexpr int lanes = 128;
+    const size_t blocks = (size_t(ngrids) + block_size - 1) / block_size;
+    if (blocks * natm * nbas > (size_t(1) << 30)) return false;
+    sycl::nd_range<1> range{sycl::range<1>(blocks * natm * lanes), sycl::range<1>(lanes)};
+    queue.parallel_for(range, [=](sycl::nd_item<1> item) {
+        const int block = item.get_group_linear_id() / natm;
+        const int atom = item.get_group_linear_id() % natm;
+        const int lane = item.get_local_linear_id();
+        const int stop = sycl::min((block + 1) * block_size, ngrids);
+        const double *r = env + atm[atom * ATM_SLOTS + PTR_COORD];
+        double lo = 1e300, hi = 0;
+        for (int j = block * block_size + lane; j < stop; j += lanes) {
+            double x = coords[j] - r[0];
+            double y = coords[ngrids + j] - r[1];
+            double z = coords[2 * ngrids + j] - r[2];
+            double rr = x * x + y * y + z * z + 1e-300;
+            if (!(rr > 0 && rr <= 1e12)) rr = 1e300;
+            lo = rr < lo ? rr : lo;
+            hi = rr > hi ? rr : hi;
+        }
+        lo = sycl::reduce_over_group(item.get_group(), lo, sycl::minimum<double>());
+        hi = sycl::reduce_over_group(item.get_group(), hi, sycl::maximum<double>());
+        for (int ish = lane; ish < nbas; ish += lanes) {
+            const int *shell = bas + ish * BAS_SLOTS;
+            if (shell[ATOM_OF] == atom)
+                mask[block * nbas + ish] = classify(lo, hi, cutoff, shell, env);
+        }
+    });
+    return true;
+}
+} // namespace shell_screen
+#endif
+
 // Use one work-group per (grid block, shell). A thread per shell leaves
 // small grids with only a handful of groups, each scanning many thousands
 // of points. Here adjacent lanes read adjacent coordinates. A group can
 // stop as soon as any point passes the original double-precision predicate.
 static void screen_shells(sycl::queue &queue, int8_t *mask, double log_cutoff,
                           const double *coords, int ngrids, int block_size,
-                          const int *atm, const int *bas, int nbas, const double *env)
+                          const int *atm, const int *bas, int nbas, const double *env,
+                          bool bounded = false)
 {
     constexpr int lanes = 128, points = 4;
     size_t nblocks = (size_t(ngrids) + block_size - 1) / block_size;
@@ -458,6 +546,15 @@ static void screen_shells(sycl::queue &queue, int8_t *mask, double log_cutoff,
     queue.parallel_for(range, [=](sycl::nd_item<1> item) {
         size_t segment = item.get_group_linear_id();
         int lane = item.get_local_linear_id();
+#ifdef GPU4PYSCF_PVC_RKS
+        if (bounded) {
+            // Keep the reference and all uncertain decisions in this same
+            // compiled kernel, including equality at the log threshold.
+            int state = lane == 0 ? mask[segment] : 0;
+            if (sycl::group_broadcast(item.get_group(), state) != shell_screen::unresolved)
+                return;
+        }
+#endif
         int start = int(segment / nbas) * block_size;
         int stop = sycl::min(start + block_size, ngrids);
         const int *shell = bas + (segment % nbas) * BAS_SLOTS;
@@ -2442,6 +2539,25 @@ int GDFTeval_gto(double *ao, int deriv, int cart,
     //FREE(d_grids);
     return 0;
 }
+
+#if defined(USE_SYCL) && defined(GPU4PYSCF_PVC_RKS)
+int GDFTscreen_index_bounded(int8_t *mask, double log_cutoff,
+                             double *coords, int ngrids, int block_size,
+                             int *atm, int natm, int *bas, int nbas, double *env,
+                             cudaStream_t stream)
+{
+    try {
+        bool bounded = shell_screen::prepare(stream, mask, log_cutoff, coords, ngrids,
+                                             block_size, atm, natm, bas, nbas, env);
+        screen_shells(stream, mask, log_cutoff, coords, ngrids, block_size,
+                      atm, bas, nbas, env, bounded);
+    } catch (const sycl::exception &e) {
+        fprintf(stderr, "SYCL error in GDFTscreen_index_bounded: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
+#endif
 
 int GDFTscreen_index(int8_t *non0shl_mask, double log_cutoff,
                  double *grids, int ngrids, int block_size,

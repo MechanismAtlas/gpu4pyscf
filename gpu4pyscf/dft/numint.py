@@ -777,7 +777,8 @@ def _mgga_occupied_weights(orbitals, wv, out):
 
 
 def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
-                 coeff_work, orbital_work, xc_work, action, matrix, gradient=None):
+                 coeff_work, orbital_work, xc_work, action, matrix, gradient=None,
+                 atomic_work=None):
     """Submit the fixed-grid FP64 density and restricted potential as one loop.
 
     The working arrays belong to this integration. The AO values and projections
@@ -814,9 +815,19 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
             and n == mol.nao and energy.size == size):
         return False
     # Panel and work pointer layouts match those in gdft/rks_panels.cuh.
-    if len(matrix) != 5:
+    if atomic_work is not None:
+        atomic = getattr(libgdft, 'GDFT_rks_atomic', None)
+        if (atomic is None or action is not None or gradient is not None or matrix is not None
+                or not 0 < nocc <= n <= 4096 or block_size > 4096
+                or atomic_work.dtype != np.float64 or not atomic_work.flags.c_contiguous
+                or not xc_work.flags.c_contiguous or xc_work.size < 10 * block_size
+                or len(mol._bas) * 7 > 5 * block_size or grids.coords.ndim != 2
+                or not (grids.coords.flags.c_contiguous or grids.coords.flags.f_contiguous)
+                or min(x.size for x in (coeff_work, orbital_work, atomic_work)) == 0):
+            return False
+    elif len(matrix) != 5:
         return False
-    if action is None:
+    elif action is None:
         limit = n * block_size
         if any(x is None or not x.flags.c_contiguous or x.size < required or x.dtype != dt
                for x, required, dt in zip(matrix, (4 * limit, 4 * limit, 4 * limit, limit, n * n),
@@ -861,6 +872,35 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
             return False
     if ao_size >= 2**31 or 4 * nocc * block_size >= 2**31:
         return False
+    if atomic_work is not None:
+        # Same AO extent as the ordinary block loop or smaller. The shell
+        # table occupies the unused second half of the XC workspace.
+        width = (int(desc['width'].max()) + 31) // 32 * 32
+        if (atomic_work.size < width * width or orbital_work.size < 32 * width
+                or coeff_work.size < 97 * nocc
+                or (orbital_work.data.ptr | atomic_work.data.ptr) % 64):
+            return False
+        try:
+            ao = cupy.empty(ao_size, dtype=np.float64)
+        except cupy.cuda.memory.OutOfMemoryError:
+            return False
+        w = xc_work.reshape(-1)
+        arrays = (grids.coords, grids.weights, coeff, potential, density, energy,
+                  ao, coeff_work, orbital_work, w[:5 * block_size], w[5 * block_size:],
+                  atomic_work)
+        pointers = np.array([a.data.ptr for a in arrays], dtype=np.uintp)
+        sizes = np.array([a.size for a in arrays], dtype=np.uintp)
+        ptr = ctypes.c_void_p
+        stride, axis = (int(s) // 8 for s in grids.coords.strides)
+        rc = atomic(ptr(cupy.cuda.get_current_stream().ptr), ctypes.byref(opt.envs_cache),
+                    ptr(mol._bas.ctypes.data), ptr(opt.l_ctr_offsets.ctypes.data),
+                    runs, n, nocc, len(rows), ptr(desc.ctypes.data), ptr(pointers.ctypes.data),
+                    stride, axis, ptr(sizes.ctypes.data), ctypes.c_size_t(len(sizes)))
+        if rc == 1:
+            return False
+        if rc:
+            raise RuntimeError('SYCL initial RKS integration failed')
+        return True
     ao = cupy.empty(ao_size, dtype=np.float64)
     # The PVC density kernel uses registers instead of rho. Fit a fresh
     # sorted shell table into that budget. Keep the old entry points and
@@ -1067,6 +1107,14 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
                 opt, grids, block_size, mo_coeff, vx if action else vmat, density,
                 energy, mo_buf, buf, xc_work, weight_buf if action else None, matrix,
                 (grad_work, projected, grad_ao) if gradient else None)
+            if submitted:
+                pos = ngrids_local
+        elif (not action and not gradient and not _use_vxc_u16 and hermi == 1
+              and rows_kernel is not None and wb97mv is not None and xctype == 'MGGA'
+              and getattr(ni, '_atomic_vxc_grid', None) is grids):
+            submitted = _mgga_panels(
+                opt, grids, block_size, mo_coeff, vmat, density, energy,
+                mo_buf, buf, xc_work, None, None, atomic_work=vtmp_buf)
             if submitted:
                 pos = ngrids_local
         panels = () if submitted else ni.block_loop(

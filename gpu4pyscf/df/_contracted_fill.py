@@ -1,5 +1,5 @@
 # Licensed under the Apache License, Version 2.0.
-"""Optional direct mixed-range fill for the large single-tile exchange fit.
+"""Optional direct mixed-range fill for single-tile exchange fits.
 
 Keep the (fill, projection) choice together. The component-major Cartesian
 ordering is private to this pair of operations. In particular, it never
@@ -149,3 +149,33 @@ def build(metric, opt, context, offsets, standard, omega, lr, sr):
         return standard(batch, out=work), metric.project
 
     return evaluate
+
+
+class _ColumnProjection:
+    """Use a private source index with the ordinary spherical transform."""
+
+    active = True
+    response = None
+
+    def __init__(self, cart, columns, project, room):
+        self.cart = cart
+        self.kernel, self.index, self.coeff = columns
+        self.project_columns = project
+        self.map_room = room
+
+    def project(self, raw, dest):
+        return self.project_columns(raw, dest, (self.kernel, self.index, self.coeff))
+
+
+def build_compact(opt, context, offsets, standard, omega, lr, sr,
+                  columns, project, room):
+    """Apply the original compact FP64 metric after a matched fill and gather.
+
+    The gather producing spherical columns is already present. Only its
+    source indices differ between the two Cartesian orderings. Keep both
+    views for batches that need the general three-center evaluator.
+    """
+    if columns is None or columns[1].nbytes > room:
+        return None
+    view = _ColumnProjection(opt.auxmol.nao, columns, project, room)
+    return build(view, opt, context, offsets, standard, omega, lr, sr)

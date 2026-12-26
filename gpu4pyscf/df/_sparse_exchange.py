@@ -107,7 +107,11 @@ class SplitOccupiedFit:
             return None
         layout = [(c, np.uint16, (n, occ)) for c in coeff]
         layout.extend((r, np.uint16, (n, occ, 64)) for r in panel)
-        layout.extend(((scratch, np.float32, (n, occ, 64)),
+        # A centered build uses the old projection buffer for both
+        # halves of R. In this case only the packed C needs its own space.
+        packed = (_align(n, 16), occ)
+        shape = packed if scratch.shape == packed else (n, occ, 64)
+        layout.extend(((scratch, np.float32, shape),
                        (work, np.float32, (occ, occ * 64)),
                        (out, np.float32, (len(out), occ, occ))))
         ranges = []
@@ -157,6 +161,7 @@ class CenteredGram:
     """
 
     gram = scale = None
+    fused = False
 
     @classmethod
     def start(cls, df, exchange, coeff, available):
@@ -164,8 +169,16 @@ class CenteredGram:
         block = exchange.block
         count = (len(source) + block - 1) // block
         size = 2 * count * coeff.size * block
-        # Leave space for the final occupied fit and its gradient workspace.
-        reserve = max(12.e9, 16 * len(source) * coeff.shape[1]**2 + 6.e9)
+        n, occ = coeff.shape
+        fused = (3072 <= n <= 4096 and 32 <= occ <= 512 and occ % 32 == 0
+                 and exchange.can_split and not exchange.direct
+                 and hasattr(libdpnp_helper, 'spk_centered_split')
+                 and hasattr(libdpnp_helper, 'spk_occupied_fit'))
+        # For the fused path the reference coexists with only the FP32
+        # fit. The larger gradient workspace is allocated after SCF drops
+        # the reference. Keep a separate floor for the eigensolver.
+        reserve = (max(8.5e9, 4 * len(source) * occ**2 + 6.5e9) if fused else
+                   max(12.e9, 16 * len(source) * occ**2 + 6.e9))
         if (block != 64 or size > 15.e9 or available < size + reserve
                 or coeff.dtype != np.float64 or source.dtype != np.int16
                 or not hasattr(libdpnp_helper, 'spk_centered_gemm')):
@@ -173,6 +186,7 @@ class CenteredGram:
         obj = cls()
         obj.exchange = exchange
         obj.source = source
+        obj.fused = fused
         try:
             obj.coeff = coeff.copy()
             obj.reference = cp.empty((count, *coeff.shape, block), dtype=np.uint16)
@@ -202,8 +216,45 @@ class CenteredGram:
             return None, None
         return aligned.astype(np.float32), rotation
 
-    def project(self, ib, mean, delta, alpha, out=None):
+    def plan_fit(self, split, scale, buf, out):
+        """Retain U.T C.T B C U without a full projection in FP32."""
+        from gpu4pyscf.lib.cupy_helper import ndarray
+        n, occ = self.coeff.shape
+        size = n * occ * 64
+        if (not self.fused or buf.dtype != np.float32 or not buf.flags.c_contiguous
+                or buf.size < size or self.exchange.block != 64):
+            return None
+        try:
+            pair = ndarray((2, n, occ, 64), dtype=np.uint16, buffer=buf)
+            packed = cp.empty((_align(n, 16), occ), dtype=np.float32)
+            work = cp.empty((occ, occ * 64), dtype=np.float32)
+        except cp.cuda.memory.OutOfMemoryError:
+            return None
+        return SplitOccupiedFit.plan(split, (pair[0], pair[1]), packed, work,
+                                     out, 1. / (self.scale * scale))
+
+    def project(self, ib, mean, delta, alpha, out=None, *, pair=None):
         x = self.exchange
+        if pair is not None and (not self.fused or out is not None):
+            raise ValueError('Conflicting centered exchange outputs')
+        if self.fused and out is None:
+            ref = self.reference[ib]
+            if not (mean.size == delta.size == ref.size and
+                    x.ah.size == x.al.size and x.bh.size == x.bl.size and
+                    (pair is None or pair[0].size == pair[1].size == ref.size)):
+                raise ValueError('Invalid centered exchange panel')
+            sizes = (x.ah.size, x.bh.size, x.meta.size, ref.size,
+                     0 if pair is None else pair[0].size)
+            err = libdpnp_helper.spk_centered_split(
+                _ptr(x.ah), _ptr(x.al), _ptr(x.bh), _ptr(x.bl), _ptr(x.meta),
+                _ptr(ref), _ptr(mean), _ptr(delta),
+                _ptr(pair[0]) if pair is not None else None,
+                _ptr(pair[1]) if pair is not None else None,
+                x.nao, x.nocc, x.block, ctypes.c_float(alpha), ctypes.c_float(self.scale),
+                len(x.gather), x.rows_b, *map(ctypes.c_size_t, sizes), _stream())
+            if err:
+                raise RuntimeError('SYCL split centered exchange contraction failed')
+            return
         err = libdpnp_helper.spk_centered_gemm(
             _ptr(x.ah), _ptr(x.al), _ptr(x.bh), _ptr(x.bl), _ptr(x.meta),
             _ptr(self.reference[ib]), _ptr(out) if out is not None else None,
@@ -417,8 +468,11 @@ class Exchange:
         obj.pitch, obj.shift = pitch, shift
         obj.can_split = hasattr(libdpnp_helper, 'spk_split_gemm')
         obj.gather = cp.asarray(gather)
-        if (not direct and 2048 <= nao and cls.block == 64
-                and hasattr(libdpnp_helper, 'spk_decode_adjacent')):
+        # Both panel formats use the same low 24-bit destination and
+        # partner-lane encoding. Only tag a plan its decoder can consume.
+        adjacent = ('spk_pack_adjacent' if direct else 'spk_decode_adjacent')
+        eligible = 768 <= nao <= 1600 if direct else 2048 <= nao
+        if eligible and cls.block == 64 and hasattr(libdpnp_helper, adjacent):
             merge = getattr(_index_library(), 'spk_adjacent_stores', None)
             if merge is not None:
                 count = merge(_host_ptr(loc), len(loc), size)
@@ -427,6 +481,7 @@ class Exchange:
                 obj._adjacent = count > 1
         obj.loc = cp.asarray(loc)
         obj.meta = cp.asarray(meta, order='C')
+        obj.rows_b = size
         obj.ah = cp.zeros((padded, len(gather)), dtype=np.uint16)
         obj.al = cp.zeros_like(obj.ah)
         obj.bh = cp.zeros((size, cls.block), dtype=np.uint16)
@@ -514,7 +569,11 @@ class Exchange:
             args = (_ptr(self.loc), _ptr(bh), _ptr(bl), q.shape[1],
                     self.block, len(sub))
             factor = ctypes.c_float(scale)
-            if self.direct:
+            if self.direct and self._adjacent:
+                err = libdpnp_helper.spk_pack_adjacent(
+                    _ptr(sub if rows is None else q), *args, factor,
+                    None if rows is None else _ptr(sub), len(bh), _stream())
+            elif self.direct:
                 err = libdpnp_helper.spk_pack_f32(
                     _ptr(sub if rows is None else q), *args, factor,
                     None if rows is None else _ptr(sub), _stream())
@@ -956,8 +1015,24 @@ class _ProjectionUpdate:
         return self.reference.exchange.blocks(df, self.split, self.fit_scale)
 
     def project(self, index, out):
-        self.reference.exchange.contract(self.temp, self.alpha)
+        x = self.reference.exchange
         nao, naux, nocc = out.shape
+        if (x.direct and 768 <= nao <= 1600 and naux == x.block == 64
+                and nocc % 4 == 0 and (nao, nocc) == (x.nao, x.nocc)
+                and out.dtype == np.float64 and out.flags.c_contiguous
+                and hasattr(libdpnp_helper, 'spk_update_projection')):
+            anchor = self.reference.data[index]
+            size = ctypes.c_size_t
+            rc = libdpnp_helper.spk_update_projection(
+                _ptr(x.ah), _ptr(x.al), _ptr(x.bh), _ptr(x.bl), _ptr(x.meta),
+                _ptr(anchor), _ptr(out), nao, nocc, naux, len(x.gather), len(x.bh),
+                ctypes.c_float(self.alpha), size(x.ah.size), size(x.bh.size),
+                size(x.meta.size), size(anchor.size), size(out.size), _stream())
+            if rc == 0:
+                return
+            if rc != 1:
+                raise RuntimeError('SYCL occupied projection update failed')
+        x.contract(self.temp, self.alpha)
         err = libdpnp_helper.spk_add_projection(
             _ptr(self.reference.data[index]), _ptr(self.temp), _ptr(out), nao, nocc, naux, _stream())
         if err:

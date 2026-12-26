@@ -906,6 +906,18 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
         batch_size = max(4096, min(batch_size, 32768))
 
     _is_sycl_build = bool(getattr(cp, '__gpu4pyscf_cupy_facade__', False))
+    # For a compact single-tile fit that would use one FP64 batch,
+    # the angular groups can share the original spherical workspace.
+    # Require the *unsplit* square even before screening any AO pairs.
+    join_fp64 = (
+        _is_sycl_build and sparse_aux and num_devices == 1 and local is None
+        and use_gpu_memory is not False and not needs_recontraction and not mol.cart
+        and cderi_dtype == np.float64 and 256 <= mol.nao <= 640
+        and naux_sorted <= 2048 and batch_size >= mol.nao**2
+        and omega == -.3 and lr_factor == 1. and sr_factor is not None
+        and abs(sr_factor-.15) <= 1.e-12)
+    if join_fp64:
+        batch_size = 32768
     current_device = cp.cuda.device.get_device_id()
     eval_j3c, aux_sorting, ao_pair_offsets, _, clone_context = intopt.int3c2e_evaluator(
         ao_pair_batch_size=batch_size, reorder_aux=not _is_sycl_build,
@@ -965,7 +977,8 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     naux_per_device = min(naux, (naux + num_devices - 1) // num_devices)
 
     cp.get_default_memory_pool().free_all_blocks()
-    word_avail -= batch_size * naux_sorted
+    # Keep the original full raw allocation in admission decisions.
+    word_avail -= (cderi_npairs if join_fp64 else batch_size) * naux_sorted
     if needs_recontraction:
         word_avail -= batch_size * naux_per_device
     if cderi_dtype == np.float32 or is_i16:
@@ -1374,7 +1387,23 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                 elif _use_1t_trgemm:
                     columns = None
                     if sparse_aux and num_batches >= 4:
-                        columns = _auxiliary_columns(auxmol)
+                        if join_fp64:
+                            try:
+                                columns = _auxiliary_columns(auxmol)
+                            except MemoryError:
+                                pass
+                            except cp.cuda.memory.OutOfMemoryError:
+                                pass
+                        else:
+                            columns = _auxiliary_columns(auxmol)
+                    if (join_fp64 and columns is not None and naux_d <= 2048
+                            and (cderi_npairs - batch_size)*naux_d <= .10*word_avail):
+                        spare = 8*int(word_avail) - int(cderi_bytes) - out.nbytes
+                        room = min(4 << 20, max(0, spare // 8192))
+                        if _joined_exchange_fit(
+                                intopt, clone_context, ao_pair_offsets, _eval_j3c,
+                                omega, lr_factor, sr_factor, columns, c, work, out, room):
+                            return out.T
                     if (columns is not None and 2048 <= naux_d <= 16384
                             and not needs_recontraction and (is_i16 or cderi_dtype == np.float32)):
                         trmm = getattr(cp.cuda.cublas._onemkl(), 'onemkl_dtrmm_lower', None)
@@ -1392,7 +1421,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     if pitch > naux_d:
                         sph_buf[:, naux_d:] = 0.
 
-                    def project(j3c, dest):
+                    def project(j3c, dest, columns=columns):
                         if columns is None:
                             sph = auxmol.apply_CT_dot(j3c, axis=1, out=sph_buf)
                         else:
@@ -1416,6 +1445,18 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     contracted = _contracted_fill.build(
                         local, intopt, clone_context, ao_pair_offsets, _eval_j3c,
                         omega, lr_factor, sr_factor)
+                elif (_use_1t_trgemm and sparse_aux and columns is not None
+                      and not needs_recontraction and cderi_dtype == np.float32
+                      and 256 <= mol.nao < 2048 and naux_d <= 4096):
+                    # Reuse the compact fit's spherical gather, inverse and
+                    # batch schedule. Limit the optional index copy to a
+                    # small fraction of the remaining memory estimate.
+                    from gpu4pyscf.df import _contracted_fill
+                    spare = (8*int(word_avail) - int(cderi_bytes) - sph_buf.nbytes)
+                    room = min(4 << 20, max(0, spare // 8192))
+                    contracted = _contracted_fill.build_compact(
+                        intopt, clone_context, ao_pair_offsets, _eval_j3c,
+                        omega, lr_factor, sr_factor, columns, project, room)
                 for batch_id in range(num_batches):
                     if contracted is None:
                         j3c = _eval_j3c(batch_id, out=work)
@@ -1510,6 +1551,42 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     if return_aux_coef:
         return cderi, cderi_idx, (aux_coef if retain else aux_coef_host_ret), aux_sorting, cderi_scales
     return cderi, cderi_idx
+
+def _joined_exchange_fit(opt, context, offsets, standard, omega, lr, sr,
+                         columns, inv_lt, work, out, room):
+    """Gather compact FP64 batches in pair order, then whiten once.
+
+    Only the raw buffer shrinks. The spherical buffer and the returned
+    tensor have the same dimensions as the unsplit fit. A batch that
+    requires the general evaluator uses its ordinary column map.
+    """
+    from gpu4pyscf.df import _contracted_fill
+
+    pairs, n = out.shape
+    if (columns is None or len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != pairs
+            or n != columns[1].shape[1] or inv_lt.shape != (n, n)
+            or int(np.max(np.diff(offsets))) * opt.auxmol.nao > work.size):
+        return False
+
+    def gather(raw, dest, source):
+        return _apply_auxiliary_columns(source, raw, dest)
+
+    evaluate = _contracted_fill.build_compact(
+        opt, context, offsets, standard, omega, lr, sr, columns, gather, room)
+    if evaluate is None:
+        return False
+    try:
+        sph = cp.empty((pairs, n), dtype=np.float64)
+    except MemoryError:
+        return False
+    except cp.cuda.memory.OutOfMemoryError:
+        return False
+    for batch, (first, last) in enumerate(zip(offsets, offsets[1:])):
+        block, apply = evaluate(batch, work)
+        apply(block, sph[int(first):int(last)])
+    _trgemm_p8(inv_lt, sph, out, nout=n)
+    return True
+
 
 def _auxiliary_columns(auxmol):
     """Build a sparse right transform for a singly segmented auxiliary basis."""

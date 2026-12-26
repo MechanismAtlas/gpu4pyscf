@@ -809,3 +809,300 @@ extern "C" int GDFT_rks_panels(cudaStream_t queue, const GTOValEnvVars *env, con
     return GDFT_rks_integrate(queue, env, bas, global, runs, nao, occ, count, panels, work,
                               grid_step, axis_step, &extra);
 }
+
+#ifdef GPU4PYSCF_PVC_RKS
+// The atomic starting guess is sparse by construction. Compact just the
+// exactly nonzero coefficients. The scan retains the order of panel rows.
+// A full column always has a dense, exact fallback.
+namespace rks_grid {
+namespace atomic_rks {
+constexpr int span = 48;
+constexpr int record = 1 + 2 * span;
+static void orbitals(sycl::queue &q, const Work &w, const Panel &p, int occ)
+{
+    const int n = p.rows, g = p.points;
+    const int *ids = p.idx;
+    auto storage = w.coeff_block;
+    auto coeff = w.coeff;
+    auto ao = w.ao;
+    auto phi = w.orbitals;
+    q.parallel_for(sycl::range<1>(occ), [=](sycl::id<1> id) {
+        int j = id[0], count = 0;
+        double *row = storage + size_t(j) * record;
+        for (int k = 0; k < n; ++k) {
+            double c = coeff[size_t(ids[k]) * occ + j];
+            if (c != 0.) {
+                if (count == span) {
+                    count = -1;
+                    break;
+                }
+                row[1 + count] = double(k);
+                row[1 + span + count] = c;
+                ++count;
+            }
+        }
+        row[0] = count;
+    });
+    q.parallel_for(sycl::range<1>(size_t(4) * occ * g), [=](sycl::id<1> id) {
+        int i = id[0], j = i / g % occ, x = i % g, plane = i / (g * occ);
+        const double *row = storage + size_t(j) * record;
+        const double *a = ao + size_t(plane) * n * g + x;
+        int count = int(row[0]);
+        double sum = 0.;
+        if (count >= 0) {
+            for (int t = 0; t < count; ++t)
+                sum += a[int(row[1 + t]) * g] * row[1 + span + t];
+        } else {
+            for (int k = 0; k < n; ++k)
+                sum += a[k * g] * coeff[size_t(ids[k]) * occ + j];
+        }
+        phi[i] = sum;
+    });
+}
+
+// Store the two operands of one return product as aligned rows of 16
+// doubles. The leading and all three directional weights keep their signs.
+// C is full for GGA and lower triangular for the symmetric kinetic Gram.
+static void stage(sycl::queue &q, const Work &w, int n, int g, int width, int comp, int start,
+                  int block)
+{
+    auto ao = w.ao, weights = w.wv, packed = w.orbitals;
+    const int blocks = block / 16;
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<double, 1> tile(sycl::range<1>(2 * 16 * 17), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(width) * block, 256),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                           int b = item.get_group_linear_id(), lane = item.get_local_linear_id();
+                           int base = b / blocks * 16, col = b % blocks * 16;
+                           int i = base + lane / 16, x = start + col + lane % 16;
+                           double a = 0., v = 0.;
+                           if (i < n && x < g) {
+                               int ix = i * g + x, step = n * g;
+                               a = ao[comp * step + ix];
+                               if (comp)
+                                   v = a * weights[4 * g + x];
+                               else {
+                                   v = a * weights[x];
+#pragma unroll
+                                   for (int r = 1; r < 4; ++r)
+                                       v += ao[ix + r * step] * weights[r * g + x];
+                               }
+                           }
+                           int wr = lane / 16 * 17 + lane % 16;
+                           tile[wr] = a;
+                           tile[16 * 17 + wr] = v;
+                           item.barrier(sycl::access::fence_space::local_space);
+                           int rd = lane % 16 * 17 + lane / 16;
+                           int to = base * block + col * 16 + lane;
+                           packed[to] = tile[rd];
+                           packed[width * block + to] = tile[16 * 17 + rd];
+                       });
+    });
+}
+
+// The caller preflights padded output, packing and all integer extents.
+// Split K uses independent partial buffers and a fixed-order reduction.
+template <int R, int C>
+static void multiply(sycl::queue &q, const Work &w, int width, int block, int splits, bool kinetic,
+                     bool first, double *matrix)
+{
+    using namespace sycl::ext::intel::esimd;
+    constexpr int M = 16 * R, N = 16 * C, group = 8;
+    const int rows = width / M, cols = width / N, count = rows * cols * splits;
+    auto a = w.orbitals, b = a + size_t(width) * block, out = matrix;
+    q.parallel_for(
+        sycl::nd_range<1>(size_t((count + group - 1) / group * group), group),
+        [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+            int id = item.get_global_linear_id();
+            if (id >= count)
+                return;
+            int row = (id / cols % rows) * M, col = (id % cols) * N, z = id / (rows * cols);
+            if (kinetic && col >= row + M)
+                return;
+            const int start = (z * (block / 4) / splits) * 4;
+            const int end = ((z + 1) * (block / 4) / splits) * 4;
+            auto prop = properties{alignment<64>, cache_hint_L1<cache_hint::cached>,
+                                   cache_hint_L2<cache_hint::cached>};
+            simd<double, 256> s[R][C];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int c = 0; c < C; ++c)
+                    s[r][c] = 0.;
+            for (int x = start; x < end; x += 4) {
+                simd<double, 64> av[R], bv[C];
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    av[r] = block_load<double, 64>(a + (row + 16 * r) * block + x * 16, prop);
+#pragma unroll
+                for (int c = 0; c < C; ++c)
+                    bv[c] = block_load<double, 64>(b + (col + 16 * c) * block + x * 16, prop);
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+#pragma unroll
+                        for (int c = 0; c < C; ++c) {
+                            simd<double, 16> v = bv[c].template select<16, 1>(16 * k);
+#pragma unroll
+                            for (int t = 0; t < 16; ++t)
+                                s[r][c].template select<16, 1>(16 * t) +=
+                                    v * double(av[r][16 * k + t]);
+                        }
+            }
+            double *dest = out + size_t(z) * width * width + row * width + col;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int c = 0; c < C; ++c)
+#pragma unroll
+                    for (int t = 0; t < 16; ++t) {
+                        double *ptr = dest + (16 * r + t) * width + 16 * c;
+                        simd<double, 16> v = s[r][c].template select<16, 1>(16 * t);
+                        if (kinetic)
+                            v = v * .5;
+                        if (!first)
+                            v += block_load<double, 16>(ptr, prop);
+                        block_store<double, 16>(ptr, v);
+                    }
+        });
+}
+
+static void potential(sycl::queue &q, const Work &w, const Panel &p, int nao, size_t cap,
+                      size_t available, double *matrix)
+{
+    const int n = p.rows, g = p.points, width = (n + 31) / 32 * 32;
+    const size_t square = size_t(width) * width;
+    const int splits = int(std::min<size_t>(4, available / square));
+    const int length = (g + 15) / 16 * 16;
+    const int limit = int(std::min<size_t>(length / 16, cap / (2 * width * 16))) * 16;
+    for (int pass = 0; pass < 4; ++pass) {
+        int comp = (pass + 1) % 4;
+        for (int start = 0; start < length; start += limit) {
+            int block = std::min(length - start, limit);
+            stage(q, w, n, g, width, comp, start, block);
+            bool first = !start && !pass;
+            multiply<2, 2>(q, w, width, block, splits, comp != 0, first, matrix);
+        }
+        if (pass == 2) {
+            auto x = matrix;
+            q.parallel_for(sycl::range<1>(square * splits), [=](sycl::id<1> id) {
+                int i = id[0], r = i / width % width, c = i % width;
+                if (c > r)
+                    x[i] = x[i + (c - r) * (width - 1)];
+            });
+        }
+    }
+    const int *idx = p.idx;
+    auto x = matrix, result = w.potential;
+    q.parallel_for(sycl::range<1>(size_t(n) * n), [=](sycl::id<1> id) {
+        int i = id[0], r = i / n, c = i % n;
+        double sum = x[r * width + c];
+        for (int k = 1; k < splits; ++k)
+            sum += x[k * square + r * width + c];
+        result[size_t(idx[r]) * nao + idx[c]] += sum;
+    });
+}
+} // namespace atomic_rks
+
+// Only called before the first occupied-space update. Check the complete
+// descriptor and every capacity before submitting any device work. Return
+// 1 for a preflight decline, 2 for a submission error. Only a decline may
+// retry the ordinary FP64 block loop with the same output arrays.
+static int atomic_panels(sycl::queue &q, const GTOValEnvVars &env, const int *bas,
+                         const int *global, int runs, int nao, int occ, int count,
+                         const Panel *panels, double *const *buf, int grid_step, int axis_step,
+                         const size_t *words, size_t entries)
+{
+    if (!q.is_in_order() || !bas || !global || !panels || !buf || !words || entries != 12 ||
+        env.nbas < 1 || env.nbas > 65536 || env.natm < 1 || !env.bas_atom || !env.bas_exp ||
+        !env.bas_coeff || !env.env || !env.atom_coordx || runs < 1 || runs > 32 || nao < 1 ||
+        nao > 4096 || occ < 1 || occ > nao || count < 1 || count > 65536 || global[0] != 0 ||
+        global[runs] != env.nbas)
+        return 1;
+    size_t size = 0, maxao = 0, maxn = 0, maxg = 0;
+    for (int k = 0; k < count; ++k) {
+        const auto &p = panels[k];
+        if (p.points < 1 || p.points > 4096 || p.rows < 1 || p.rows > nao || !p.idx || !p.shell ||
+            !p.ao_loc || !p.offsets || p.offsets[0] != 0 || p.offsets[runs] < 1 ||
+            p.offsets[runs] > env.nbas)
+            return 1;
+        for (int j = 0; j < runs; ++j)
+            if (p.offsets[j + 1] < p.offsets[j])
+                return 1;
+        size += p.points;
+        maxn = std::max(maxn, size_t(p.rows));
+        maxg = std::max(maxg, size_t(p.points));
+        maxao = std::max(maxao, size_t(p.points) * p.rows);
+    }
+    if (!((grid_step == 1 && size_t(axis_step) == size) || (grid_step == 3 && axis_step == 1)))
+        return 1;
+    if ((uintptr_t(buf[8]) | uintptr_t(buf[11])) % 64)
+        return 1;
+    // Reuse the completed projection for the two packed operands, and
+    // the ordinary FP64 potential scratch for one to four partial sums.
+    const size_t n = nao, padded = (maxn + 31) / 32 * 32;
+    const size_t need[] = {3 * size,
+                           size,
+                           n * occ,
+                           n * n,
+                           size,
+                           size,
+                           4 * maxao,
+                           atomic_rks::record * size_t(occ),
+                           std::max(4 * maxg * occ, 32 * padded),
+                           5 * maxg,
+                           size_t(env.nbas) * 7,
+                           padded * padded};
+    for (int i = 0; i < 12; ++i) {
+        if (!buf[i] || uintptr_t(buf[i]) % alignof(double) || words[i] < need[i] ||
+            words[i] > INT32_MAX)
+            return 1;
+        for (int j = 0; j < i; ++j) {
+            uintptr_t a = uintptr_t(buf[i]), b = uintptr_t(buf[j]);
+            if (a <= b ? b - a < sizeof(double) * words[i] : a - b < sizeof(double) * words[j])
+                return 1;
+        }
+    }
+    Work w{buf[0], buf[1],  buf[2],  buf[3],  buf[4],  buf[5],  buf[6],  buf[7], buf[8],
+           buf[9], buf[10], nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    auto table = reinterpret_cast<staged_ao::Shell *>(w.rho);
+    if (!staged_ao::prepare(q, env, bas, global, runs, table))
+        return 1;
+    int pos = 0;
+    for (int i = 0; i < count; ++i) {
+        const Panel &p = panels[i];
+        BasOffsets data{};
+        data.gridx = w.coords + size_t(pos) * grid_step;
+        data.ngrids = p.points;
+        data.nbas = p.offsets[runs];
+        data.ao_loc = p.ao_loc;
+        data.bas_indices = p.shell;
+        data.nao = p.rows;
+        data.data = w.ao;
+        staged_ao::values(q, data, env.env, table, grid_step, axis_step, false);
+        atomic_rks::orbitals(q, w, p, occ);
+        fused_density(q, w, p.points, occ, pos, false);
+        atomic_rks::potential(q, w, p, nao, words[8], words[11], buf[11]);
+        pos += p.points;
+    }
+    return 0;
+}
+} // namespace rks_grid
+
+extern "C" int GDFT_rks_atomic(cudaStream_t queue, const GTOValEnvVars *env, const int *bas,
+                               const int *global, int runs, int nao, int occ, int count,
+                               const rks_grid::Panel *panels, double *const *buf, int grid_step,
+                               int axis_step, const size_t *words, size_t entries)
+{
+    if (!env)
+        return 1;
+    try {
+        return rks_grid::atomic_panels(queue, *env, bas, global, runs, nao, occ, count, panels, buf,
+                                       grid_step, axis_step, words, entries);
+    } catch (const std::exception &e) {
+        fprintf(stderr, "SYCL error in GDFT_rks_atomic: %s\n", e.what());
+        return 2;
+    }
+}
+#endif

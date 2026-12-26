@@ -397,6 +397,33 @@ def evaluate_omol25(
     mf._numint._spin_wb97mv = spin_refine
     mf._numint._spin_density = spin_refine
 
+    # Preserve all quadrature points and their weights. Spatially compact
+    # blocks reduce the number of active shells in the AO screening step.
+    spatial = False
+    if large and sycl and not grid_response and _workspace is None:
+        from gpu4pyscf.dft import numint
+        spatial = (numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
+                   and hasattr(gen_grid.libgdft, 'GDFT_grid_order'))
+    use_coarse = (not (singlet_start or high_spin) and dm0 is None
+                  and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
+    # The predictor only reads the overlap before SCF. Build the independent
+    # point-charge plans and grids while the original FP64 solve is in flight.
+    # Keep warm workspaces, tight memory and older libraries on eager setup.
+    deferred = []
+    overlap_setup = (spatial and use_coarse and level_shift is None
+                     and 3072 <= mol.nao <= 4096 and cderi_dtype == 'auto'
+                     and hasattr(gen_grid.libgdft, 'GDFT_rks_atomic')
+                     and cp.cuda.runtime.memGetInfo()[0] > 12.e9 + 160 * mol.nao**2)
+
+    def _prepare(func, *args):
+        if overlap_setup:
+            deferred.append((func, args))
+        else:
+            func(*args)
+
+    def _charge(name, target, previous=None):
+        setattr(mf, name, gpu_qmmm._PointChargeIntegrals(mol, target, previous))
+
     has_mm = (mm_coords is not None and mm_charges is not None and len(mm_charges) > 0)
     is_pbc = (mm_lattice is not None)
     mm_mask = None
@@ -436,7 +463,7 @@ def evaluate_omol25(
                 if (sycl and rad_sub is None and mf.mm_mol.charge_model == 'point'
                         and mm_mask.sum() >= 128 and mol._bas[:, 1].max() <= 3):
                     previous = _workspace.mm_plan if _workspace is not None else None
-                    mf._mm_integrals = gpu_qmmm._PointChargeIntegrals(mol, mf.mm_mol, previous)
+                    _prepare(_charge, '_mm_integrals', mf.mm_mol, previous)
                     if retain:
                         _workspace.mm_plan = mf._mm_integrals
         else:
@@ -450,10 +477,11 @@ def evaluate_omol25(
             and not mol._pseudo and not mol.nucmod and mol._bas[:, 1].max() <= 3):
         plan = _workspace.nuclear_plan if warm else None
         if plan is None or plan.mol is not mol:
-            plan = gpu_qmmm._PointChargeIntegrals(mol, mol)
-        mf._nuclear_plan = plan
+            _prepare(_charge, '_nuclear_plan', mol)
+        else:
+            mf._nuclear_plan = plan
         if retain:
-            _workspace.nuclear_plan = plan
+            _workspace.nuclear_plan = mf._nuclear_plan
 
     # With a compact basis, submit fewer batches to each PVC tile.
     # The mask, integration buffers and gradient must use the same
@@ -462,13 +490,6 @@ def evaluate_omol25(
     if small and mol.nao <= 512 and not grid_response and _workspace is None:
         from gpu4pyscf.dft import numint
         wide_grid = numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
-    # Preserve all quadrature points and their weights. Spatially compact
-    # blocks reduce the number of active shells in the AO screening step.
-    spatial = False
-    if large and sycl and not grid_response and _workspace is None:
-        from gpu4pyscf.dft import numint
-        spatial = (numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
-                   and hasattr(gen_grid.libgdft, 'GDFT_grid_order'))
     if warm:
         grids_fine = _workspace.grids
     else:
@@ -480,10 +501,8 @@ def evaluate_omol25(
             grids_fine._spatial_block = grids_fine._rks_block_size = 4096
             if cderi_dtype == 'auto':
                 grids_fine._centered_block = grids_fine._spatial_block
-        grids_fine.build()
+        _prepare(grids_fine.build)
 
-    use_coarse = (not (singlet_start or high_spin) and dm0 is None
-                  and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
     fit_response = False
     if use_coarse:
         grids_coarse = gen_grid.Grids(mol)
@@ -504,7 +523,7 @@ def evaluate_omol25(
             grids_coarse._spatial_block = grids_coarse._rks_block_size = 4096
             if cderi_dtype == 'auto':
                 grids_coarse._centered_block = grids_coarse._spatial_block
-        grids_coarse.build()
+        _prepare(grids_coarse.build)
         mf.grids = grids_coarse
         if coarse_j_auxbasis:
             mf.with_df.j_auxbasis = coarse_j_auxbasis
@@ -518,7 +537,7 @@ def evaluate_omol25(
             mf.nlcgrids._rks_block_size = 24576
         if spatial:
             mf.nlcgrids._spatial_block = mf.nlcgrids._rks_block_size = 16384
-        mf.nlcgrids.build()
+        _prepare(mf.nlcgrids.build)
 
     orig_nlc = mf._numint.nr_nlc_vxc
     orig_get_veff = mf.get_veff
@@ -740,6 +759,10 @@ def evaluate_omol25(
 
     def _adapt_veff(mol_=None, dm_=None, dm_last=0, vhf_last=0, hermi=1, **kwargs):
         st['cyc'] += 1
+        # The first atomic guess uses a fully FP64 potential. Give only
+        # this coarse pass the native sparse projection and symmetric Gram.
+        if spatial and use_coarse and cderi_dtype == 'auto':
+            mf._numint._atomic_vxc_grid = grids_coarse if st['cyc'] == 1 else None
         if large or compact or precise:
             st['shell_input'] = dm_ if getattr(dm_, '_closed_shell', None) else None
         ddm_max = 1e9
@@ -1104,6 +1127,15 @@ def evaluate_omol25(
     try:
         if pending is not None:
             pending.start()
+        if deferred:
+            # Use the same construction order. The existing finally joins
+            # the solve even if a constructor or a grid allocation fails.
+            t_setup = time.perf_counter()
+            for func, args in deferred:
+                func(*args)
+            deferred.clear()
+            # Preserve the original SCF timer. Total wall includes setup.
+            t_scf0 += time.perf_counter() - t_setup
         start_dm = dm0
         if high_spin or compare_spin:
             try:
@@ -1246,6 +1278,7 @@ def evaluate_omol25(
             for obj in mf.with_df._rsh_df.values():
                 obj._exchange_response = None
         vars(mf._numint).pop('_capture_xc_gradient', None)
+        vars(mf._numint).pop('_atomic_vxc_grid', None)
         mf._numint._prefer_sbf16_vxc = False
         if rks and getattr(mf.with_df, '_j_table', None) is not None:
             # The restricted tabulated J is already a full-density fit.

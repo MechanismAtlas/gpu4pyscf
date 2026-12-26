@@ -1176,6 +1176,93 @@ class DeviceKernels(unittest.TestCase):
         with patch.object(numint.libgdft, 'GDFT_rks_directional', None):
             self._check_rks_panels(13, True, tail=17)
 
+    def test_rks_atomic(self):
+        """Signed coarse potential, exact sparsity, dense fallback and short final panels."""
+        from unittest.mock import patch
+        import ctypes as ct
+        kernel = getattr(numint.libgdft, 'GDFT_rks_atomic', None)
+        if kernel is None:
+            self.skipTest('PVC atomic guess')
+        accepted = []
+
+        def checked(*args):
+            self.assertEqual(args[7], 2)
+            self.assertEqual(args[-1].value, 12)
+            slot = 8 + 4 * np.dtype(np.uintp).itemsize
+            raw = ct.string_at(args[8], 2 * slot)
+            reversed_desc = ct.create_string_buffer(raw[slot:] + raw[:slot])
+            # No rejected call may change the output or submit the small
+            # first panel when a later panel would exceed the workspace.
+            sizes = np.frombuffer(ct.string_at(args[-2], 12 * np.dtype(np.uintp).itemsize),
+                                  dtype=np.uintp).copy()
+            pointers = np.frombuffer(ct.string_at(args[9], 12 * np.dtype(np.uintp).itemsize),
+                                     dtype=np.uintp).copy()
+            ptr = ct.c_void_p
+            trial = list(args)
+            trial[8] = ct.cast(reversed_desc, ptr)
+            trial[9] = ptr(pointers.ctypes.data)
+            trial[-2] = ptr(sizes.ctypes.data)
+            for i in range(12):
+                size, address = sizes[i], pointers[i]
+                sizes[i] = 0
+                self.assertEqual(kernel(*trial), 1)
+                sizes[i] = size
+                pointers[i] = pointers[(i + 1) % 12]
+                self.assertEqual(kernel(*trial), 1)
+                pointers[i] = address
+            for i in (6, 11):
+                sizes[i] -= 1
+                self.assertEqual(kernel(*trial), 1)
+                sizes[i] += 1
+            accepted.append(1)
+            return kernel(*args)
+
+        with patch.object(numint.libgdft, 'GDFT_rks_atomic', checked):
+            self._check_rks_panels(39, False, tail=1, atomic=True)
+            self._check_rks_panels(39, False, tail=259, atomic=True)
+        self.assertEqual(len(accepted), 4)
+
+    def _check_atomic_buffers(self, opt, grid, block, device, matrix, rho, energy):
+        from unittest.mock import patch
+        n, occ = device.shape
+        width = (max(len(row[1]) for row in grid.get_non0ao_idx(opt)) + 31) // 32 * 32
+        out = cp.zeros_like(cp.asarray(matrix))
+        den, exc = cp.empty(len(rho)), cp.empty(len(rho))
+        coeff = cp.empty_like(device)
+        work = cp.empty(max(4 * occ, n) * block)
+        xc = cp.empty((10, block))
+        partials = cp.empty(width * width)
+
+        def run(c=coeff, w=work, x=xc, a=partials):
+            return numint._mgga_panels(opt, grid, block, device, out, den, exc,
+                                       c, w, x, None, None, atomic_work=a)
+
+        with patch.object(numint.libgdft, 'GDFT_rks_atomic', None):
+            self.assertFalse(run())
+        for kw in (dict(c=coeff.reshape(-1)[:-1]), dict(w=work[:4 * occ * block - 1]),
+                   dict(x=xc.reshape(-1)[:-1]), dict(a=partials[:-1]),
+                   dict(a=cp.empty((2, len(partials))).T), dict(a=partials.view(np.float32))):
+            self.assertFalse(run(**kw))
+        # Inject the real AO allocation after validating the panel extents.
+        # On SYCL the OOM alias is already a tuple including MemoryError.
+        required = max(4 * min(block, len(rho) - j * block) * len(row[1])
+                       for j, row in enumerate(grid.get_non0ao_idx(opt)))
+        with patch.object(numint.libgdft, 'GDFT_rks_atomic') as submit:
+            with patch.object(cp, 'empty', side_effect=MemoryError('atomic AO')) as allocate:
+                self.assertFalse(run())
+                allocate.assert_called_once_with(required, dtype=np.float64)
+            with patch.object(cp, 'empty', side_effect=RuntimeError('atomic error')) as allocate:
+                with self.assertRaisesRegex(RuntimeError, 'atomic error'):
+                    run()
+                allocate.assert_called_once_with(required, dtype=np.float64)
+            submit.assert_not_called()
+        self.assertTrue(run())
+        v = out.get()
+        np.testing.assert_allclose(v + v.T, matrix, atol=2.e-12, rtol=2.e-10)
+        np.testing.assert_allclose(den.get(), rho, atol=2.e-13, rtol=2.e-11)
+        np.testing.assert_allclose(exc.get(), energy, atol=2.e-13, rtol=2.e-11)
+
+
     def test_rks_shell_table(self):
         """Fresh sorted table, tight capacities, old library and small scratch."""
         from unittest.mock import patch
@@ -1213,7 +1300,7 @@ class DeviceKernels(unittest.TestCase):
         with patch.object(numint.libgdft, 'GDFT_rks_shells', None):
             self._check_rks_panels(11, False, tail=513)
 
-    def _check_rks_panels(self, occ, gradient, clusters=0, tail=125):
+    def _check_rks_panels(self, occ, gradient, clusters=0, tail=125, atomic=False):
         from pyscf import gto
         from gpu4pyscf.dft import gen_grid
         if numint.num_devices != 1:
@@ -1248,6 +1335,12 @@ class DeviceKernels(unittest.TestCase):
             else:
                 self.assertTrue(1024 <= n <= 1600)
         coeff = rng.normal(size=(n, occ)) / np.sqrt(n)
+        if atomic:
+            # Two empty columns, three sparse columns, then dense fallback.
+            coeff[:, :2] = 0.
+            coeff[3:, 2] = 0.
+            coeff[48:, 3] = 0.
+            coeff[49:, 4] = 0.
         from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
         device = cp.asarray(coeff)
         for order in ('C', 'F'):
@@ -1296,6 +1389,9 @@ class DeviceKernels(unittest.TestCase):
                 matrix[np.ix_(index, index)] += half + half.T
                 pos = stop
             self.assertEqual(pos, count)
+            if atomic:
+                self._check_atomic_buffers(opt, grid, block, device, matrix, rho, energy)
+                continue
             for occupied in (True, False):
                 out = cp.zeros((n, occ if occupied else n))
                 den, exc = cp.empty(count), cp.empty(count)
@@ -2830,6 +2926,75 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_allclose((v0 @ x).get(), (v1 @ x).get(), atol=2e-10, rtol=2e-10)
         self.assertGreater(float(cp.max(cp.abs(v1 - v0))), 1.)
 
+    def test_bounded_shell_screening(self):
+        """The original kernel decides cutoff ties, cancellations and interior peaks."""
+        import ctypes as ct
+        from gpu4pyscf.dft import gen_grid
+
+        legacy = gen_grid.libgdft.GDFTscreen_index
+        bounded = gen_grid.libgdft.GDFTscreen_index_bounded
+        env = [0., 0., 0., .5, .75, -.125]
+        atm = np.zeros((2, 6), dtype=np.int32)
+        atm[:, 1] = [0, 3]
+        shells = []
+
+        def add(atom, l, exps, coeffs):
+            i = len(env)
+            env.extend(exps)
+            j = len(env)
+            env.extend(coeffs)
+            shells.append([atom, l, len(exps), 1, 0, i, j, 0])
+
+        cutoff = 1e-10
+        for c in (cutoff, -cutoff, cutoff * (1 - 1e-14), cutoff * (1 + 1e-14)):
+            add(0, 0, [1.], [c])
+        add(0, 0, [1., 1.], [1., -1.])
+        add(0, 4, [1.], [1.])
+        add(0, 0, [1., 2.], [1., -1.])
+        add(1, 0, [1.e-14], [1.])  # outside the supported exponent range
+        add(1, 0, [1.], [1.])
+        rng = np.random.default_rng(417)
+        for i in range(299):
+            n = 1 + i % 8
+            add(i % 2, i % 7, 10**rng.uniform(-4, 4, n), rng.normal(size=n))
+
+        dbas = cp.asarray(np.asarray(shells, dtype=np.int32))
+        datm = cp.asarray(atm)
+        denv = cp.asarray(np.asarray(env, dtype=np.float64))
+
+        def ptr(a):
+            return ct.c_void_p(a.data.ptr)
+
+        stream = ct.c_void_p(cp.cuda.get_current_stream().ptr)
+        for block in (31, 512, 4096):
+            with self.subTest(block=block):
+                xyz = np.full((4 * block + 1, 3), 1.e3)
+                xyz[:block] = 0.
+                xyz[2*block] = 0.
+                xyz[3*block-1] = (1., 0., 0.)
+                xyz[3*block:4*block] = rng.normal(size=(block, 3)) * 6.
+                xyz[-1] = env[3:6]
+                coords = cp.asarray(xyz, order='F')
+                args = (ct.c_double(np.log(cutoff)), ptr(coords), len(xyz), block,
+                        ptr(datm), len(atm), ptr(dbas), len(shells), ptr(denv), stream)
+
+                def run(func):
+                    buf = cp.full(5 * len(shells) + 2, -9, dtype=np.int8)
+                    self.assertEqual(func(ct.c_void_p(buf.data.ptr + 1), *args), 0)
+                    host = buf.get()
+                    np.testing.assert_array_equal(host[[0, -1]], [-9, -9])
+                    return host[1:-1].reshape(5, -1)
+
+                ref = run(legacy)
+                got = run(bounded)
+                self.assertTrue(((got == 0) | (got == 1)).all())
+                np.testing.assert_array_equal(got, ref)
+                self.assertFalse(got[:, 4].any())
+                self.assertFalse(got[:2, 5:7].any())
+                self.assertTrue(got[2, 5:7].all())
+                self.assertTrue(got[4, 8])
+                self.assertFalse(got[1, 8])
+
     def test_shell_screening(self):
         """Include empty blocks, cancellations, a partial group and an active last point."""
         import ctypes
@@ -3482,6 +3647,111 @@ class DeviceKernels(unittest.TestCase):
         invalid[0] = np.iinfo(np.uint32).max
         self.assertIsNone(cf._layout(*data[:3], invalid, *data[4:]))
 
+    def test_compact_exchange_fill(self):
+        """Compare both compact spherical gathers and the full FP64 transform."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from pyscf.df import addons
+        from gpu4pyscf.df import df, _contracted_fill as cf
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        if not _supported() or not hasattr(cf.bdiv.libvhf_rys, 'exchange_fill_contracted'):
+            self.skipTest('Contracted exchange integral build unavailable')
+        mol = gto.M(atom='O 0 0 0; H 0 0 1; H 1 0 0', basis='def2-tzvpd', verbose=0)
+        aux = addons.make_auxmol(mol, 'def2-universal-jkfit')
+        opt = cf.bdiv.Int3c2eOpt(mol, aux).build()
+        f, sorting, offsets, _, ctx = opt.int3c2e_evaluator(
+            ao_pair_batch_size=1, reorder_aux=False, return_clone_context=True,
+            omega=-.3, lr_factor=1., sr_factor=.15)
+        columns = df._auxiliary_columns(opt.auxmol)
+        self.assertIsNotNone(columns)
+        original = columns[1].get()
+        _, tag, inv = df._decompose_j2c(opt.auxmol, sorting, -.3, 1., .15,
+                                       return_inv_lt=True, verify_metric=True)
+        self.assertEqual(tag, 'cd')
+        n = len(inv)
+        host_inv = inv.get()
+        height = int(np.diff(offsets).max())
+        cart = opt.auxmol.nao
+        work = cp.empty(height*cart, dtype=np.float64)
+        sph = cp.empty((height, n), dtype=np.float64)
+        dest = cp.empty((height, n), dtype=np.float64)
+        trmm = cp.cuda.cublas._onemkl().onemkl_dtrmm_lower
+
+        def project(x, out, source):
+            y = df._apply_auxiliary_columns(source, x, sph)
+            return df._trgemm_p8(inv, y, out, nout=n)
+
+        args = (opt, ctx, offsets, f, -.3, 1., .15, columns, project)
+        room = original.nbytes
+        self.assertIsNone(cf.build_compact(*args, room-1))
+        self.assertIsNone(cf.build_compact(*args[:7], None, project, room))
+        self.assertIsNone(cf.build_compact(*args[:4], .3, *args[5:], room))
+        with patch.object(cf.cp, 'asarray', side_effect=MemoryError):
+            self.assertIsNone(cf.build_compact(*args, room))
+        evaluate = cf.build_compact(*args, room)
+        self.assertIsNotNone(evaluate)
+        paths = set()
+        for i, size in enumerate(np.diff(offsets)):
+            raw = f(i)
+            expected = opt.auxmol.apply_CT_dot(raw, axis=1)
+            ref = expected.get() @ host_inv
+            block, apply = evaluate(i, work)
+            view = apply.__self__
+            self.assertIs(view.coeff, columns[2])
+            paths.add(view.index is columns[1])
+            self.assertEqual(block.shape, (int(size), cart))
+            result = apply(block, dest)
+            np.testing.assert_allclose(result.get(), ref, rtol=2.e-9, atol=1.e-10)
+            np.testing.assert_allclose(sph[:size].get(), expected.get(),
+                                       rtol=2.e-11, atol=2.e-11)
+            result = df._whiten_in_place(inv, sph[:size], trmm)
+            np.testing.assert_allclose(result.get(), ref, rtol=2.e-9, atol=1.e-10)
+        self.assertEqual(paths, {True, False})
+        np.testing.assert_array_equal(columns[1].get(), original)
+
+    def test_joined_exchange_fit(self):
+        """Exercise both layouts and the single full-width metric application."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from pyscf.df import addons
+        from gpu4pyscf.df import df, _contracted_fill as cf
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        if not _supported() or not hasattr(cf.bdiv.libvhf_rys, 'exchange_fill_contracted'):
+            self.skipTest('Contracted exchange integral build unavailable')
+        mol = gto.M(atom='O 0 0 0; H 0 0 1; H 1 0 0', basis='def2-tzvpd', verbose=0)
+        aux = addons.make_auxmol(mol, 'def2-universal-jkfit')
+        opt = cf.bdiv.Int3c2eOpt(mol, aux).build()
+        f, sorting, offsets, _, ctx = opt.int3c2e_evaluator(
+            ao_pair_batch_size=1, reorder_aux=False, return_clone_context=True,
+            omega=-.3, lr_factor=1., sr_factor=.15)
+        columns = df._auxiliary_columns(opt.auxmol)
+        self.assertIsNotNone(columns)
+        _, tag, inv = df._decompose_j2c(opt.auxmol, sorting, -.3, 1., .15,
+                                       return_inv_lt=True, verify_metric=True)
+        self.assertEqual(tag, 'cd')
+        pairs, n = int(offsets[-1]), len(inv)
+        work = cp.empty(int(np.diff(offsets).max()) * opt.auxmol.nao, dtype=np.float64)
+        out = cp.empty((pairs, n), dtype=np.float64)
+        out[:] = -7.
+        args = (opt, ctx, offsets, f, -.3, 1., .15, columns, inv)
+        room = columns[1].nbytes
+        run = df._joined_exchange_fit
+        self.assertFalse(run(*args, work, out, room-1))
+        self.assertFalse(run(*args, work[:-1], out, room))
+        self.assertFalse(run(*args, work, out[:-1], room))
+        with patch.object(df.cp, 'empty', side_effect=MemoryError):
+            self.assertFalse(run(*args, work, out, room))
+        np.testing.assert_array_equal(out.get(), -7.)
+        with patch.object(df, '_trgemm_p8', wraps=df._trgemm_p8) as multiply:
+            self.assertTrue(run(*args, work, out, room))
+            self.assertEqual(multiply.call_count, 1)
+            self.assertEqual(multiply.call_args.args[1].shape, (pairs, n))
+        expected = np.vstack([opt.auxmol.apply_CT_dot(f(i), axis=1).get()
+                              for i in range(len(offsets)-1)])
+        np.testing.assert_allclose(out.get(), expected @ inv.get(), rtol=2.e-9, atol=1.e-10)
+
     def test_local_exchange_metric(self):
         """Compare both the packed product and the unrotated gradient map."""
         from pyscf import gto
@@ -3723,6 +3993,70 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_allclose(w, np.linalg.eigvalsh(a), atol=1e-9)
         np.testing.assert_allclose(v.T @ v, np.eye(len(a)), atol=1e-10)
         np.testing.assert_allclose(a @ v, v * w, atol=1e-9)
+
+    def test_overlap_setup_cleanup(self):
+        """Charge or grid setup may fail before the first SCF update."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft import omol25, gen_grid, _omol25_scf
+
+        # Only metadata is used. No integral arrays or large solve are needed.
+        basis = 'def2-tzvpd'
+        width = gto.M(atom='C 0 0 0', basis=basis, verbose=0).nao
+        count = (3136 + width - 1) // width
+        mol = gto.M(atom=[('C', (2. * i, 0., 0.)) for i in range(count)],
+                    basis=basis, verbose=0)
+        self.assertTrue(3072 <= mol.nao <= 4096)
+        coords = np.zeros((128, 3))
+        coords[:, 1] = np.arange(128) + 2.
+        steps = ['mm', 'nuclear', 'grid3', 'grid0', 'grid1']
+
+        class SetupFailed(RuntimeError):
+            pass
+
+        def observe(label):
+            events.append(label)
+            if label == fail:
+                raise SetupFailed(label)
+
+        def plan(molecule, charges, previous=None):
+            self.assertIs(molecule, mol)
+            self.assertIsNone(previous)
+            observe('nuclear' if charges is mol else 'mm')
+            return object()
+
+        def build(grid):
+            observe('grid' + str(grid.level))
+            return grid
+
+        def start(pending):
+            self.assertIsNone(pending.handle)
+            pending.handle = 1
+            observe('start')
+
+        def finish(pending):
+            self.assertEqual(pending.handle, 1)
+            pending.handle = None
+            observe('join')
+
+        solver = _omol25_scf.OverlapSolve
+        with (patch.object(omol25.gpu_qmmm, '_PointChargeIntegrals', plan),
+              patch.object(gen_grid.Grids, 'build', build),
+              patch.object(omol25.gpu_rks.RKS, 'get_ovlp', lambda mf: cp.eye(1)),
+              patch.object(solver, 'start', start),
+              patch.object(solver, 'finish', finish)):
+            for enough in (True, False):
+                free = 64 << 30 if enough else 1 << 30
+                for i, fail in enumerate(steps):
+                    with self.subTest(fail=fail, enough=enough):
+                        events = []
+                        with patch.object(cp.cuda.runtime, 'memGetInfo', return_value=(free, 64 << 30)):
+                            with self.assertRaisesRegex(SetupFailed, fail):
+                                omol25.evaluate_omol25(mol, coords, np.ones(128))
+                        expected = steps[:i+1]
+                        if enough:
+                            expected = ['start', *expected, 'join']
+                        self.assertEqual(events, expected)
 
     def test_overlap_prefetch(self):
         from gpu4pyscf.dft._omol25_scf import OverlapSolve
@@ -4468,6 +4802,66 @@ class DeviceKernels(unittest.TestCase):
         df._cderi[0] = df._cderi[0].copy()
         self.assertIsNone(plan.align(df, coeff, cp.eye(n))[0])
 
+    def test_centered_force_projection(self):
+        """Cross-check both centered outputs and a rotated force fit."""
+        from unittest.mock import patch
+        from gpu4pyscf.df import _sparse_exchange as sx
+        from gpu4pyscf.lib.dpnp_helper import split_to_fp16_pair
+
+        if not sx._supported():
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(2394)
+        n, occ, nl = 3073, 32, 69
+        idx = np.arange(n, dtype=np.int32) * (n + 1)
+        q = rng.integers(-30000, 30000, (nl, n), dtype=np.int16)
+        scale = np.full((nl, (n+63)//64), 2.**-21, dtype=np.float32)
+        df = SimpleNamespace(_cderi_idx=[cp.asarray(idx)], _cderi=[cp.asarray(q)],
+                             _cderi_scales=[cp.asarray(scale)])
+        x = sx.Exchange.plan(df, n, occ, 4 * 2**30)
+        c = np.linalg.qr(rng.standard_normal((n, occ)))[0]
+        u = np.linalg.qr(rng.standard_normal((occ, occ)))[0]
+        a = c @ u
+        center = sx.CenteredGram.start(df, x, cp.asarray(a), 10**10)
+        self.assertTrue(center.fused)
+        self.assertIsNone(sx.CenteredGram.start(df, x, cp.asarray(a), 8 * 10**9))
+        center.scale = 2.**16
+        split = tuple(cp.empty(a.shape, dtype=np.uint16) for _ in range(2))
+        shape = (n, occ, x.block)
+        mean, delta, mh, dh = (cp.empty(shape, dtype=np.uint16) for _ in range(4))
+        buf = cp.empty(shape, dtype=np.float32)
+        out = cp.full((nl, occ, occ), np.nan, dtype=np.float32)
+        self.assertIsNone(center.plan_fit(split, 1024., buf[:-1], out))
+        with patch.object(cp, 'empty', side_effect=MemoryError):
+            self.assertIsNone(center.plan_fit(split, 1024., buf, out))
+        fit = center.plan_fit(split, 1024., buf, out)
+        self.assertIsNotNone(fit)
+        pair = fit.operands[2:4]
+        alpha = 1. / (8192. * 1024.)
+        split_to_fp16_pair(cp.asarray((a + 1.e-4).astype(np.float32)), *split, pre_scale=1024.)
+        for ib, _ in enumerate(x.blocks(df, split, 8192.)):
+            x.contract_split(center.reference[ib], delta, alpha, center.scale)
+        split_to_fp16_pair(cp.asarray(a.astype(np.float32)), *split, pre_scale=1024.)
+        for ib, (_, rows) in enumerate(x.blocks(df, split, 8192.)):
+            center.project(ib, mh, dh, alpha, out=buf)
+            with self.assertRaises(RuntimeError):
+                center.project(ib, mean, mean, alpha)
+            with self.assertRaises(ValueError):
+                center.project(ib, mean[:-1], delta, alpha)
+            for p in (None, pair):
+                center.project(ib, mean, delta, alpha, pair=p)
+                self.assertTrue(bool(cp.all(mean == mh)))
+                self.assertTrue(bool(cp.all(delta == dh)))
+            x.contract_split(mean, delta, alpha, center.scale)
+            self.assertTrue(bool(cp.all(mean == pair[0])))
+            self.assertTrue(bool(cp.all(delta == pair[1])))
+            start = ib * x.block
+            fit.apply(*pair, start, start + len(rows))
+        # Undo the occupied rotation on both indices and compare every
+        # element with the unrotated FP64 diagonal-operator reference.
+        restored = u @ out.get().astype(np.float64) @ u.T
+        ref = c.T @ ((q.astype(np.float64) * 2.**-21)[:, :, None] * c)
+        np.testing.assert_allclose(restored, ref, atol=1.e-8, rtol=3.e-5)
+
     def test_paired_exchange_stores(self):
         import ctypes
         from gpu4pyscf.df import _sparse_exchange as sx
@@ -4510,6 +4904,79 @@ class DeviceKernels(unittest.TestCase):
                 self.assertEqual(lib.spk_decode_adjacent(*args, slots, sx._stream()), 0)
                 np.testing.assert_array_equal(a.get(), h.get())
                 np.testing.assert_array_equal(b.get(), l.get())
+
+                # The compact fit uses the same destinations but has
+                # direct FP32 input, including nonsequential rows.
+                values = cp.asarray(rng.normal(0., .13, (67, n)).astype(np.float32))
+                aa, bb, hh, ll = [cp.full((slots, 64), 91, dtype=np.uint16) for _ in range(4)]
+                tail = (n, 64, take, ctypes.c_float(2.), use_rows)
+                self.assertEqual(lib.spk_pack_f32(
+                    sx._ptr(values), sx._ptr(raw), sx._ptr(aa), sx._ptr(bb),
+                    *tail, sx._stream()), 0)
+                args = (sx._ptr(values), sx._ptr(packed), sx._ptr(hh), sx._ptr(ll), *tail)
+                self.assertEqual(lib.spk_pack_adjacent(*args, 0, sx._stream()), 1)
+                self.assertEqual(lib.spk_pack_adjacent(*args, slots, sx._stream()), 0)
+                np.testing.assert_array_equal(aa.get(), hh.get())
+                np.testing.assert_array_equal(bb.get(), ll.get())
+
+    def test_compact_projection_update(self):
+        import ctypes
+        from gpu4pyscf.df import _sparse_exchange as sx
+        from unittest.mock import patch
+
+        if not sx._supported():
+            self.skipTest('PVC only')
+        lib = sx.libdpnp_helper
+        run = lib.spk_update_projection
+        rng = np.random.default_rng(9021)
+        n, nl = 769, 67
+        # Consecutive off-diagonal pairs, an incomplete row and diagonals.
+        i, j = np.tril_indices(n)
+        mask = (i - j < 23)
+        addr = (i * n + j)[mask].astype(np.int32)
+        values = rng.normal(0., .03, (nl, len(addr))).astype(np.float32)
+        for o in (20, 32):
+            df = SimpleNamespace(_cderi=[cp.asarray(values)], _cderi_idx=[cp.asarray(addr)])
+            coeff = rng.normal(0., .02, (n, o))
+            base = cp.asarray(coeff)
+            ref = sx.ProjectionReference.plan(df, base, 12 << 30)
+            self.assertIsNotNone(ref)
+            x = ref.exchange
+            self.assertTrue(x.direct and x._adjacent)
+            ref.capture(0, cp.asarray(rng.normal(size=(n, 64, o))))
+            ref.capture(1, cp.asarray(rng.normal(size=(n, 3, o))))
+            delta = ref.update(df, cp.asarray(coeff + .001 * rng.normal(size=(n, o))))
+            self.assertIsNotNone(delta)
+            calls = []
+
+            def check(*args):
+                args = list(args)
+                for k, value in ((5, args[6]), (9, 63), (16, ctypes.c_size_t(n * 64 * o - 1))):
+                    old, args[k] = args[k], value
+                    self.assertEqual(run(*args), 1)
+                    args[k] = old
+                calls.append(run(*args))
+                return calls[-1]
+
+            for k, (_, rows) in enumerate(delta.blocks(df)):
+                target = cp.empty((n, len(rows), o), dtype=np.float64)
+                with patch.object(lib, 'spk_update_projection', side_effect=check):
+                    delta.project(k, target)
+                # Explicit old projection, transpose and FP64 addition.
+                old = cp.empty_like(target)
+                x.contract(delta.temp, delta.alpha)
+                self.assertEqual(lib.spk_add_projection(
+                    sx._ptr(ref.data[k]), sx._ptr(delta.temp), sx._ptr(old),
+                    n, o, len(rows), sx._stream()), 0)
+                np.testing.assert_array_equal(old.get(), target.get())
+                if k == 0:
+                    with patch.object(lib, 'spk_update_projection', return_value=1):
+                        delta.project(k, target)
+                    np.testing.assert_array_equal(old.get(), target.get())
+                    with patch.object(lib, 'spk_update_projection', return_value=2):
+                        with self.assertRaises(RuntimeError):
+                            delta.project(k, target)
+            self.assertEqual(calls, [0])
 
     def test_coarse_exchange_rows(self):
         from gpu4pyscf.df._sparse_exchange import Exchange, _supported

@@ -814,7 +814,15 @@ class Grids(lib.StreamObject):
         _bas_gpu = cp.asarray(_sorted_mol._bas, dtype=np.int32)
         _env_gpu = cp.asarray(_sorted_mol._env, dtype=np.float64)
 
-        err = libgdft.GDFTscreen_index(
+        screen = libgdft.GDFTscreen_index
+        if (getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                and coords.shape == (ngrids, 3) and coords.dtype == np.float64
+                and _atm_gpu.shape == (mol.natm, 6) and _bas_gpu.shape == (nbas, 8)
+                and _env_gpu.ndim == 1 and coords.flags.f_contiguous
+                and _atm_gpu.flags.c_contiguous and _bas_gpu.flags.c_contiguous
+                and _env_gpu.flags.c_contiguous):
+            screen = getattr(libgdft, 'GDFTscreen_index_bounded', screen)
+        err = screen(
             ctypes.cast(non0shl_mask.data.ptr, ctypes.c_void_p),
             ctypes.c_double(np.log(cutoff)),
             ctypes.cast(coords.data.ptr, ctypes.c_void_p),

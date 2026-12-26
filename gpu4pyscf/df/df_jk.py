@@ -823,8 +823,23 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 not with_j and hermi == 1 and n_dm == nspin == 1 and
                 hasattr(dms, 'mo_coeff') and not hasattr(dms, 'symmetrize')):
             naux = dfobj._cderi[dev_id].shape[0]
-            if get_avail_mem(exclude_memory_pool=True) > 16*naux*nocc**2 + 2e9:
-                occupied_fit = cp.empty((naux, nocc, nocc), dtype=cderi_dt)
+            capacity = get_avail_mem(exclude_memory_pool=True)
+            # The centered reference is released before the FP64 gradient.
+            # Reserve that workspace across both phases and check space for
+            # the live FP32 fit separately. No credit for other caches.
+            cache = getattr(dfobj, '_centered_gram', None)
+            credit = 0
+            if (cache is not None and cache.fused and cache.exchange is sparse
+                    and cderi_dt == numpy.float32 and _use_split_fp16):
+                credit = cache.reference.nbytes
+            cache = None
+            if (capacity + credit > 16*naux*nocc**2 + 2.e9 and
+                    (not credit or capacity > 4*naux*nocc**2 + 5.e9)):
+                try:
+                    occupied_fit = cp.empty((naux, nocc, nocc), dtype=cderi_dt)
+                except cp.cuda.memory.OutOfMemoryError:
+                    # The force code can rebuild from the original integrals.
+                    occupied_fit = None
                 occ_start = 0
         _used_syrk = False
         vk_cross = None
@@ -914,6 +929,12 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     _split_tf32(fl_c, fl_hi, fl_lo)
                     fl_hi_lo[(s, i0)] = (fl_hi, fl_lo)
 
+        centered_pair = None
+        if center is not None and occupied_fit is not None:
+            split_fit = center.plan_fit(
+                fl_hi_lo[0, 0], _fp16_sc_fl[0, 0], buf, occupied_fit)
+            if split_fit is not None:
+                centered_pair = split_fit.operands[2:4]
         selected = offsets = partial_gram = None
         coarse = False
         if update is not None:
@@ -996,8 +1017,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                 if save_gram is not None:
                                     r_hi = save_gram.reference[ib]
                                 if center is not None:
-                                    center.project(ib, r_hi, r_lo, a1,
-                                                   out=rhok if occupied_fit is not None else None)
+                                    keep = occupied_fit is not None and centered_pair is None
+                                    center.project(ib, r_hi, r_lo, a1, out=rhok if keep else None,
+                                                   pair=centered_pair)
                                 elif scale is None:
                                     sparse.contract(rhok, a1, coarse=leading)
                                 else:
@@ -1016,7 +1038,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     start = offsets[ib]
                                     stop = start + len(cderi_tril)
                                     if split_fit is not None:
-                                        split_fit.apply(r_hi, r_lo, start, stop)
+                                        hi, lo = centered_pair or (r_hi, r_lo)
+                                        split_fit.apply(hi, lo, start, stop)
                                     else:
                                         from gpu4pyscf.df._sparse_exchange import project_occupied
                                         fit_work = project_occupied(
@@ -1264,7 +1287,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                         return None
                     vk = center.gram.copy()
                     _used_syrk = True
-                    if occupied_fit is not None:
+                    if occupied_fit is not None and centered_pair is None:
                         center.restore(occupied_fit, rotation)
                 vkc64 = vk_cross.astype(numpy.float64)
                 vk += vkc64 + vkc64.transpose(0, 1, 3, 2)
@@ -1282,6 +1305,10 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             prediction.complete(vk)
         if occupied_fit is not None and occ_start == naux:
             dfobj._occupied_fit = (occupied_fit, dm_factor_l.reshape(nao, nocc).copy())
+            if centered_pair is not None:
+                # Both occupied indices now use C U. Supply U to the force
+                # contraction so it can work in that basis throughout.
+                dfobj._occupied_fit += (rotation,)
         return vj, vk
 
     def proc():

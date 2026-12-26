@@ -11,16 +11,19 @@ using namespace sycl::ext::intel::esimd;
 using H = sycl::half;
 using U = uint32_t;
 
-// An explicit SIMD work-item computes 32 occupied rows by 32 auxiliaries
+// An explicit SIMD work-item computes 16 or 32 occupied rows by 32 auxiliaries
 // for one AO. The two halves of the same 64-auxiliary panel are adjacent.
 // A has contiguously packed rows of 16 half values. B interleaves the two
 // halves of each reduction pair, one uint32_t per auxiliary per pair.
-template <bool leading, bool keep>
+template <bool leading, bool keep, bool centered = false, bool update = false>
 void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl, const int *meta,
-             uint16_t *high, uint16_t *low, float *out, int n, int occ, float alpha, float scale) {
-    constexpr int R = 4, C = 2;
+             uint16_t *high, uint16_t *low, float *out, int n, int occ, float alpha, float scale,
+             const uint16_t *reference = nullptr, uint16_t *mean = nullptr,
+             uint16_t *delta = nullptr, const double *anchor = nullptr, double *result = nullptr) {
+    static_assert(!update || (!leading && !keep && !centered));
+    constexpr int R = update ? 2 : 4, C = 2, M = 8 * R;
     int pitch = (occ + 15) / 16 * 16;
-    int tiles = (occ + 31) / 32 * 2;
+    int tiles = (occ + M - 1) / M * 2;
     int total = n * tiles;
     size_t local = n < 2048 ? 8 : 16;
     q.parallel_for(
@@ -30,7 +33,7 @@ void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl,
             if (id >= total)
                 return;
             int row = id / tiles, rem = id % tiles;
-            int i = (rem / 2) * 32, j = (rem % 2) * 32;
+            int i = (rem / 2) * M, j = (rem % 2) * 32;
             simd<int, 4> keys = block_load<int, 4>(meta + row * 4, properties{alignment<16>});
             int dest = keys[0], a0 = keys[1], b0 = keys[2], k = keys[3];
             // ESIMD surface width, pitch (bytes) and height are all minus one.
@@ -64,7 +67,7 @@ void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl,
                                 prefetch<U, 64>(al + next, pa);
                         }
                     }
-                    int col = j + 16 * ((i / 32) % 2);
+                    int col = j + 16 * ((i / M) % 2);
                     prefetch_2d<U, 16, 8>(bh, sw, sh, sw, col, by + 16, props);
                     if constexpr (!leading)
                         prefetch_2d<U, 16, 8>(bl, sw, sh, sw, col, by + 16, props);
@@ -111,10 +114,52 @@ void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl,
 #pragma unroll
                 for (int b = 0; b < C; b++) {
                     simd<float, 128> val = (s[a][b] + ds[a][b] * (1.f / 1024.f)) * alpha;
-                    if constexpr (keep)
+                    if constexpr (update) {
+                        // Apply the scaled change in FP64, transposing to
+                        // the occupied-action layout [AO, auxiliary, orbital].
+                        const int o = i + 8 * a;
+                        if (o >= occ)
+                            continue;
+#pragma unroll
+                        for (int c = 0; c < 16; ++c) {
+                            size_t p = base + size_t(j + 16 * b + c) * occ + o;
+                            if (o + 8 <= occ) {
+                                simd<float, 8> u = val.template select<8, 16>(c);
+                                simd<double, 8> d = u;
+                                auto r = block_load<double, 8>(anchor + p, properties{alignment<32>});
+                                block_store<double, 8>(result + p, r + d, properties{alignment<32>});
+                            } else {
+                                // The entry point admits only multiples of four.
+                                simd<float, 4> u = val.template select<4, 16>(c);
+                                simd<double, 4> d = u;
+                                auto r = block_load<double, 4>(anchor + p, properties{alignment<32>});
+                                block_store<double, 4>(result + p, r + d, properties{alignment<32>});
+                            }
+                        }
+                        continue;
+                    }
+                    if constexpr (keep && !centered)
                         store_2d<float, 16, 8>(out + base, 255, occ - 1, 255, j + 16 * b, i + 8 * a,
                                                val);
                     val *= scale;
+                    if constexpr (centered) {
+                        // Form the two terms in R R.T - H H.T in the same
+                        // registers as R. On the force pass retain R as well.
+                        auto h = load_2d<uint16_t, 16, 8>(reference + base, 127, occ - 1, 127,
+                                                        j + 16 * b, i + 8 * a, props);
+                        simd<H, 128> ref = h.template bit_cast_view<H>();
+                        simd<float, 128> anchor = ref;
+                        simd<float, 128> d = val - anchor;
+                        simd<H, 128> m = anchor + .5f * d, d64 = d * 64.f;
+                        simd<uint16_t, 128> mb = m.template bit_cast_view<uint16_t>();
+                        simd<uint16_t, 128> db = d64.template bit_cast_view<uint16_t>();
+                        store_2d<uint16_t, 16, 8>(mean + base, 127, occ - 1, 127, j + 16 * b,
+                                                  i + 8 * a, mb);
+                        store_2d<uint16_t, 16, 8>(delta + base, 127, occ - 1, 127, j + 16 * b,
+                                                  i + 8 * a, db);
+                        if constexpr (!keep)
+                            continue;
+                    }
                     // Match _split_f32_to_fp16_pair_scaled. Keep the subnormal
                     // part entirely in the residual. Decode the high part as
                     // integer fields to preserve the rounding before subtraction.
@@ -158,6 +203,84 @@ bool pvc_project_exchange(sycl::queue &q, const void *ai, const void *aj, const 
     else
         project<false, false>(q, ah, al, bh, bl, meta, high, low, out, n, occ, alpha, scale);
     return true;
+}
+
+// Full auxiliary panels of the compact FP32 exchange path. Exchange.plan
+// binds the trusted AO metadata to the packed coefficient and integral rows.
+// Return 1 only when no device work has been submitted.
+extern "C" int spk_update_projection(
+    const uint32_t *ah, const uint32_t *al, const uint32_t *bh, const uint32_t *bl, const int *meta,
+    const double *anchor, double *result, int n, int occ, int nl, int rows_a, int rows_b,
+    float alpha, size_t a, size_t b, size_t keys, size_t count, size_t capacity, sycl::queue &q) {
+    if (!ah || !al || !bh || !bl || !meta || !anchor || !result || n < 64 || n > 1600 ||
+        occ < 4 || occ > 256 || occ % 4 || nl != 64 || rows_a < 16 || rows_b < 16 ||
+        rows_a % 16 || rows_b % 16 || rows_a > (1 << 24) || rows_b > (1 << 24) ||
+        a != size_t(rows_a) * ((occ + 15) / 16 * 16) || b != size_t(rows_b) * 64 ||
+        keys != size_t(n) * 4 || count != size_t(n) * occ * 64 || capacity != count ||
+        !(alpha > 0.f) || !sycl::isfinite(alpha))
+        return 1;
+    const uintptr_t ptr[] = {uintptr_t(ah), uintptr_t(al), uintptr_t(bh), uintptr_t(bl),
+                             uintptr_t(meta), uintptr_t(anchor), uintptr_t(result)};
+    const size_t bytes[] = {2*a, 2*a, 2*b, 2*b, 4*keys, 8*count, 8*capacity};
+    for (int i = 0; i < 7; ++i) {
+        if ((ptr[i] & 63) || ptr[i] + bytes[i] < ptr[i])
+            return 1;
+        for (int j = 0; j < i; ++j)
+            if (ptr[i] >= ptr[j] ? ptr[i] - ptr[j] < bytes[j] : ptr[j] - ptr[i] < bytes[i])
+                return 1;
+    }
+    try {
+        if (!q.is_in_order())
+            return 1;
+        project<false, false, false, true>(q, ah, al, bh, bl, meta, nullptr, nullptr, nullptr,
+                                          n, occ, alpha, 1.f, nullptr, nullptr, nullptr, anchor,
+                                          result);
+        return 0;
+    } catch (const sycl::exception &) {
+        return 2;
+    }
+}
+
+// Same trusted AO row plan as pvc_project_exchange. The reference, mean,
+// delta and optional force panels each hold n * occ * 64 half values.
+// Metadata is bound to both operand strides by Exchange.plan on the host.
+extern "C" int spk_centered_split(
+    const uint32_t *ah, const uint32_t *al, const uint32_t *bh, const uint32_t *bl, const int *meta,
+    const uint16_t *reference, uint16_t *mean, uint16_t *delta, uint16_t *high, uint16_t *low,
+    int n, int occ, int nl, float alpha, float scale, int rows_a, int rows_b, size_t a, size_t b,
+    size_t keys, size_t panel, size_t capture, sycl::queue &q) {
+    if (!ah || !al || !bh || !bl || !meta || !reference || !mean || !delta || !!high != !!low ||
+        n < 1 || n > 4096 || occ < 32 || occ > 512 || occ % 32 || nl != 64 ||
+        rows_a <= 0 || rows_b <= 0 || rows_a % 16 || rows_b % 16 ||
+        a != size_t(rows_a) * occ || b != size_t(rows_b) * 64 || a >= (1u << 31) ||
+        b >= (1u << 31) || keys != size_t(n) * 4 || panel != size_t(n) * occ * 64 ||
+        capture != (high ? panel : 0) || !(alpha > 0.f) || !(scale > 0.f) ||
+        !sycl::isfinite(alpha) || !sycl::isfinite(scale) || uintptr_t(meta) % 16 ||
+        (uintptr_t(ah) | uintptr_t(al) | uintptr_t(bh) | uintptr_t(bl) | uintptr_t(reference) |
+         uintptr_t(mean) | uintptr_t(delta) | uintptr_t(high) | uintptr_t(low)) % 64)
+        return 1;
+    const uintptr_t ptr[] = {uintptr_t(ah),       uintptr_t(al),    uintptr_t(bh),   uintptr_t(bl),
+                             uintptr_t(meta),     uintptr_t(reference), uintptr_t(mean),
+                             uintptr_t(delta),    uintptr_t(high), uintptr_t(low)};
+    const size_t bytes[] = {2 * a, 2 * a, 2 * b, 2 * b, 4 * keys, 2 * panel,
+                            2 * panel, 2 * panel, 2 * capture, 2 * capture};
+    for (int i = 6; i < (high ? 10 : 8); ++i)
+        for (int j = 0; j < i; ++j)
+            if (ptr[i] >= ptr[j] ? ptr[i] - ptr[j] < bytes[j] : ptr[j] - ptr[i] < bytes[i])
+                return 1;
+    try {
+        if (!q.is_in_order())
+            return 1;
+        if (high)
+            project<false, true, true>(q, ah, al, bh, bl, meta, high, low, nullptr, n, occ, alpha,
+                                       scale, reference, mean, delta);
+        else
+            project<false, false, true>(q, ah, al, bh, bl, meta, nullptr, nullptr, nullptr, n, occ,
+                                        alpha, scale, reference, mean, delta);
+        return 0;
+    } catch (const sycl::exception &) {
+        return 2;
+    }
 }
 
 // Restricted K force fit.  The sparse projection already supplies
