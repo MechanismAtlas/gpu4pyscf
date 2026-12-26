@@ -2,11 +2,104 @@
 
 **Keep the proposed labels separate from OMol25.** The six-system
 tests check the accelerated solver against the specified FP64
-calculation. Only four of 2,156 independent FP64 controls met both
-absolute limits against the stored labels. On 1,910 inputs the two
+calculation. Only four of 3,308 independent FP64 controls met both
+absolute limits against the stored labels. On 2,985 inputs the two
 references are too far apart for any result to meet both sets of
 tolerances. These deliberately varied panels do not estimate the
 fraction of the full dataset that would pass.
+
+## Independent pairs from 384 neutral singlets
+
+The fixed-grid solver reproduced the FP64 controls on all 384 frames.
+**No frame met both absolute limits against the published labels** with
+either solver. The energy ordering nevertheless agreed with the stored
+labels in all 192 pairs. This ordering result cannot establish agreement
+of individual energies or gradients.
+
+We selected disjoint pairs from training geometries without using energies
+or forces. Each pair shares a composition, charge and multiplicity. The 180
+composition keys, all frame IDs and all sets of nuclear positions were new
+relative to the earlier panels. The eligible pool contained only neutral
+singlets. For 64 pairs we could match the element-labelled graphs obtained
+by joining atoms within 1.25 times the sum of their covalent radii. Of
+these, 62 preserved atom order and 45 admitted a common mapping at 1.15,
+1.25 and 1.35 times that sum. Geometric connectivity is a proxy. The
+other 128 pairs may describe different bonding patterns.
+
+| FP64 vs published | Compared | Energy passes | Force passes | Both pass | Energy conflicts | Force conflicts | Either conflict |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Earlier panels | 2,924 | 12 | 1,414 | 4 | 2,614 | 207 | 2,635 |
+| New paired set | 384 | 0 | 215 | 0 | 350 | 5 | 350 |
+| **Total** | **3,308** | **12** | **1,629** | **4** | **2,964** | **212** | **2,985** |
+
+The accelerated run used the staged Dock530 build. The largest
+differences from the fixed-grid FP64 results were 0.001949 meV/atom
+and 1.693 meV/Å. The largest differences between FP64 and the published
+labels were 1.070 meV/atom and 14.758 meV/Å. The comparisons below use
+absolute errors in **total energy differences** in meV per pair, without
+subtracting any fitted offsets. Each pair contributes once. The 64 graph
+matches form a subset of the 192 pairs.
+
+| Comparison | Pairs | Mean absolute gap error (meV) | Maximum gap error (meV) | Reversed order |
+|---|---:|---:|---:|---:|
+| Accelerated vs FP64 | 192 | 0.00360 | 0.02912 | 0 |
+| FP64 vs published | 192 | 0.98419 | 6.45671 | 0 |
+| Accelerated vs published | 192 | 0.98330 | 6.45076 | 0 |
+| Accelerated vs FP64, graph matches | 64 | 0.00172 | 0.01133 | 0 |
+| FP64 vs published, graph matches | 64 | 0.53861 | 2.38715 | 0 |
+| Accelerated vs published, graph matches | 64 | 0.53872 | 2.39388 | 0 |
+
+The smallest absolute published gap was 2.46147 meV. No pair was tied.
+The solver comparison uses the certification conversion constants.
+Comparisons with published values use ASE 2014 units. The ordered input
+SHA-256 is `1631b93a1d48b68a24f85f2bf0dbb183a7fd4ea342df7a54eacde35ff770831e`.
+The pair manifest SHA-256 is
+`e22ba22a13d4629660dd56590c4eb75e9d693e57a39202f6629ca192d43fc464`.
+PBS job 9264314 used log prefix
+`022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1z` with
+`jk0_Pairs534` and four independent FP64 batches
+`jka_Ref534` through `jkd_Ref534`.
+
+## Independent fixed-grid check on 768 further singlets
+
+The second set contains 660 neutral molecules, 72 cations and 36 anions.
+All are training geometries. We froze 192 inputs per memory class and
+ran the accelerated solver before scoring the FP64 references. Selection
+used no energies or forces. Each composition, charge and multiplicity
+combination is unique within the set and absent from the 2,156 earlier
+structures. IDs and sets of nuclear positions are also disjoint.
+
+| Comparison on the second set | Both pass | Median absolute energy error (meV/atom) | Maximum energy error (meV/atom) | Median largest force error (meV/Å) | Maximum force error (meV/Å) |
+|---|---:|---:|---:|---:|---:|
+| Cairn486 vs FP64 | 768/768 | 0.000537 | 0.004447 | 0.583 | 4.210 |
+| FP64 vs published labels | 0/768 | 0.415940 | 1.985788 | 5.211 | 86.710 |
+| Cairn486 vs published labels | 0/768 | 0.416012 | 1.986956 | 5.210 | 86.726 |
+
+We used the original certification units to compare solvers and ASE 2014
+for the direct label comparison. Both calculations converged on every
+input. Only one accelerated frame had a force deviation greater than
+3 meV/Å against FP64. Its largest component differed by 4.210 meV/Å.
+It was retained in every statistic.
+
+| FP64 vs published | Compared | Energy passes | Force passes | Both pass | Energy conflicts | Force conflicts | Either conflict |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Earlier panels and first set | 2,156 | 10 | 1,060 | 4 | 1,895 | 166 | 1,910 |
+| Second set | 768 | 2 | 354 | 0 | 719 | 41 | 725 |
+| **Total** | **2,924** | **12** | **1,414** | **4** | **2,614** | **207** | **2,635** |
+
+Here a conflict means that the distance between the two references is
+at least the sum of the two allowed errors after converting both to
+the same units. No prediction can satisfy both strict inequalities in
+that case. Other structures can still fail the direct comparison.
+
+The ordered input SHA-256 is
+`aec4339f7445c3b7b3186a79c9c2792eacb28c7247292a3757bbbde140e86b5f`.
+The log prefix is
+`022mja9z00fj1d807lk638qf343zjl9449z3n83htzfcm1z`. Use
+`ibr_Unseen486`, with FP64 blocks `ja_Ref465` through `jh_Ref465`.
+The separate `ch0_Proof465` predictions on the same geometries passed
+768/768 against those controls. Each geometry contributes once to
+the counts above.
 
 ## Fixed-grid check on 768 new singlets
 
