@@ -102,7 +102,8 @@ def classify(line, plan, check):
         raise ValueError('Use geometry-only inputs from labels.py prepare')
     check(g)
     k, cost = bucket(g, plan['workers'], plan['grid_response'])
-    # Match the fixed cost in pool.tile_limits. This is only a dispatch estimate.
+    # Version 1 records this cost in the manifest. Keep its rank assignment
+    # reproducible when the node-local pool changes its worker estimates.
     return g, k, cost + 300_000_000
 
 

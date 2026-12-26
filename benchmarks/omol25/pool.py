@@ -85,9 +85,10 @@ def tile_limits(levels, tiles):
     smaller classes after its unused processes have exited. Always round
     up, so even a single job in the largest class can be dispatched.
     """
-    # Allow for work per frame that does not scale with the integral
-    # tensor. The fixed term is comparable to about 530 x 530 x 1060.
-    costs = {k: sum(w + 300_000_000 for w, _, _ in queue)
+    # Include the cost of setup, quadrature and gradients. Using the
+    # integral tensor alone can leave too few tiles for a long queue of
+    # smaller molecules. This estimate only sets initial worker counts.
+    costs = {k: sum(w + 600_000_000 for w, _, _ in queue)
              for k, queue in levels.items() if queue}
     total = sum(costs.values())
     limits = [0] * tiles

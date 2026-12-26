@@ -169,6 +169,18 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(pipes[0][1].send.call_args.args[0]['id'], '2')
         pipes[1][1].send.assert_not_called()
 
+    def test_tile_limits_allow_for_setup(self):
+        # 100 large jobs and 150 small ones. The small jobs account for
+        # 120 of 680 cost units after allowing for per-frame work.
+        q = {1: [(5_000_000_000, -i, {}) for i in range(100)],
+             6: [(200_000_000, -i, {}) for i in range(150)]}
+        original = {k: list(rows) for k, rows in q.items()}
+        limits = pool.tile_limits(q, 12)
+        self.assertEqual(sorted(limits), [1] * 9 + [6] * 3)
+        self.assertEqual([i for i, k in enumerate(limits) if k == 6], [0, 1, 6])
+        self.assertEqual(q, original)
+        self.assertEqual(pool.tile_limits({6: q[6]}, 12), [6] * 12)
+
     def test_complete_shard_limits(self):
         # Three classes with work shares of 1 / 4, 1 / 2, 1 / 4.
         q = {k: [(50, i, {}) for i in range(n)]
