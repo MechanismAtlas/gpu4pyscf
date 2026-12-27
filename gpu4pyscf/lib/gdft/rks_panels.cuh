@@ -522,12 +522,6 @@ namespace staged_ao {
 // Fused PVC density evaluation leaves the old 5 * block density scratch
 // idle. When the shell table fits, reserve only seven doubles per sorted
 // shell. Build the table afresh on the same queue before each integration.
-struct Shell {
-    double x, y, z, a0, c0;
-    int angular, nprim, exp, coeff;
-};
-static_assert(sizeof(Shell) == 7 * sizeof(double) && alignof(Shell) <= alignof(double));
-
 static bool prepare(sycl::queue &q, const GTOValEnvVars &env, const int *bas,
                     const int *global, int runs, Shell *table)
 {
@@ -554,8 +548,7 @@ static bool prepare(sycl::queue &q, const GTOValEnvVars &env, const int *bas,
 }
 
 // A work item shares shell metadata across two points 256 columns apart.
-// The radial sum still follows primitive order in FP64. The directional
-// Hessian and the three per-subgroup sums use the existing derivative path.
+// The radial sum still follows primitive order in FP64.
 static void values(sycl::queue &q, const BasOffsets &block, const double *env,
                    const Shell *table, int grid_step, int axis_step, bool packed)
 {
@@ -680,8 +673,17 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
             // subgroup follow the four AO planes needed by the potential.
             auto add = packed ? spherical_panel<true, true, false, true>
                               : spherical_panel<true, false, false, true>;
+            const staged_ao::Shell *table = nullptr;
+#ifdef GPU4PYSCF_PVC_RKS
+            if (staged) {
+                // fused_density leaves the table in rho untouched.
+                table = reinterpret_cast<const staged_ao::Shell *>(w.rho);
+                add = packed ? spherical_panel<true, true, false, true, true>
+                             : spherical_panel<true, false, false, true, true>;
+            }
+#endif
             if (!add(queue, data, env, global, p.offsets, runs, bas, grid_step, axis_step,
-                     nullptr, f.projected, w.ao + size_t(4) * n * g, p.idx, f.gradient))
+                     nullptr, f.projected, w.ao + size_t(4) * n * g, p.idx, f.gradient, table))
                 return 1;
         }
         if constexpr (action) {

@@ -462,6 +462,19 @@ def _centered_order(mol, coords, block):
     return _balanced_order(keys.T, block)
 
 
+def _spatial_order(grid, mol):
+    """Use smaller AO blocks only if their atom-centered partition succeeded."""
+    target = getattr(grid, '_centered_block', None)
+    fallback = getattr(grid, '_spatial_block', None)
+    idx = _centered_order(mol, grid.coords, target)
+    if target is not None and fallback is not None and target != fallback:
+        # Keep the original width for a low-memory or legacy-library rebuild.
+        grid._rks_block_size = target if idx is not None else fallback
+    if idx is None:
+        idx = _balanced_order(grid.coords, fallback)
+    return idx
+
+
 def atomic_group_grids(mol, coords):
     '''
     partition the entire space based on atomic position
@@ -697,9 +710,7 @@ class Grids(lib.StreamObject):
                     self.atm_idx = cupy.hstack([self.atm_idx, cupy.full(padding, -1, dtype=numpy.int32)])
 
             if sort_grids:
-                idx = _centered_order(mol, self.coords, getattr(self, '_centered_block', None))
-                if idx is None:
-                    idx = _balanced_order(self.coords, getattr(self, '_spatial_block', None))
+                idx = _spatial_order(self, mol)
                 if idx is None:
                     idx = atomic_group_grids(mol, self.coords)
                 self.coords = self.coords[idx]

@@ -500,8 +500,67 @@ def _padded_eigh(a, size):
     return e[:n], v[:n, :n]
 
 
+def _eigenpair_layout(x, n):
+    """Require a physical square block with one unit stride, allowing padding."""
+    if x.shape != (n, n) or x.dtype != np.float64:
+        return None
+    ptr = getattr(x.data, 'ptr', 0)
+    if not ptr or ptr % 8:
+        return None
+    row, col = x.strides
+    for leading, unit, trans in ((row, col, 1), (col, row, 0)):
+        if unit == 8 and n*8 <= leading <= 16384*8 and leading % 8 == 0:
+            return ptr, leading // 8, trans
+
+
+def _eigenpair_check(kernel, a, w, v, overlap):
+    """Fast acceptance only. Retain both independent FP64 products and all rows."""
+    import ctypes as ct
+
+    n = len(w)
+    if (not 1 <= n <= 4096 or w.dtype != np.float64 or w.shape != (n,)
+            or w.strides != (8,) or not getattr(w.data, 'ptr', 0) or w.data.ptr % 8):
+        return False
+    am, vm = _eigenpair_layout(a, n), _eigenpair_layout(v, n)
+    if am is None or vm is None:
+        return False
+    gram = v.T @ v
+    av = a @ v
+    gm, pm = _eigenpair_layout(gram, n), _eigenpair_layout(av, n)
+    if gm is None or pm is None:
+        return False
+    tmp = cp.empty(4*n, dtype=np.float64)
+    norms = np.full((4, n), np.nan, dtype=np.float64)
+    ptr = ct.c_void_p
+    status = kernel(ptr(cp.cuda.get_current_stream().ptr), n,
+                    ptr(am[0]), *am[1:], ptr(vm[0]), *vm[1:], ptr(w.data.ptr),
+                    ptr(gm[0]), *gm[1:], ptr(pm[0]), *pm[1:], ptr(tmp.data.ptr),
+                    ct.c_size_t(tmp.size), ptr(norms.ctypes.data))
+    if status == 3:
+        raise RuntimeError('SYCL eigenpair verification failed')
+    if status or not np.isfinite(norms).all() or (norms < 0.).any():
+        return False
+    with np.errstate(over='ignore'):
+        orth, residual, scaled, mag = np.sqrt(np.sum(norms, axis=1))
+        if not np.isfinite(orth + residual + scaled + mag):
+            return False
+    # Leave a ten percent margin. Near either cutoff the original verifier
+    # decides, so a different reduction order cannot promote borderline data.
+    return bool(orth + residual / (1. + mag) < .9e-8 and (not overlap or scaled < .9e-5))
+
+
 def _valid_eigenpairs(a, w, v, *, overlap=False):
     """Check every vector in working precision before accepting a solve."""
+    if getattr(cp, '__gpu4pyscf_cupy_facade__', False):
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+        kernel = getattr(libonemkl, 'onemkl_eigenpair_norms', None)
+        if kernel is not None:
+            try:
+                if _eigenpair_check(kernel, a, w, v, overlap):
+                    return True
+            except cp.cuda.memory.OutOfMemoryError:
+                # Drop partially allocated temporaries before the existing check.
+                pass
     gram = cp.linalg.norm(v.T @ v - cp.eye(len(a)))
     error = a @ v - v * w
     residual = cp.linalg.norm(error) / (1. + cp.linalg.norm(w))
@@ -538,12 +597,97 @@ class OverlapSolve:
         self.s = s
         self.exchange = exchange
         self.handle = None
+        self._staged = None
+
+    @staticmethod
+    def _can_stage(mf):
+        # A user or embedding-specific overlap must go through get_ovlp.
+        from gpu4pyscf.scf.hf import SCF
+        return (getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+                and getattr(mf.get_ovlp, '__func__', None) is SCF.get_ovlp
+                and not mf.mol.cart)
+
+    @classmethod
+    def stage(cls, mf):
+        """Reuse the molecular Cartesian overlap buffer for the first solve.
+
+        The integral and transformation consume the raw matrix on the parent
+        stream. The native solve waits on its barrier before using scratch.
+        The transformed overlap has its own storage for independent checks.
+        """
+        import ctypes as ct
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl as lib
+        from gpu4pyscf.pbc.gto.int1e import Mole, _check_opt
+
+        mol = mf.mol
+        n = mol.nao
+        if (not cls._can_stage(mf) or not isinstance(mol, Mole)
+                or _async_eigh_size(n) != n
+                or not hasattr(libdpnp_helper, 'transpose_dsum')
+                or not all(hasattr(lib, 'onemkl_dsyevd_' + k)
+                           for k in ('start', 'finish', 'workspace'))):
+            return None
+        lib.onemkl_dsyevd_workspace.restype = ct.c_int64
+        need = lib.onemkl_dsyevd_workspace(n)
+        if not n*n <= need <= 8*n*n:
+            return None
+        q = cp.cuda.get_current_stream().ptr
+        try:
+            # Same molecular branch and precision as int1e_ovlp, with buf.
+            opt = _check_opt(mol, 1, None, None, 1.e-4)
+            if len(opt.bvkmesh_Ls) != 1 or not 0 < opt.cell.nao**2 <= need:
+                return None
+            work = cp.empty(need, dtype=np.float64)
+            s = opt.intor('PBCint1e_ovlp', 1, (0, 0), buf=work)
+        except cp.cuda.memory.OutOfMemoryError:
+            return None
+        job = cls(s)
+        if (s.shape == (n, n) and s.dtype == np.float64 and s.flags.c_contiguous
+                and (s.data.ptr + s.nbytes <= work.data.ptr
+                     or work.data.ptr + work.nbytes <= s.data.ptr)):
+            job._staged = (q, work)
+        return job
+
+    @staticmethod
+    def _private_copy(s, q):
+        """Form (S + S.T) * .5 without temporary square allocations."""
+        import ctypes as ct
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+
+        v = cp.empty(s.shape, dtype=np.float64)
+        rt = cp.cuda.runtime
+        rt.memcpy(v.data.ptr, s.data.ptr, s.nbytes, rt.memcpyDeviceToDevice)
+        status = libdpnp_helper.transpose_dsum(
+            ct.c_void_p(v.data.ptr), ct.c_int(len(s)), ct.c_int(1), ct.c_int(1), ct.c_void_p(q))
+        if status:
+            raise RuntimeError('SYCL overlap symmetrization failed')
+        cp.multiply(v, .5, out=v)
+        return v
+
+    def start_for_setup(self, reserve):
+        """Submit mandatory work first, then measure room for concurrent setup."""
+        if self._staged is None and cp.cuda.runtime.memGetInfo()[0] <= reserve:
+            return False
+        try:
+            self.start()
+        except cp.cuda.memory.OutOfMemoryError:
+            pass
+        else:
+            if self.handle is not None and cp.cuda.runtime.memGetInfo()[0] > reserve:
+                return True
+        # Join before releasing any buffer. Retry after eager setup with
+        # the original private matrix and ordinary scratch allocation.
+        self.finish()
+        self._staged = self.v = self.w = self.scratch = None
+        return False
 
     def start(self):
         import ctypes as ct
         from gpu4pyscf.lib.onemkl_lapack import libonemkl as lib
         if self.handle is not None:
             raise RuntimeError('Overlap solve already in progress')
+        staged, self._staged = self._staged, None
         if self.s.dtype != np.float64 or not hasattr(lib, 'onemkl_dsyevd_start'):
             return
         s = self.s
@@ -556,9 +700,16 @@ class OverlapSolve:
             return
 
         # The native solve overwrites the columns of a private FP64 buffer.
-        self.v = cp.ascontiguousarray(_extend_symmetric((s + s.T) * .5, size))
-        self.w = cp.empty(size, dtype=np.float64)
-        self.scratch = cp.empty(need, dtype=np.float64)
+        if (staged is not None and staged[0] == cp.cuda.get_current_stream().ptr
+                and size == n and not self.exchange and staged[1].size == need):
+            self.v = self._private_copy(s, staged[0])
+            self.w = cp.empty(size, dtype=np.float64)
+            self.scratch = staged[1]
+        else:
+            staged = None
+            self.v = cp.ascontiguousarray(_extend_symmetric((s + s.T) * .5, size))
+            self.w = cp.empty(size, dtype=np.float64)
+            self.scratch = cp.empty(need, dtype=np.float64)
         self.lib = lib
         self.handle = lib.onemkl_dsyevd_start(
             size, ct.c_void_p(self.v.data.ptr), ct.c_void_p(self.w.data.ptr),
@@ -969,10 +1120,10 @@ class CoarseExchange:
     exchange nor coarse DIIS history is used to check convergence.
     """
 
-    def __init__(self, mf, state):
+    def __init__(self, mf, state, overlap=None):
         self.full = mf.get_k
         self.state = state
-        self.s = mf.get_ovlp()
+        self.s = mf.get_ovlp() if overlap is None else overlap
         self.anchor = None
         self.root = self.weight = None
         self.initial_range = None

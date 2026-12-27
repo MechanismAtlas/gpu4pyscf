@@ -311,6 +311,123 @@ extern "C" int spk_decode_adjacent(const int16_t *q, const float *scales, const 
                                   rows, slots, stream);
 }
 
+// Four adjacent int16 values share a scale, including for the narrowest
+// (four-pair) groups. Retain the original 32-pair map and VNNI store order.
+namespace sp_k {
+template<bool leading>
+static int decode_quads(const int16_t *q, const float *scales, const int *loc,
+                        uint16_t *bh, uint16_t *bl, int np, int valid, int pitch,
+                        int shift, float scale, const int *rows, int slots,
+                        int height, uint32_t increment, cudaStream_t stream) {
+    using Word = std::conditional_t<leading, uint16_t, uint32_t>;
+    constexpr int stride = 34;
+    const size_t groups = 2 * ((np + 31) / 32);
+    stream.submit([&](sycl::handler &h) {
+        sycl::local_accessor<Word, 1> buf(32 * stride, h);
+        h.parallel_for(sycl::nd_range<1>(groups * 128, 128),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                int i = it.get_group_linear_id(), t = it.get_local_linear_id();
+                int p0 = (i / 2) * 32, l0 = (i % 2) * 32;
+#pragma unroll
+                for (int j = 0; j < 32; j += 16) {
+                    int x = (t % 8) * 4, y = t / 8 + j;
+                    int p = p0 + x, l = l0 + y;
+                    int16_t src[4] = {};
+                    float s = 0.f;
+                    if (p < np && l < valid) {
+                        size_t r = rows ? rows[l] : l;
+                        if (r < size_t(height)) {
+                            __builtin_memcpy(src, q + r*np + p, sizeof(src));
+                            s = scales[r*pitch + (p >> shift)];
+                        }
+                    }
+#pragma unroll
+                    for (int z = 0; z < 4; ++z) {
+                        float v = float(src[z]) * s;
+                        if constexpr (leading) {
+                            uint16_t bits = sycl::bit_cast<uint16_t>(sycl::half(v * scale));
+                            buf[y*stride + x + z] = (bits & 0x7fff) >= 1024 ? bits : 0;
+                        } else {
+                            // Preserve the scalar decoder's binary32 rounding before
+                            // subtracting the leading half. A contracted q*(s*scale)-hi
+                            // changes residual words. For normal products implement
+                            // the exact power-of-two scale in the exponent field.
+                            uint32_t bits = sycl::bit_cast<uint32_t>(v);
+                            uint32_t mag = bits & 0x7fffffffu;
+                            float a = sycl::bit_cast<float>(bits + increment);
+                            if (mag < 0x00800000u || mag >= 0x7f800000u - increment)
+                                a = v * scale;
+                            uint16_t hi, lo;
+                            _split_f32_to_fp16_pair_scaled(a, 1.f, hi, lo);
+                            buf[y*stride + x + z] = hi | (uint32_t(lo) << 16);
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                for (int j = 0; j < 32; j += 4) {
+                    int x = t / 32 + j, y = t % 32;
+                    int p = p0 + x, l = l0 + y;
+                    if (p >= np) continue;
+                    uint32_t a = buf[y*stride + x];
+                    int code[2];
+                    __builtin_memcpy(code, loc + 2*p, sizeof(code));
+#pragma unroll
+                    for (int d = 0; d < 2; ++d) {
+                        int v = code[d];
+                        if (v < 0) continue;
+                        int k = v & 0xffffff, partner = v >> 24;
+                        if (k >= slots || partner > 32) continue;
+                        int off = (k & ~1) * 64 + 2*l;
+                        if (partner) {
+                            if ((k & 1) || p0 + partner > np) continue;
+                            uint32_t b = buf[y*stride + partner - 1];
+                            uint32_t hi = (a & 65535u) | (b << 16);
+                            __builtin_memcpy(bh + off, &hi, 4);
+                            if constexpr (!leading) {
+                                uint32_t lo = (a >> 16) | (b & 0xffff0000u);
+                                __builtin_memcpy(bl + off, &lo, 4);
+                            }
+                        } else {
+                            bh[off + (k & 1)] = uint16_t(a);
+                            if constexpr (!leading) bl[off + (k & 1)] = uint16_t(a >> 16);
+                        }
+                    }
+                }
+            });
+    });
+    return 0;
+}
+} // namespace sp_k
+
+// The Exchange plan owns the distinct buffers, checked physical row indices
+// and paired destination map. A decline (1) submits no work. Device errors
+// propagate to the caller. Retain the scalar API for every other layout.
+extern "C" int spk_decode_quads(const int16_t *q, const float *scales, const int *loc,
+                               uint16_t *bh, uint16_t *bl, int np, int dl, int valid,
+                               int pitch, int shift, float scale, const int *rows,
+                               int slots, int height, int leading, cudaStream_t stream) {
+    uint32_t sf;
+    __builtin_memcpy(&sf, &scale, sizeof(sf));
+    if (!q || !scales || !loc || !bh || !bl || bh == bl || np < 4 || np > 16000000 ||
+        np % 4 || dl != 64 || valid < 1 || valid > dl || height < valid || height > 131072 ||
+        pitch < 1 || pitch > 16000000 || shift < 2 || shift > 16 ||
+        pitch < ((np + (1 << shift) - 1) >> shift) || slots < 16 || slots > (1 << 24) ||
+        slots % 16 || uintptr_t(q) % 8 || (leading != 0 && leading != 1) ||
+        ((uintptr_t(scales) | uintptr_t(loc) | uintptr_t(bh) | uintptr_t(bl) | uintptr_t(rows)) & 3) ||
+        (sf & 0x007fffffu) || sf < 0x3f800000u || sf > 0x4f000000u)
+        return 1;
+    try {
+        if (!stream.is_in_order()) return 1;
+        auto run = leading ? sp_k::decode_quads<true> : sp_k::decode_quads<false>;
+        return run(q, scales, loc, bh, bl, np, valid, pitch, shift, scale, rows,
+                   slots, height, sf - 0x3f800000u, stream);
+    } catch (const sycl::exception &ex) {
+        fprintf(stderr, "SYCL error decoding quantized exchange panels: %s\n", ex.what());
+        return 2;
+    }
+}
+
 extern "C" int spk_pack_adjacent(const float *q, const int *loc, uint16_t *bh, uint16_t *bl,
                                  int np, int dl, int valid, float scale, const int *rows,
                                  int slots, cudaStream_t stream) {

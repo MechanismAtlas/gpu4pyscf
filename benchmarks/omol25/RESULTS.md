@@ -4128,3 +4128,245 @@ wait on half the tiles. The largest force error was 2.230 meV/Å
 rounded up. The stall remains unexplained. Cliff621 uses the Cartesian
 fill for this system. Its packed measurements above include only
 completed runs.
+
+## Twenty-fourth PVC checkpoint
+
+Drift699 retains ωB97M-V, def2-TZVPD, the corresponding ECPs, the
+def2-universal-jkfit auxiliary basis and grids at levels 3 and 1.
+These runs test the default evaluator on one Aurora node. All error
+limits below use the project’s FP64 references. The
+[published-label audit](COMPATIBILITY.md) is still unresolved. Passing
+the FP64 tests does not establish agreement with the published dataset.
+
+### Enzyme timings
+
+A cold measurement uses a fresh process on each active tile. The
+12-tile wall clock includes the staggered launch. The sustained wall
+clock covers four independent evaluations per worker, with one worker
+on each of 12 tiles. The starting build lacks a matching 48-frame run.
+
+| 136-atom QM/MM | Starting build | Cliff621 A | Cliff621 B | Drift699 A | Drift699 B |
+|---|---:|---:|---:|---:|---:|
+| One tile, cold evaluation, s | 159.40 | 24.44 | 24.29 | 23.47 | 23.43 |
+| One tile, process wall, s | — | 25.74 | 25.54 | 24.79 | 24.71 |
+| Twelve cold workers, wall, s | 198.22 | 33.94 | 34.00 | 32.77 | 32.90 |
+| Twelve cold workers, mean evaluation, s | 173.91 | 26.62 | 26.91 | 25.91 | 25.80 |
+| Cold wall rate per node-hour | 217.9 | 1,272.81 | 1,270.66 | 1,318.44 | 1,313.18 |
+| Mean evaluation rate per node-hour | 248.4 | 1,622.94 | 1,605.25 | 1,667.58 | 1,674.09 |
+| Sustained wall for 48 frames, s | — | 100.192 | 101.494 | 98.199 | 98.394 |
+| Sustained rate per node-hour | — | 1,724.69 | 1,702.57 | 1,759.70 | 1,756.21 |
+| Cold counts × cycles | 13–19 cycles | 12 × 11 | 12 × 11 | 12 × 11 | 12 × 11 |
+| Sustained cycle range | — | 11 | 11 | 11 | 11 |
+
+Single-tile SCF took 19.09 and 19.06 s. The QM gradient took 3.86 and
+3.85 s, and the MM gradient 0.05 and 0.05 s. The two one-tile speedups
+over the starting build were 6.79× and 6.80×. Cold wall speedups were
+6.05× and 6.03×.
+
+A separate comparison on the second node ran Cliff621, Drift699,
+Drift699 and Cliff621 in sequence. The 48-frame runs took
+101.262, 98.446, 98.373 and 101.399 s. Pooling the two runs for each
+build gives 1,705.31 and 1,755.93 frames per node-hour, a gain of
+2.97%. Drift699 was faster at all 96 matched worker and frame
+positions. It saved 1.017 s on average for the first frame
+and 0.663 s on subsequent frames. All 192 evaluations converged
+in 11 cycles and passed the FP64 checks.
+
+### Packed runs
+
+The wall rate counts completed frames after one warmup per worker.
+Each allocation includes 144 warmups and 648 timed frames. The
+21-, 42- and 63-atom runs used 6, 4 and 2 independent workers per tile,
+respectively. Every frame, including warmups, had to converge and
+pass the energy and force limits.
+
+| Packed wall rate | Starting build | Cliff621 A | Cliff621 B | Drift699 A | Drift699 B |
+|---|---:|---:|---:|---:|---:|
+| 21 atoms, per tile-hour | 900.6 | 6,107.74 | 6,111.50 | 6,204.31 | 6,234.55 |
+| 21 atoms, per node-hour | 10,808 | 73,292.91 | 73,337.94 | 74,451.70 | 74,814.57 |
+| 42 atoms, per tile-hour | 401.1 | 1,902.34 | 1,904.99 | 1,939.98 | 1,946.81 |
+| 42 atoms, per node-hour | 4,814 | 22,828.10 | 22,859.86 | 23,279.76 | 23,361.77 |
+| 63 atoms, per tile-hour | 167.2 | 689.65 | 677.30 | 672.42 | 687.74 |
+| 63 atoms, per node-hour | 2,007 | 8,275.84 | 8,127.65 | 8,069.04 | 8,252.86 |
+
+The two 63-atom comparisons went in opposite directions. We counted
+27 and 19 fourteen-cycle evaluations out of 96 timed frames in
+Drift699 A and B. A separate comparison in the same four-run order
+as the enzyme test gave 8,209.41 and 8,305.36 frames per node-hour
+(+1.17%). Of 192 frames per build, 34 and 28 needed a fourteenth
+cycle. Among 142 pairs with equal cycle counts, Drift699 was faster in
+88 and saved 0.063 s on average. All 480 evaluations including warmups
+passed. The size of the gain is sensitive to the cycle distribution.
+
+For short jobs, process launch and warmup account for a substantial
+part of the cost. The following rates divide the same timed counts
+by the entire job step, including warmup. The full durations use
+one-second timestamps. Entries show Drift699 A and B in order.
+
+| Atoms | Timed frames | Timed wall, s | Full step, s | Timed frames per node-hour with startup |
+|---|---:|---:|---:|---:|
+| 21 | 360 | 17.41 / 17.32 | 34 / 33 | 38,118 / 39,273 |
+| 42 | 192 | 29.69 / 29.59 | 46 / 47 | 15,026 / 14,706 |
+| 63 | 96 | 42.83 / 41.88 | 61 / 61 | 5,666 / 5,666 |
+
+### Fixed geometry and changed MM charges
+
+The first evaluation builds the spatial grids. Later members of the
+same counterfactual call reuse their order, blocks and screening.
+Independent calls share no state. Each allocation comprises 12 series
+of six environments. The incremental measurements add SCF, QM gradient
+and MM gradient times for the last five members of each series.
+
+| Incremental seconds | Cliff621 B | Drift699 A | Drift699 B |
+|---|---:|---:|---:|
+| Mean | 15.6471 | 13.6838 | 13.5934 |
+| Median | 14.8189 | 13.2341 | 13.1215 |
+| Maximum | 22.3661 | 18.5896 | 18.5931 |
+
+In a separate 72-evaluation test each environment served twice as the
+initial donor. All 30 ordered transitions and all six positions were
+covered. The largest absolute errors were 0.008499 meV/atom for energy,
+4.711861 meV/Å for QM forces and 0.662874 meV/Å for MM forces.
+Two approximations to the same endpoint from different donors differed
+by as much as 6.630606 meV/Å. Each passed against the independent FP64
+reference. This spread matters when interpreting small force differences.
+We excluded a longer centered exchange prediction that exceeded 5 meV/Å
+in two alternate orders.
+
+### Changes in Drift699
+
+* The initial overlap integral and the eigensolver share scratch space.
+  The solver can start before the grid setup when the reserve permits.
+  Native FP64 reductions check the same products for residuals and
+  orthogonality. Marginal results go through the original checks.
+* Level-1 nonlocal correlation uses 4,096-point blocks after a successful
+  atom-centered ordering and keeps the original 16,384-point fallback.
+  A native scatter adds the screened gradient rows. The directional
+  semilocal derivative reuses the shell metadata already on device.
+* Eligible smaller FP32-storage fits use an in-place FP64 triangular
+  product. On the 42-atom run this freed 740,283,840 bytes per worker.
+* Large split exchange projections pad the two operand strides by 32
+  within the existing memory budget. A 48-evaluation crossover saved
+  0.282 s per evaluation on average. The occupied capture keeps its
+  dense layout.
+* A four-value decoder shares scale reads and skips the low part only
+  when the consumer already uses the leading part alone. The paired
+  48-evaluation trial saved 0.236 s on average. Across 6,804 installed
+  panels the comparison checked 2,687,035,244,544 half-precision words
+  exactly, including holes and padding. The scalar fallback remains.
+
+These timings come from distinct paired experiments and cannot be
+added to predict the full-node gain.
+
+### Numerical checks
+
+Both allocations used the same source and binary manifests. Each
+passed 69 core tests with 2 subtests, 176 extended tests with
+82 subtests, ten parity cases across five molecules and twelve
+enzyme workers. The packed maxima include warmups. Values are maximum absolute
+errors in meV/atom and meV/Å. The displaced structures and the
+additional small-system sweeps ran once.
+
+| System or test | Energy | QM force | MM force |
+|---|---:|---:|---:|
+| Acetate, A | 0.005357 | 0.1820 | — |
+| Iodomethane, A | 0.057115 | 0.7765 | — |
+| Hexaaquamagnesium, A | 0.008617 | 0.2421 | — |
+| Zinc complex, A | 0.017076 | 0.3636 | — |
+| Iron quintet, A | 0.001793 | 0.0685 | — |
+| Enzyme, one cold evaluation, A | 0.007673 | 0.9695 | — |
+| Enzyme, twelve cold workers, A | 0.008532 | 1.0800 | — |
+| Enzyme, sustained, A | 0.008549 | 1.2177 | 0.1884 |
+| Native and changed charges, A | 0.008442 | 3.8625 | 0.4906 |
+| 21 atoms, packed, A | 0.000761 | 0.8521 | — |
+| 42 atoms, packed, A | 0.000866 | 0.4291 | — |
+| 63 atoms, packed, A | 0.001870 | 2.2312 | — |
+| Acetate, B | 0.005357 | 0.1983 | — |
+| Iodomethane, B | 0.057115 | 0.7670 | — |
+| Hexaaquamagnesium, B | 0.008617 | 0.2379 | — |
+| Zinc complex, B | 0.017076 | 0.3565 | — |
+| Iron quintet, B | 0.001793 | 0.0682 | — |
+| Enzyme, one cold evaluation, B | 0.008332 | 1.0316 | — |
+| Enzyme, twelve cold workers, B | 0.008690 | 1.0833 | — |
+| Enzyme, sustained, B | 0.008837 | 1.2395 | 0.1913 |
+| Native and changed charges, B | 0.008335 | 3.8250 | 0.4912 |
+| 21 atoms, packed, B | 0.000761 | 0.8521 | — |
+| 42 atoms, packed, B | 0.000865 | 0.4058 | — |
+| 63 atoms, packed, B | 0.001859 | 2.4139 | — |
+| Enzyme, 36 displaced geometries | 0.012072 | 2.356933 | 0.428927 |
+| Small systems, 60 evaluations | 0.057115 | 0.8811 | — |
+
+An independent CPU comparison covered 20 molecule and displacement
+combinations. Against these CPU results, the maximum errors for the
+FP64 control, automatic, signed 16-bit and FP32 storage calculations
+were 0.000458/0.01061, 0.001772/0.42156, 0.056665/0.85484 and
+0.001984/0.82847 in the same units.
+
+### Component times for the twenty-fourth build
+
+Each cell compares mean exclusive seconds from the original build
+and Drift699, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 58 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.212 | 0.823 → 0.391 | 1.662 → 0.983 | 40.020 → 6.305 |
+| Coulomb builds and solves | 0.560 → 0.219 | 0.943 → 0.734 | 2.631 → 1.174 | 23.321 → 3.051 |
+| Density-fitting construction | 0.799 → 0.466 | 0.975 → 0.564 | 1.489 → 0.882 | 18.822 → 4.414 |
+| Integral setup | 1.131 → 0.099 | 1.157 → 0.123 | 1.252 → 0.141 | 8.013 → 0.521 |
+| Semilocal potential and grid setup | 2.532 → 0.349 | 2.391 → 0.715 | 5.038 → 1.580 | 17.793 → 4.129 |
+| VV10 potential and gradient | 0.216 → 0.081 | 0.579 → 0.225 | 0.919 → 0.635 | 5.157 → 2.032 |
+| Overlap and orbital solves | 0.718 → 0.180 | 1.166 → 0.306 | 1.930 → 0.483 | 14.915 → 1.040 |
+| SCF updates and initial density | 0.285 → 0.332 | 0.307 → 0.415 | 0.439 → 1.454 | 1.013 → 1.269 |
+| Core Hamiltonian and embedding | 0.177 → 0.046 | 0.172 → 0.049 | 0.236 → 0.070 | 1.759 → 0.259 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.003 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.058 | 0.147 → 0.017 | 0.513 → 0.041 | 8.429 → 0.608 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.011 | 1.057 → 0.016 | 13.723 → 0.085 |
+| Other Coulomb and exchange forces | 0.473 → 0.184 | 0.630 → 0.286 | 0.985 → 0.451 | 9.859 → 2.238 |
+| Other gradient and evaluation | 0.385 → 0.409 | 0.465 → 0.510 | 0.390 → 0.454 | 0.590 → 0.537 |
+| Total | 8.619 → 2.644 | 10.752 → 4.347 | 19.454 → 8.367 | 167.818 → 26.491 |
+| Mean cycles | 10.500 → 10.000 | 8.000 → 11.000 | 12.500 → 13.000 | 14.500 → 11.000 |
+
+### Mixed training panel
+
+The test feeds 2,366 distinct singlet inputs to one pool with twelve
+tiles, up to six workers per tile, a 4,096-row window and checkpointing.
+The four groups contain 446, 768, 768 and 384 frames. All runs below
+used the scheduler in commit `6e3c2bd2`. The wall clock includes input
+ingestion, process startup and exit. Each run read the same
+frozen input file. The order and frame limits were independent of outcomes.
+
+| Build and run | Passed | Wall, s | Frames per node-hour | Max energy error | Max force error |
+|---|---:|---:|---:|---:|---:|
+| Cliff621, Share712 | 2,366/2,366 | 526.350 | 16,182.37 | 0.009473 | 4.210258 |
+| Cove654, CoveSet658 | 2,366/2,366 | 523.336 | 16,275.60 | 0.009473 | 4.210258 |
+| Drift699, Batch703 | 2,366/2,366 | 521.250 | 16,340.73 | 0.009473 | 4.209942 |
+
+The Drift699 pool alone took 521.076 s.
+All 192 same-composition pairs retained their FP64 energy ordering.
+The mean absolute error in the pair difference was 0.003597 meV
+and the maximum was 0.029162 meV. These are comparisons with the same
+Hamiltonian at the same geometries. Each build ran separately, so
+the table includes node and convergence variation.
+
+### Validation record for Drift699
+
+The certified archive has SHA-256
+`95411b60710087c4729b24b347f0fb3271d5ebcb0a7e60e048047aff9c496964`.
+The 74-file source manifest has SHA-256
+`38e8e84bfbaa2c127a3b1603e28b667fc79ce492f5a3703669b2cefc78b54196`.
+The mixed run used engine
+`45f64ec2c692e08fc5e8af9157880d9e53eabcef12d33f4dd3e13785329c63f9`. Its output
+SHA-256 is `9e80695117ee0ed3fb5944a68bbcc96c21e77c91cd6693d4eed1e18d95f2c106`.
+
+The first certification used suffixes `ji639a` through `ji639l`.
+The geometry tests used `ji639m0` through `ji639m2` and the additional
+charge orders used `ji639n0`. The repeat ran under `ji642b`.
+The paired sustained and 63-atom runs used `ji642c` and `ji642d`.
+The mixed runs used `ji6410`, `ji6320` and `ji6412` in table order.

@@ -886,13 +886,23 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             sfp16_cache = getattr(dfobj, '_sfp16_rhok_by_dev', None)
             if sfp16_cache is None:
                 sfp16_cache = dfobj._sfp16_rhok_by_dev = {}
+            if sparse is not None:
+                from gpu4pyscf.df._sparse_exchange import GramWorkspace
             need_h = nao * nocc * blksize
             entry_h = sfp16_cache.get(dev_id)
             if entry_h is None or entry_h[0].size < need_h:
-                entry_h = (cp.empty(need_h, dtype=numpy.uint16),
-                           cp.empty(need_h, dtype=numpy.uint16))
+                if sparse is not None:
+                    entry_h = GramWorkspace.allocate(sparse, need_h)
+                else:
+                    entry_h = (cp.empty(need_h, dtype=numpy.uint16),
+                               cp.empty(need_h, dtype=numpy.uint16))
                 sfp16_cache[dev_id] = entry_h
-            sfp16_hi_buf, sfp16_lo_buf = entry_h
+            sfp16_hi_buf, sfp16_lo_buf = entry_h[0], entry_h[1]
+            gram_work = None
+            if (sparse is not None and occupied_fit is None and _use_split_fp16
+                    and not _fp16_sync_each and not with_j and dm_factor_mode == 0
+                    and n_dm == nspin == 1):
+                gram_work = GramWorkspace.plan(sparse, buf, entry_h)
             fl_hi_lo = {}
             for s in range(nspin):
                 for i0 in range(n_dm):
@@ -970,7 +980,6 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 panel_rows = sparse.coarse_rows(dfobj)
                 if panel_rows is not None:
                     offsets = None
-            blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, panel_rows, offsets=offsets)
         # On the coarse reference only, the small trailing Gram
         # matrices need one product instead of the full split expansion.
         # All convergence-eligible iterations use both residuals.
@@ -979,6 +988,15 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 and _use_split_fp16 and with_k and center is None
                 and sparse.supports_coarse()):
             tail = prediction.leading_only
+        if update is None and sparse is not None:
+            # Preserve both residuals for all non-leading and force paths.
+            leading_from = None
+            if (with_k and not with_j and _use_split_fp16 and _use_u16_pair and
+                    occupied_fit is None and center is None and save_gram is None and
+                    blksize == sparse.block):
+                leading_from = 0 if coarse else tail
+            blocks = sparse.blocks(dfobj, fl_hi_lo[0, 0], _fp16_sc_c, panel_rows,
+                                   offsets=offsets, leading_from=leading_from)
         for ib, (cderi, cderi_tril) in enumerate(blocks):
             leading = coarse or (tail is not None and ib * blksize >= tail)
             if selected is not None and ib * blksize == prediction.cut:
@@ -1008,8 +1026,13 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             r_p = int(rhok.data.ptr)
                             if sparse is not None:
                                 rhok = rhok.reshape(nao, nocc, nL)
-                            r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
-                            r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
+                            if isinstance(entry_h, tuple):
+                                r_hi = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_hi_buf)
+                                r_lo = ndarray(rhok.shape, dtype=numpy.uint16, buffer=sfp16_lo_buf)
+                            else:
+                                r_hi = sfp16_hi_buf[:rhok.size].reshape(rhok.shape)
+                                r_lo = sfp16_lo_buf[:rhok.size].reshape(rhok.shape)
+                            pitched = False
                             scale = None
                             if sparse is not None:
                                 if sparse.can_split and not _use_split_bf16 and not _fp16_sync_each:
@@ -1018,8 +1041,12 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     r_hi = save_gram.reference[ib]
                                 if center is not None:
                                     keep = occupied_fit is not None and centered_pair is None
-                                    center.project(ib, r_hi, r_lo, a1, out=rhok if keep else None,
-                                                   pair=centered_pair)
+                                    if gram_work is not None and center.fused:
+                                        pitched = gram_work.project(
+                                            a1, center.scale, reference=center.reference[ib])
+                                    if not pitched:
+                                        center.project(ib, r_hi, r_lo, a1, out=rhok if keep else None,
+                                                       pair=centered_pair)
                                 elif scale is None:
                                     sparse.contract(rhok, a1, coarse=leading)
                                 else:
@@ -1030,9 +1057,14 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                             (fl_hi, fl_lo), (r_hi, r_lo), rhok, fit_work,
                                             occupied_fit, 1. / (scale * _fp16_sc_fl[s, i0]))
                                     keep = occupied_fit is not None and split_fit is None
-                                    sparse.contract_split(
-                                        r_hi, None if leading else r_lo, a1, scale,
-                                        out=rhok if keep else None)
+                                    if gram_work is not None:
+                                        pitched = gram_work.project(
+                                            a1, scale, leading=leading,
+                                            saved=r_hi if save_gram is not None else None)
+                                    if not pitched:
+                                        sparse.contract_split(
+                                            r_hi, None if leading else r_lo, a1, scale,
+                                            out=rhok if keep else None)
                                 if occupied_fit is not None:
                                     # Gradients need the original auxiliary order.
                                     start = offsets[ib]
@@ -1053,11 +1085,14 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                     contract('iLk,il->Lkl', rhok, fl_c,
                                              out=occupied_fit[occ_start:occ_start+nL])
                                     occ_start += nL
+                            stride = gram_work.stride if pitched else k_dim
+                            r_hi_p = gram_work.high if pitched else int(r_hi.data.ptr)
+                            r_lo_p = gram_work.low if pitched else int(r_lo.data.ptr)
                             if center is not None:
                                 # The kernel scales the difference by an extra 64.
                                 weight = 1. / (64. * center.scale**2)
                                 err = gemm_u16(1, 0, nao, nao, k_dim, weight,
-                                               int(r_lo.data.ptr), k_dim, int(r_hi.data.ptr), k_dim,
+                                               r_lo_p, stride, r_hi_p, stride,
                                                1., int(vk_cross[s, i0].data.ptr), nao)
                                 if err:
                                     raise RuntimeError('SYCL exchange Gram update failed')
@@ -1080,8 +1115,6 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                         _fp16_sc_r[(s, i0)] = _sr
                                 _split_u16(rhok, r_hi, r_lo, pre_scale=_sr)
                                 a2 = 1.0 / (_sr * _sr)
-                            r_hi_p = int(r_hi.data.ptr)
-                            r_lo_p = int(r_lo.data.ptr)
                             vk_p = int(vk[s, i0].data.ptr)
                             vkc_p = int(vk_cross[s, i0].data.ptr)
                             # Bound the FP32 reduction length as in a 32-auxiliary
@@ -1093,12 +1126,12 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                             for start in range(0, k_dim, step):
                                 src = r_hi_p + 2 * start
                                 if sparse is not None and nao >= 3072:
-                                    sparse.add_gram(gemm_u16, src, vk_p, k_dim, step, a2)
+                                    sparse.add_gram(gemm_u16, src, vk_p, stride, step, a2)
                                     _used_syrk = True
                                 else:
                                     gemm_u16(1, 0, nao, nao, step, a2, src, k_dim, src, k_dim, 1.0, vk_p, nao)
                             if not leading:
-                                gemm_u16(1, 0, nao, nao, k_dim, a2 * inv_lo, r_lo_p, k_dim, r_hi_p, k_dim, 1.0, vkc_p, nao)
+                                gemm_u16(1, 0, nao, nao, k_dim, a2 * inv_lo, r_lo_p, stride, r_hi_p, stride, 1.0, vkc_p, nao)
                     rhok = None
                     continue
                 if _use_split_tf32 and isinstance(cderi, tuple):

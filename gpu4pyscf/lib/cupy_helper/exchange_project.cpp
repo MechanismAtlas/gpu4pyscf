@@ -15,17 +15,20 @@ using U = uint32_t;
 // for one AO. The two halves of the same 64-auxiliary panel are adjacent.
 // A has contiguously packed rows of 16 half values. B interleaves the two
 // halves of each reduction pair, one uint32_t per auxiliary per pair.
-template <bool leading, bool keep, bool centered = false, bool update = false>
+template <bool leading, bool keep, bool centered = false, bool update = false,
+          bool pitched = false>
 void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl, const int *meta,
              uint16_t *high, uint16_t *low, float *out, int n, int occ, float alpha, float scale,
              const uint16_t *reference = nullptr, uint16_t *mean = nullptr,
-             uint16_t *delta = nullptr, const double *anchor = nullptr, double *result = nullptr) {
+             uint16_t *delta = nullptr, const double *anchor = nullptr, double *result = nullptr,
+             uint16_t *saved = nullptr) {
     static_assert(!update || (!leading && !keep && !centered));
+    static_assert(!pitched || (!update && !keep));
     constexpr int R = update ? 2 : 4, C = 2, M = 8 * R;
     int pitch = (occ + 15) / 16 * 16;
     int tiles = (occ + M - 1) / M * 2;
     int total = n * tiles;
-    size_t local = n < 2048 ? 8 : 16;
+    size_t local = pitched || n < 2048 ? 8 : 16;
     q.parallel_for(
         sycl::nd_range<1>(((total + local - 1) / local) * local, local),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -109,6 +112,7 @@ void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl,
             // Clip the last occupied tile at the AO boundary. Save the
             // unrounded projection when it is needed for the force pass.
             size_t base = size_t(dest) * occ * 64;
+            size_t row_base = pitched ? base + size_t(dest) * 32 : base;
 #pragma unroll
             for (int a = 0; a < R; a++)
 #pragma unroll
@@ -153,9 +157,9 @@ void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl,
                         simd<H, 128> m = anchor + .5f * d, d64 = d * 64.f;
                         simd<uint16_t, 128> mb = m.template bit_cast_view<uint16_t>();
                         simd<uint16_t, 128> db = d64.template bit_cast_view<uint16_t>();
-                        store_2d<uint16_t, 16, 8>(mean + base, 127, occ - 1, 127, j + 16 * b,
+                        store_2d<uint16_t, 16, 8>(mean + row_base, 127, occ - 1, 127, j + 16 * b,
                                                   i + 8 * a, mb);
-                        store_2d<uint16_t, 16, 8>(delta + base, 127, occ - 1, 127, j + 16 * b,
+                        store_2d<uint16_t, 16, 8>(delta + row_base, 127, occ - 1, 127, j + 16 * b,
                                                   i + 8 * a, db);
                         if constexpr (!keep)
                             continue;
@@ -166,8 +170,13 @@ void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl,
                     simd<H, 128> hh = val;
                     simd<uint16_t, 128> bits = hh.template bit_cast_view<uint16_t>();
                     bits.merge(0, (bits & 0x7fff) < 0x400);
-                    store_2d<uint16_t, 16, 8>(high + base, 127, occ - 1, 127, j + 16 * b, i + 8 * a,
+                    store_2d<uint16_t, 16, 8>(high + row_base, 127, occ - 1, 127, j + 16 * b, i + 8 * a,
                                               bits);
+                    if constexpr (pitched && !leading && !centered) {
+                        if (saved)
+                            store_2d<uint16_t, 16, 8>(saved + base, 127, occ - 1, 127, j + 16 * b,
+                                                      i + 8 * a, bits);
+                    }
                     if constexpr (!leading) {
                         simd<U, 128> mask = bits;
                         simd<U, 128> tmp =
@@ -176,7 +185,7 @@ void project(sycl::queue &q, const U *ah, const U *al, const U *bh, const U *bl,
                         simd<float, 128> h = tmp.template bit_cast_view<float>();
                         simd<H, 128> lo = (val - h) * 1024.f;
                         simd<uint16_t, 128> l = lo.template bit_cast_view<uint16_t>();
-                        store_2d<uint16_t, 16, 8>(low + base, 127, occ - 1, 127, j + 16 * b,
+                        store_2d<uint16_t, 16, 8>(low + row_base, 127, occ - 1, 127, j + 16 * b,
                                                   i + 8 * a, l);
                     }
                 }
@@ -204,6 +213,62 @@ bool pvc_project_exchange(sycl::queue &q, const void *ai, const void *aj, const 
         project<false, false>(q, ah, al, bh, bl, meta, high, low, out, n, occ, alpha, scale);
     return true;
 }
+
+
+// The K reduction length stays at 64 * occ. Change the leading dimension
+// of the two transient operands to avoid power-of-two row strides. A saved
+// reference remains dense so that every existing centered/force path can
+// read it. The caller owns a trusted Exchange.plan and both idle buffers.
+// Return 1 only before submission. Other nonzero codes signal a failure.
+extern "C" int spk_gram_split(
+    const uint32_t *ah, const uint32_t *al, const uint32_t *bh, const uint32_t *bl, const int *meta,
+    const uint16_t *reference, uint16_t *saved, uint16_t *high, uint16_t *low,
+    int n, int occ, int nl, float alpha, float scale, int rows_a, int rows_b, size_t a, size_t b,
+    size_t keys, size_t dense, size_t hi_size, size_t lo_size, sycl::queue &q) {
+    if (!ah || !al || !bh || !bl || !meta || !high || (reference && saved) ||
+        ((reference || saved) && !low) || n < 1 || n > 4096 || occ < 32 || occ > 512 ||
+        occ % 32 || nl != 64 || rows_a < 16 || rows_b < 16 || rows_a % 16 || rows_b % 16 ||
+        rows_a > (1 << 24) || rows_b > (1 << 24) || a != size_t(rows_a) * occ ||
+        b != size_t(rows_b) * 64 || a >= (1u << 31) || b >= (1u << 31) ||
+        keys != size_t(n) * 4 || dense != ((reference || saved) ? size_t(n) * occ * 64 : 0) ||
+        !(alpha > 0.f) || !(scale > 0.f) || !sycl::isfinite(alpha) || !sycl::isfinite(scale))
+        return 1;
+    size_t span = size_t(n) * (occ * 64 + 32);
+    if (hi_size < span || (low ? lo_size < span : lo_size != 0))
+        return 1;
+    const uintptr_t p[] = {uintptr_t(ah), uintptr_t(al), uintptr_t(bh), uintptr_t(bl),
+                           uintptr_t(meta), uintptr_t(reference), uintptr_t(saved),
+                           uintptr_t(high), uintptr_t(low)};
+    const size_t size[] = {2*a, 2*a, 2*b, 2*b, 4*keys, reference ? 2*dense : 0,
+                           saved ? 2*dense : 0, 2*span, low ? 2*span : 0};
+    for (int i = 0; i < 9; ++i) {
+        if (!size[i])
+            continue;
+        if (p[i] % (i == 4 ? 16 : 64) || p[i] + size[i] < p[i])
+            return 1;
+        if (i >= 6)
+            for (int j = 0; j < i; ++j)
+                if (size[j] && (p[i] >= p[j] ? p[i] - p[j] < size[j] : p[j] - p[i] < size[i]))
+                    return 1;
+    }
+    try {
+        if (!q.is_in_order())
+            return 1;
+        if (reference)
+            project<false, false, true, false, true>(q, ah, al, bh, bl, meta, nullptr, nullptr,
+                nullptr, n, occ, alpha, scale, reference, high, low);
+        else if (low)
+            project<false, false, false, false, true>(q, ah, al, bh, bl, meta, high, low, nullptr,
+                n, occ, alpha, scale, nullptr, nullptr, nullptr, nullptr, nullptr, saved);
+        else
+            project<true, false, false, false, true>(q, ah, al, bh, bl, meta, high, nullptr,
+                nullptr, n, occ, alpha, scale);
+        return 0;
+    } catch (const sycl::exception &) {
+        return 2;
+    }
+}
+
 
 // Full auxiliary panels of the compact FP32 exchange path. Exchange.plan
 // binds the trusted AO metadata to the packed coefficient and integral rows.

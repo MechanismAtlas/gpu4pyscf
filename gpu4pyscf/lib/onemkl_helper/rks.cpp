@@ -1,6 +1,7 @@
 // Licensed under the Apache License, Version 2.0.
 #include "sycl/sycl_device.hpp"
 #include <cstdio>
+#include <cstdint>
 
 // Closed-shell DF hybrid. Form the potential and its energy traces
 // together, including the core trace when H is already available.
@@ -73,6 +74,100 @@ extern "C" int rks_assemble(double *xc, const double *j, const double *k,
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "Restricted potential assembly failed: %s\n", e.what());
+        return 3;
+    }
+}
+
+namespace eigenpair_check {
+constexpr int width = 128;
+
+inline bool aligned(const double *p) {
+    return p && reinterpret_cast<std::uintptr_t>(p) % alignof(double) == 0;
+}
+
+struct Mat {
+    const double *ptr;
+    int ld, tr;  // tr=1 denotes a row-major physical matrix.
+
+    double read(int i, int j) const {
+        return tr ? ptr[i*ld+j] : ptr[j*ld+i];
+    }
+    bool valid(int n) const {
+        return aligned(ptr) && (tr == 0 || tr == 1) && ld >= n && ld <= 16384;
+    }
+};
+
+inline void gram(sycl::queue &q, int n, Mat g, double *out) {
+    // G may be read transposed since every entry participates in the norm.
+    q.parallel_for(sycl::nd_range<1>(n*width, width), [=](sycl::nd_item<1> it) {
+        int lane = it.get_local_id(0), j = it.get_group(0);
+        double dot = 0.;
+        for (int i = lane; i < n; i += width) {
+            double d = g.ptr[g.ld*j+i] - double(i == j);
+            dot = sycl::fma(d, d, dot);
+        }
+        double total = sycl::reduce_over_group(it.get_group(), dot, sycl::plus<double>());
+        if (lane == 0) out[j] = total;
+    });
+}
+
+inline void residual(sycl::queue &q, int n, Mat a, Mat v, const double *w, Mat av, double *out) {
+    q.parallel_for(sycl::nd_range<1>(n*width, width), [=](sycl::nd_item<1> it) {
+        int lane = it.get_local_id(0), j = it.get_group(0);
+        double value = w[j];
+        double scale = sycl::fmax(sycl::fabs(value), 1.e-6);
+        double r = 0., s = 0.;
+        int bad = 0;
+        for (int i = lane; i < n; i += width) {
+            double coeff = v.read(i, j);
+            double prod = av.read(i, j);
+            bad |= !(sycl::isfinite(a.ptr[j*a.ld+i]) && sycl::isfinite(coeff) &&
+                     sycl::isfinite(prod));
+            // Keep the original rounded v*w as a separate value.
+            double vw = sycl::fma(coeff, value, 0.);
+            double e = prod - vw;
+            double rel = e/scale;
+            r = sycl::fma(e, e, r);
+            s = sycl::fma(rel, rel, s);
+        }
+        auto g = it.get_group();
+        double rt = sycl::reduce_over_group(g, r, sycl::plus<double>());
+        double st = sycl::reduce_over_group(g, s, sycl::plus<double>());
+        int invalid = sycl::reduce_over_group(g, bad, sycl::plus<int>());
+        if (lane == 0) {
+            bool ok = !invalid && sycl::isfinite(value) && (!j || value >= w[j-1]);
+            out[n+j] = rt;
+            out[2*n+j] = st;
+            out[3*n+j] = ok ? value*value : -1.;
+        }
+    });
+}
+}  // namespace eigenpair_check
+
+// Full physical eigenpair checks. The caller has already computed both
+// FP64 products. Each work group writes four nonnegative squared norms
+// for its column. Poison all outputs first and flag unordered eigenvalues.
+extern "C" int onemkl_eigenpair_norms(void *stream, int n,
+        const double *a, int lda, int ta, const double *v, int ldv, int tv,
+        const double *w, const double *g, int ldg, int tg, const double *av,
+        int ldp, int tp, double *work, size_t length, double *host) {
+    using namespace eigenpair_check;
+    Mat A{a, lda, ta}, V{v, ldv, tv}, G{g, ldg, tg}, P{av, ldp, tp};
+    if (!stream || n < 1 || n > 4096 || !A.valid(n) || !V.valid(n) ||
+        !aligned(w) || !G.valid(n) || !P.valid(n) || !aligned(work) || !aligned(host) ||
+        length < 4*size_t(n))
+        return 1;
+    auto *q = static_cast<sycl::queue *>(stream);
+    try {
+        if (q != sycl_get_queue() || !q->is_in_order()) return 2;
+        q->memset(work, 0xff, 4*n*sizeof(double));
+        gram(*q, n, G, work);
+        residual(*q, n, A, V, w, P, work);
+        q->memcpy(host, work, 4*n*sizeof(double)).wait_and_throw();
+        return 0;
+    } catch (const std::exception &ex) {
+        try { q->wait(); } catch (...) {}
+        std::fprintf(stderr, "SYCL eigenpair check failed: %s\n", ex.what());
         return 3;
     }
 }

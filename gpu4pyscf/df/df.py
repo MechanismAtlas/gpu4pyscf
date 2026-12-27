@@ -1404,7 +1404,11 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                                 intopt, clone_context, ao_pair_offsets, _eval_j3c,
                                 omega, lr_factor, sr_factor, columns, c, work, out, room):
                             return out.T
-                    if (columns is not None and 2048 <= naux_d <= 16384
+                    # Compact FP32 fits still whiten in FP64. In-place
+                    # TRMM releases the second full spherical work panel.
+                    compact = cderi_dtype == np.float32 and 256 <= mol.nao < 2048
+                    trmm_min = 1024 if compact else 2048
+                    if (columns is not None and trmm_min <= naux_d <= 16384
                             and not needs_recontraction and (is_i16 or cderi_dtype == np.float32)):
                         trmm = getattr(cp.cuda.cublas._onemkl(), 'onemkl_dtrmm_lower', None)
                     pitch = naux_d

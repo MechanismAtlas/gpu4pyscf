@@ -421,6 +421,88 @@ def _exchange_rows_numpy(addr, nao):
     return gather, loc, meta, int(sizes.sum())
 
 
+class GramWorkspace:
+    """Reuse the idle FP32 and split buffers for whole 64-auxiliary panels.
+
+    Each split row starts 32 half values after the natural row stride.
+    This changes the XMX memory accesses while preserving the scale probe,
+    reduction lengths, auxiliary order, dense reference and force panels.
+    """
+
+    @staticmethod
+    def eligible(exchange):
+        return (exchange is not None and not exchange.direct and exchange.can_split
+                and exchange.block == 64 and 3072 <= exchange.nao <= 4096
+                and 32 <= exchange.nocc <= 512 and exchange.nocc % 32 == 0
+                and hasattr(libdpnp_helper, 'spk_gram_split'))
+
+    @classmethod
+    def allocate(cls, exchange, count):
+        if cls.eligible(exchange):
+            # The backing has exactly the size of the two previous allocations.
+            # A failure to reserve one large block need not rule out two smaller ones.
+            try:
+                return cp.empty((2, count), dtype=np.uint16)
+            except cp.cuda.memory.OutOfMemoryError:
+                pass
+        return (cp.empty(count, dtype=np.uint16), cp.empty(count, dtype=np.uint16))
+
+    @classmethod
+    def plan(cls, exchange, projection, pair):
+        if isinstance(pair, tuple) or not cls.eligible(exchange):
+            return None
+        x = exchange
+        n, o = x.nao, x.nocc
+        size = n * o * 64
+        if (projection.dtype != np.float32 or not projection.flags.c_contiguous or
+                projection.size < size or pair.dtype != np.uint16 or
+                not pair.flags.c_contiguous or pair.ndim != 2 or
+                pair.shape[0] != 2 or pair.shape[1] < size):
+            return None
+        rows_a, rows_b = len(x.gather), x.rows_b
+        # Only the direct path can swap the integral panels in blocks().
+        arrays = (x.ah, x.al, x.bh, x.bl, x.meta)
+        for a, count in zip(arrays[:4], (rows_a*o, rows_a*o, rows_b*64, rows_b*64)):
+            if a.size != count or a.dtype != np.uint16 or not a.flags.c_contiguous:
+                return None
+        if x.meta.shape != (n, 4) or x.meta.dtype != np.int32 or not x.meta.flags.c_contiguous:
+            return None
+        obj = cls()
+        obj.launch = libdpnp_helper.spk_gram_split
+        obj.buffers = (projection, pair, *arrays)
+        obj.inputs = tuple(map(_ptr, arrays))
+        obj.high, obj.low = int(projection.data.ptr), int(pair.data.ptr)
+        obj.shape = (n, o, 64)
+        obj.stride = o * 64 + 32
+        obj.sizes = (rows_a, rows_b, ctypes.c_size_t(x.ah.size),
+                     ctypes.c_size_t(x.bh.size), ctypes.c_size_t(x.meta.size))
+        obj.dense = ctypes.c_size_t(size)
+        obj.left = ctypes.c_size_t(2 * projection.size)
+        obj.right = ctypes.c_size_t(pair.size)
+        return obj
+
+    def project(self, alpha, scale, *, leading=False, reference=None, saved=None):
+        if reference is not None and saved is not None:
+            return False
+        panel = saved if reference is None else reference
+        if panel is not None and (leading or panel.shape != self.shape or
+                                  panel.dtype != np.uint16 or not panel.flags.c_contiguous):
+            return False
+        status = self.launch(
+            *self.inputs, _ptr(reference) if reference is not None else None,
+            _ptr(saved) if saved is not None else None, ctypes.c_void_p(self.high),
+            None if leading else ctypes.c_void_p(self.low), *self.shape,
+            ctypes.c_float(alpha), ctypes.c_float(scale), *self.sizes,
+            self.dense if panel is not None else ctypes.c_size_t(0), self.left,
+            ctypes.c_size_t(0) if leading else self.right, _stream())
+        if status == 1:
+            return False
+        if status:
+            raise RuntimeError('SYCL exchange Gram projection failed')
+        return True
+
+
+
 class Exchange:
     """Compute R[i,o,L] = sum_j B[L,i,j] C[j,o] in scaled split FP16."""
 
@@ -526,7 +608,7 @@ class Exchange:
                 return False
         return True
 
-    def blocks(self, df, coeff, scale, rows=None, *, offsets=None):
+    def blocks(self, df, coeff, scale, rows=None, *, offsets=None, leading_from=None):
         hi, lo = coeff
         err = libdpnp_helper.spk_arows(
             _ptr(hi), _ptr(lo), _ptr(self.gather), _ptr(self.ah), _ptr(self.al),
@@ -546,7 +628,14 @@ class Exchange:
             # Skip the temporary, often higher-rank, atomic guess.
             panels = self._panel_cache(q, scale)
         scratch = self.bh, self.bl
-        for p in offsets:
+        quads = None
+        if (self._adjacent and not self.direct and self.block == 64 and
+                q.shape[1] % 4 == 0 and q.dtype == np.int16 and q.flags.c_contiguous and
+                scales.dtype == np.float32 and scales.shape == (len(q), self.pitch) and
+                scales.flags.c_contiguous and (rows is None or
+                (rows.dtype == np.int32 and rows.ndim == 1 and rows.flags.c_contiguous))):
+            quads = getattr(libdpnp_helper, 'spk_decode_quads', None)
+        for ib, p in enumerate(offsets):
             sub = source[p:p+self.block]
             cacheable = panels is not None and p % self.block == 0
             if cacheable and p in panels:
@@ -578,10 +667,17 @@ class Exchange:
                     _ptr(sub if rows is None else q), *args, factor,
                     None if rows is None else _ptr(sub), _stream())
             elif self._adjacent:
-                err = libdpnp_helper.spk_decode_adjacent(
-                    _ptr(sub if rows is None else q), _ptr(scales[p:] if rows is None else scales),
-                    *args, self.pitch, self.shift, factor, None if rows is None else _ptr(sub),
-                    len(bh), _stream())
+                tensor = sub if rows is None else q
+                params = (_ptr(tensor), _ptr(scales[p:] if rows is None else scales),
+                          *args, self.pitch, self.shift, factor,
+                          None if rows is None else _ptr(sub), len(bh))
+                err = 1
+                if quads is not None:
+                    # Only skip a residual that this panel's consumer already ignores.
+                    leading = leading_from is not None and ib * self.block >= leading_from
+                    err = quads(*params, len(tensor), int(leading), _stream())
+                if err == 1:
+                    err = libdpnp_helper.spk_decode_adjacent(*params, _stream())
             elif rows is None:
                 err = libdpnp_helper.spk_decode_group(
                     _ptr(sub), _ptr(scales[p:]), *args, self.pitch, self.shift, factor, _stream())

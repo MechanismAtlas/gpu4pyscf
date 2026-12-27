@@ -54,6 +54,16 @@ struct SphericalRuns {
     int end[capacity], angular[capacity], nprim[capacity];
 };
 
+// Both passes of an RKS integration can read the same sorted shell
+// table. It is rebuilt for each submission in the density workspace.
+namespace rks_grid::staged_ao {
+struct Shell {
+    double x, y, z, a0, c0;
+    int angular, nprim, exp, coeff;
+};
+static_assert(sizeof(Shell) == 7 * sizeof(double) && alignof(Shell) <= alignof(double));
+} // namespace rks_grid::staged_ao
+
 // Same angular factors and derivatives for all real spherical shell paths.
 template<typename Write>
 static inline void shell_harmonics(Write put, int l, double x, double y, double z,
@@ -103,13 +113,16 @@ static inline void shell_harmonics(Write put, int l, double x, double y, double 
 // needs only three sums per AO. Share all radial and angular recurrences
 // with ordinary AO evaluation. MGGA already has the four projected
 // weights and needs the same directional derivative in either layout.
-template<bool hessian, bool packed, bool nlc, bool mgga = false>
+template<bool hessian, bool packed, bool nlc, bool mgga = false, bool staged = false>
 static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars env,
                             const int *global, const int *local, int runs, const int *bas,
                             int grid_step, int axis_step, const double *weight,
                             const double *projected, double *partial,
-                            const int *index, double *gradient)
+                            const int *index, double *gradient,
+                            const rks_grid::staged_ao::Shell *table = nullptr)
 {
+    static_assert(!staged || mgga);
+    if (staged && !table) return false;
     if (runs < 1 || runs > SphericalRuns::capacity || local[0] ||
         block.ngrids <= 0 || block.nbas <= 0)
         return false;
@@ -142,20 +155,40 @@ static bool spherical_panel(sycl::queue &queue, BasOffsets block, GTOValEnvVars 
                 return;
             g = 0;
         }
-        int run = 0;
-        while (run < runs - 1 && shell >= shells.end[run]) ++run;
-        int l = shells.angular[run];
-        int b = block.bas_indices[shell];
-        auto origin = env.atom_coordx + env.bas_atom[b];
+        int l, nprim, b = block.bas_indices[shell];
         auto xyz = block.gridx + g * grid_step;
-        double x = xyz[0] - origin[0];
-        double y = xyz[axis_step] - origin[env.natm];
-        double z = xyz[size_t(2) * axis_step] - origin[2 * env.natm];
-        auto a = env.env + env.bas_exp[b];
-        auto c = env.env + env.bas_coeff[b];
+        double x, y, z;
+        const double *a, *c;
+        if constexpr (staged) {
+            const auto &s = table[b];
+            l = s.angular;
+            nprim = s.nprim;
+            x = xyz[0] - s.x;
+            y = xyz[axis_step] - s.y;
+            z = xyz[size_t(2) * axis_step] - s.z;
+            a = env.env + s.exp;
+            c = env.env + s.coeff;
+        } else {
+            int run = 0;
+            while (run < runs - 1 && shell >= shells.end[run]) ++run;
+            l = shells.angular[run];
+            nprim = shells.nprim[run];
+            auto origin = env.atom_coordx + env.bas_atom[b];
+            x = xyz[0] - origin[0];
+            y = xyz[axis_step] - origin[env.natm];
+            z = xyz[size_t(2) * axis_step] - origin[2 * env.natm];
+            a = env.env + env.bas_exp[b];
+            c = env.env + env.bas_coeff[b];
+        }
         double xx = x*x, yy = y*y, zz = z*z, rr = xx + yy + zz;
         double radial = 0., slope = 0., curvature = 0.;
-        for (int ip = 0; ip < shells.nprim[run]; ++ip) {
+        if constexpr (staged) {
+            const auto &s = table[b];
+            radial = s.c0 * sycl::exp(-s.a0 * rr);
+            slope = radial * s.a0;
+            curvature = slope * s.a0;
+        }
+        for (int ip = staged ? 1 : 0; ip < nprim; ++ip) {
             double term = c[ip] * sycl::exp(-a[ip] * rr);
             radial += term;
             slope += term * a[ip];
@@ -307,7 +340,7 @@ extern "C" int GDFTnlc_panel(int gradient, double *out, double *coords, int poin
     try {
         auto eval = gradient ? spherical_panel<true, false, true> : spherical_panel<false, false, true>;
         return eval(stream, block, *env, global, local, runs, bas, grid_step, axis_step,
-                    weight, projected, partial, nullptr, nullptr) ? 0 : 1;
+                    weight, projected, partial, nullptr, nullptr, nullptr) ? 0 : 1;
     } catch (const sycl::exception &err) {
         fprintf(stderr, "SYCL NLC panel failed: %s\n", err.what());
         return 2;

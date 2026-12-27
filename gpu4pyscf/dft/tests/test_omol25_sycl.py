@@ -75,6 +75,64 @@ class DeviceKernels(unittest.TestCase):
             with self.assertRaises(ValueError):
                 solver.cholesky(bad)
 
+    def test_fused_eigenpair_check(self):
+        from unittest.mock import patch
+        from gpu4pyscf.dft import _omol25_scf as solver
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+        kernel = getattr(libonemkl, 'onemkl_eigenpair_norms', None)
+        if kernel is None:
+            self.skipTest('Native eigenpair check not available')
+        fast = solver._eigenpair_check
+
+        def padded(x, trans):
+            src = x.T if trans else x
+            dst = cp.asarray(np.pad(src, ((0, 0), (0, 7))))[:, :n]
+            return dst.T if trans else dst
+
+        for n in (17, 129):
+            w = np.linspace(.5, 1., n)
+            w[0] = 1.e-7
+            values = cp.asarray(w)
+            a = np.diag(w)
+            for bank in range(4):
+                v = padded(np.eye(n), bank & 1)
+                mat = padded(a, bank & 2)
+                self.assertTrue(fast(kernel, mat, values, v, True))
+                # Coupled reordering has no residual, but changes occupation.
+                rev = cp.asarray(w[::-1].copy())
+                rv = padded(np.eye(n)[:, ::-1], bank & 1)
+                self.assertFalse(fast(kernel, mat, rev, rv, False))
+                wrong = a.copy()
+                wrong[0, 0] += 2.e-11
+                rel = padded(wrong, bank & 2)
+                self.assertFalse(fast(kernel, rel, values, v, True))
+                self.assertTrue(fast(kernel, rel, values, v, False))
+                wrong[0, 0] = a[0, 0] + .95e-11
+                near = padded(wrong, bank & 2)
+                self.assertFalse(fast(kernel, near, values, v, True))
+                self.assertTrue(solver._valid_eigenpairs(near, values, v, overlap=True))
+                for bad in (0., np.inf, np.nan):
+                    broken = np.eye(n)
+                    broken[-1, -1] = bad
+                    self.assertFalse(fast(kernel, mat, values, padded(broken, bank & 1), True))
+                self.assertFalse(fast(kernel, mat, values, cp.eye(2*n)[::2, ::2], True))
+                self.assertFalse(fast(kernel, mat, values, v[:-1], True))
+        # If the fused path cannot allocate its optional workspace, the
+        # original checks must still run on both good and bad data.
+        allocated = []
+        original = cp.empty
+
+        def fail_buffer(size, *args, **kwargs):
+            if type(size) is int and size == 4*n and kwargs.get('dtype') == np.float64:
+                allocated.append(size)
+                raise MemoryError
+            return original(size, *args, **kwargs)
+
+        with patch.object(cp, 'empty', fail_buffer):
+            self.assertTrue(solver._valid_eigenpairs(mat, values, v, overlap=True))
+            self.assertFalse(solver._valid_eigenpairs(rel, values, v, overlap=True))
+        self.assertEqual(allocated, [4*n, 4*n])
+
     def test_eigenpair_integrity(self):
         from gpu4pyscf.dft._omol25_scf import _valid_eigenpairs
 
@@ -143,6 +201,51 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_array_equal(order(identical, 2048).get(), np.arange(len(identical)))
         self.assertIsNone(order(identical, 4095))
         self.assertIsNone(order(identical[:, :2], 4096))
+
+    def test_nlc_grid_blocks(self):
+        from unittest.mock import patch
+        from gpu4pyscf.dft import gen_grid
+        from gpu4pyscf.lib import cupy_helper
+
+        if not hasattr(gen_grid.libgdft, 'GDFT_grid_center_keys'):
+            self.skipTest('PVC center kernel unavailable')
+        rng = np.random.default_rng(752)
+        raw = rng.normal(size=(17413, 3))
+        mol = SimpleNamespace(natm=3, atom_coords=lambda: raw[:3])
+        grid = SimpleNamespace(coords=cp.asarray(raw), _centered_block=4096,
+                               _spatial_block=16384, _rks_block_size=16384)
+        ordinary = gen_grid._balanced_order(grid.coords, 16384).get()
+        centered = gen_grid._centered_order(mol, grid.coords, 4096).get()
+        order = gen_grid._spatial_order
+
+        def check(want, block):
+            idx = order(grid, mol)
+            self.assertEqual(grid._rks_block_size, block)
+            self.assertEqual(grid._spatial_block, 16384)
+            np.testing.assert_array_equal(idx.get(), want)
+            np.testing.assert_array_equal(grid.coords.get(), raw)
+
+        check(centered, 4096)
+        with patch.object(cupy_helper, 'get_avail_mem', return_value=0):
+            check(ordinary, 16384)
+        check(centered, 4096)
+        allocate = cp.empty
+
+        def decline_keys(shape, *args, **kwargs):
+            if isinstance(shape, tuple) and shape == (3, len(raw)):
+                raise MemoryError
+            return allocate(shape, *args, **kwargs)
+
+        with patch.object(cp, 'empty', decline_keys):
+            check(ordinary, 16384)
+        with patch.object(gen_grid, '_balanced_order', return_value=None):
+            self.assertIsNone(order(grid, mol))
+            self.assertEqual(grid._rks_block_size, 16384)
+        with patch.object(gen_grid.libgdft, 'GDFT_grid_center_keys', return_value=1):
+            with self.assertRaisesRegex(RuntimeError, 'spatial keys'):
+                order(grid, mol)
+        del grid._centered_block
+        check(ordinary, 16384)
 
     def test_centered_grid_order(self):
         import ctypes as ct
@@ -1299,6 +1402,20 @@ class DeviceKernels(unittest.TestCase):
             self.assertEqual(len(calls), 8)
         with patch.object(numint.libgdft, 'GDFT_rks_shells', None):
             self._check_rks_panels(11, False, tail=513)
+
+    def test_rks_shell_gradient_tail(self):
+        """Compare a full group and a one-lane tail with dense AO Hessians."""
+        from unittest.mock import patch
+        staged = getattr(numint.libgdft, 'GDFT_rks_shells', None)
+        if staged is None:
+            self.skipTest('PVC shell table')
+        # The second panel crosses a 128-point group boundary. Exercise
+        # both packings, both coordinate orders and the previous ABI.
+        with patch.object(numint.libgdft, 'GDFT_rks_shells', wraps=staged) as calls:
+            self._check_rks_panels(11, True, tail=129)
+            self.assertEqual(calls.call_count, 4)
+        with patch.object(numint.libgdft, 'GDFT_rks_shells', None):
+            self._check_rks_panels(11, True, tail=129)
 
     def _check_rks_panels(self, occ, gradient, clusters=0, tail=125, atomic=False):
         from pyscf import gto
@@ -2639,7 +2756,7 @@ class DeviceKernels(unittest.TestCase):
 
         kernel = libdpnp_helper.sycl_occupied_rows
         rng = np.random.default_rng(47)
-        for nocc in (1, 57, 288):
+        for nocc in (1, 3, 57, 288):
             data = rng.standard_normal((127, nocc))
             order = rng.permutation(len(data))[:51].astype(np.int32)
             idx = cp.asarray(order)
@@ -2647,6 +2764,12 @@ class DeviceKernels(unittest.TestCase):
             part = cp.empty((len(order), nocc))
             numint._occupied_rows(kernel, part, full, idx)
             np.testing.assert_array_equal(part.get(), data[order])
+            if nocc == 3:
+                # NLC passes the full reusable reduction buffer to the scatter.
+                larger = cp.empty((len(order) + 17, nocc))
+                larger.fill(np.nan)
+                larger[:len(order)] = part
+                part = larger
             for _ in range(2):
                 numint._occupied_rows(kernel, full, part, idx, scatter=True)
             expected = data.copy()
@@ -3974,7 +4097,8 @@ class DeviceKernels(unittest.TestCase):
         from gpu4pyscf.df.df import _whiten_in_place
         rng = np.random.default_rng(291)
         trmm = cp.cuda.cublas._onemkl().onemkl_dtrmm_lower
-        for rows, n in ((127, 711), (733, 541), (32768 + 17, 63)):
+        for rows, n in ((127, 711), (733, 541), (32768 + 17, 63),
+                        (511, 1024), (512, 1025), (523, 1692)):
             x = rng.standard_normal((rows, n))
             a = np.triu(rng.standard_normal((n, n)))
             v = cp.asarray(x)
@@ -3993,6 +4117,49 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_allclose(w, np.linalg.eigvalsh(a), atol=1e-9)
         np.testing.assert_allclose(v.T @ v, np.eye(len(a)), atol=1e-10)
         np.testing.assert_allclose(a @ v, v * w, atol=1e-9)
+
+    def test_counterfactual_grid_layout(self):
+        """Shared grids should use the same layout through the entire batch."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid, numint, omol25, _omol25_scf
+
+        if not hasattr(gen_grid.libgdft, 'GDFT_grid_order'):
+            self.skipTest('Spatial ordering unavailable')
+        basis = 'def2-tzvpd'
+        width = gto.M(atom='C 0 0 0', basis=basis, verbose=0).nao
+        count = (3136 + width - 1) // width
+        mol = gto.M(atom=[('C', (2. * i, 0., 0.)) for i in range(count)],
+                    basis=basis, verbose=0)
+        self.assertTrue(3072 <= mol.nao <= 4096)
+
+        class Observed(Exception):
+            pass
+
+        def build(grid):
+            grids.append((grid.level, getattr(grid, '_spatial_block', None),
+                          getattr(grid, '_centered_block', None)))
+            if grid.level == 1:
+                raise Observed
+            return grid
+
+        centered = [(3, 4096, 4096), (0, 4096, 4096), (1, 16384, 4096)]
+        ordinary = [(l, None, None) for l in (3, 0, 1)]
+        for devices, options, expected in ((1, {}, centered),
+                                           (2, {}, ordinary),
+                                           (1, dict(grid_response=True), ordinary),
+                                           (1, dict(cderi_dtype=np.float64), ordinary),
+                                           (1, dict(conv_tol_grad=1.e-5), ordinary)):
+            grids = []
+            with (self.subTest(devices=devices, options=options),
+                  patch.object(numint, 'num_devices', devices),
+                  patch.object(gen_grid.Grids, 'build', build),
+                  patch.object(omol25.gpu_qmmm, '_PointChargeIntegrals', return_value=object()),
+                  patch.object(_omol25_scf.OverlapSolve, 'start') as start):
+                with self.assertRaises(Observed):
+                    omol25.evaluate_omol25_counterfactuals(mol, [None, None], **options)
+                start.assert_not_called()
+                self.assertEqual(grids, expected)
 
     def test_overlap_setup_cleanup(self):
         """Charge or grid setup may fail before the first SCF update."""
@@ -4057,6 +4224,65 @@ class DeviceKernels(unittest.TestCase):
                         if enough:
                             expected = ['start', *expected, 'join']
                         self.assertEqual(events, expected)
+
+    def test_overlap_staging(self):
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft import rks
+        from gpu4pyscf.dft._omol25_scf import OverlapSolve
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl as lib
+
+        rng = np.random.default_rng(1293)
+        raw = rng.normal(size=(67, 67))
+        source = cp.asarray(raw)
+        v = OverlapSolve._private_copy(source, cp.cuda.get_current_stream().ptr)
+        np.testing.assert_array_equal(v.get(), (raw + raw.T) * .5)
+        np.testing.assert_array_equal(source.get(), raw)
+
+        mol = gto.M(atom='C 0 0 0; C 2 0 0', basis='def2-tzvpd', verbose=0)
+        mf = rks.RKS(mol)
+        ref = mf.get_ovlp().get()
+        n = mol.nao
+        self.assertLess(n, 128)
+        with patch.object(mf, 'get_ovlp', return_value=None):
+            self.assertIsNone(OverlapSolve.stage(mf))
+        with patch.object(lib, 'onemkl_dsyevd_workspace', return_value=n*n-1):
+            self.assertIsNone(OverlapSolve.stage(mf))
+        with (patch.object(lib, 'onemkl_dsyevd_workspace', return_value=4*n*n),
+              patch.object(lib, 'onemkl_dsyevd_start', return_value=7) as submit,
+              patch.object(lib, 'onemkl_dsyevd_finish', return_value=0) as join):
+            with patch.object(cp, 'empty', side_effect=MemoryError):
+                self.assertIsNone(OverlapSolve.stage(mf))
+            for kind in ('enough', 'tight', 'allocation', 'changed'):
+                with self.subTest(kind=kind):
+                    submit.reset_mock()
+                    join.reset_mock()
+                    job = OverlapSolve.stage(mf)
+                    q, work = job._staged
+                    np.testing.assert_allclose(job.s.get(), ref, atol=1.e-13, rtol=1.e-13)
+                    if kind == 'changed':
+                        job._staged = (q + 1, work)
+                    if kind == 'allocation':
+                        with patch.object(cp, 'empty', side_effect=MemoryError):
+                            self.assertFalse(job.start_for_setup(0))
+                        submit.assert_not_called()
+                    else:
+                        self.assertEqual(job.start_for_setup(1 << 60 if kind == 'tight' else 0),
+                                         kind != 'tight')
+                        submit.assert_called_once()
+                        ptr = submit.call_args.args[3].value
+                        self.assertEqual(ptr == work.data.ptr, kind != 'changed')
+                    self.assertIsNone(job._staged)
+                    if kind in ('tight', 'allocation'):
+                        self.assertIsNone(job.handle)
+                        self.assertIsNone(job.scratch)
+                        self.assertEqual(join.call_count, int(kind == 'tight'))
+                        job.start()
+                        self.assertIsNot(job.scratch, work)
+                    self.assertTrue(job.finish())
+                    self.assertFalse(job.finish())
+                    self.assertEqual(join.call_count, 1 + int(kind == 'tight'))
+                    np.testing.assert_allclose(job.s.get(), ref, atol=1.e-13, rtol=1.e-13)
 
     def test_overlap_prefetch(self):
         from gpu4pyscf.dft._omol25_scf import OverlapSolve
@@ -4738,6 +4964,80 @@ class DeviceKernels(unittest.TestCase):
             hermi_triu(out, hermi=1, inplace=True)
             np.testing.assert_array_equal(out.get(), 1. + x @ x.T)
 
+    def test_exchange_gram_pitch(self):
+        """Check split words, reference, tail and bounds for both Gram operands."""
+        from unittest.mock import patch
+        from gpu4pyscf.df import _sparse_exchange as sx
+        from gpu4pyscf.lib.cupy_helper import ndarray
+        if not sx._supported():
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(4516)
+        n, o, width = 3073, 32, 64
+        k = o * width
+        x = sx.Exchange()
+        x.nao, x.nocc, x.can_split = n, o, True
+        x.gather, x.rows_b = range(16), n * 16
+        # One shared orbital block, one integral block per permuted AO.
+        meta = np.zeros((n, 4), dtype=np.int32)
+        meta[:, 0] = rng.permutation(n)
+        meta[:, 2], meta[:, 3] = 16 * np.arange(n), 16
+        x.meta = cp.asarray(meta)
+        def sample(shape):
+            a = rng.integers(-3, 4, shape, dtype=np.int8).astype(np.float16)
+            a *= np.float16(.125)
+            if a.ndim == 4:
+                a[:, :, 35:, :] = 0.
+            return cp.asarray(a.view(np.uint16))
+        x.ah, x.al = (sample((o, 16)) for _ in range(2))
+        x.bh, x.bl = (sample((n, 8, width, 2)).reshape(x.rows_b, width) for _ in range(2))
+        empty = cp.empty
+        def separate(shape, *, dtype):
+            if isinstance(shape, tuple):
+                raise MemoryError()
+            return empty(shape, dtype=dtype)
+        with patch.object(cp, 'empty', side_effect=separate):
+            small = sx.GramWorkspace.allocate(x, 32)
+        self.assertIsInstance(small, tuple)
+        self.assertIsNone(sx.GramWorkspace.plan(x, None, small))
+        pair = sx.GramWorkspace.allocate(x, n*k)
+        work = cp.empty((1, n*k), dtype=np.float32)
+        plan = sx.GramWorkspace.plan(x, work, pair)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.stride, k+32)
+        self.assertEqual(work.nbytes, pair.nbytes)
+        self.assertIsNone(sx.GramWorkspace.plan(x, work[:, :-1], pair))
+        expected, residual, saved = [cp.empty((n, o, width), dtype=np.uint16) for _ in range(3)]
+        hi = ndarray((2*n*k,), dtype=np.uint16, buffer=work)
+        hi = hi[:n*plan.stride].reshape(n, plan.stride)
+        lo = pair.reshape(-1)[:hi.size].reshape(hi.shape)
+        center = sx.CenteredGram()
+        center.exchange, center.scale, center.fused = x, 2., True
+        center.reference = [saved]
+        self.assertFalse(plan.project(.5, 2., saved=pair[0].reshape(saved.shape)))
+        self.assertFalse(plan.project(.5, 2., reference=saved, leading=True))
+        for mode in ('leading', 'save', 'full', 'center'):
+            leading = mode == 'leading'
+            hi.fill(0x7e01)
+            lo.fill(0x7e01)
+            if mode == 'center':
+                center.project(0, expected, residual, .499)
+                self.assertTrue(plan.project(.499, 2., reference=saved))
+            else:
+                x.contract_split(expected, None if leading else residual, .5, 2.)
+                self.assertTrue(plan.project(.5, 2., leading=leading,
+                                             saved=saved if mode == 'save' else None))
+            for dst, src in ((hi, expected), (lo, residual)):
+                got = dst.get()
+                np.testing.assert_array_equal(got[:, k:], 0x7e01)
+                if dst is lo and leading:
+                    np.testing.assert_array_equal(got, 0x7e01)
+                else:
+                    np.testing.assert_array_equal(got[:, :k], src.get().reshape(n, k))
+                    np.testing.assert_array_equal(got[:, :k].reshape(n, o, width)[:, :, 35:] & 0x7fff, 0)
+            if mode == 'save':
+                np.testing.assert_array_equal(saved.get(), expected.get())
+
+
     def test_centered_exchange(self):
         """Compare centered operands with FP32 projections for a ragged final block."""
         from gpu4pyscf.df._sparse_exchange import CenteredGram, Exchange, _supported
@@ -4861,6 +5161,77 @@ class DeviceKernels(unittest.TestCase):
         restored = u @ out.get().astype(np.float64) @ u.T
         ref = c.T @ ((q.astype(np.float64) * 2.**-21)[:, :, None] * c)
         np.testing.assert_allclose(restored, ref, atol=1.e-8, rtol=3.e-5)
+
+    def test_quantized_exchange_decode(self):
+        import ctypes
+        from types import SimpleNamespace
+        from gpu4pyscf.df import _sparse_exchange as sx
+
+        if not sx._supported():
+            self.skipTest('PVC only')
+        launch = sx.libdpnp_helper.spk_decode_quads
+        rng = np.random.default_rng(16824)
+        sentinel = 0x7fff
+        for n, step, height in ((4, 2, 1), (32, 6, 63), (68, 4, 67), (260, 2, 99)):
+            slots = sx._align(2*n + 1, 16)
+            physical = rng.permutation(np.arange(2*n, dtype=np.int32)).reshape(n, 2)
+            physical[0, 1] = -1
+            loc = physical.copy()
+            merge = sx._index_library().spk_adjacent_stores
+            self.assertGreaterEqual(merge(sx._host_ptr(loc), n, slots), 1)
+            pitch = ((n + 63) // 64) * (64 >> step)
+            q = rng.integers(-32768, 32768, (height, n), dtype=np.int16)
+            q[:, :4] = [-32768, -1, 0, 32767]
+            s = np.exp2(rng.uniform(-52., -13., (height, pitch))).astype(np.float32)
+            if n >= 32:
+                # Distinguish a rounded float product from a fused residual.
+                q[0, 0] = -27490
+                s[0, 0] = np.float32(2.84573892228579e-10)
+            x = sx.Exchange()
+            x._adjacent, x.shift, x.pitch, x.nocc = True, step, pitch, 32
+            x.loc = cp.asarray(loc)
+            x.gather = cp.asarray(np.arange(16, dtype=np.int32))
+            x.ah, x.al = [cp.zeros((32, 16), dtype=np.uint16) for _ in range(2)]
+            x.bh, x.bl = [cp.full((slots, 64), sentinel, dtype=np.uint16) for _ in range(2)]
+            coeff = tuple(cp.zeros((16, 32), dtype=np.uint16) for _ in range(2))
+            df = SimpleNamespace(_cderi=[cp.asarray(q)], _cderi_scales=[cp.asarray(s)])
+            args = tuple(sx._ptr(a) for a in (
+                df._cderi[0], df._cderi_scales[0], x.loc, x.bh, x.bl))
+            size = min(64, height)
+            tail = (n, 64, size, pitch, step, ctypes.c_float(2048), None, slots, height, 0)
+            for index, invalid in ((0, n-1), (3, 0), (4, 1), (5, ctypes.c_float(.75)),
+                                   (7, slots-1), (8, size-1), (9, 2)):
+                bad = list(tail)
+                bad[index] = invalid
+                self.assertEqual(launch(*args, *bad, sx._stream()), 1)
+            self.assertTrue((x.bh.get() == sentinel).all() and (x.bl.get() == sentinel).all())
+            self.assertEqual(launch(*args, *tail, sx._stream()), 0)
+            self.assertTrue((x.bh.get() != sentinel).any())
+            permutation = rng.permutation(height).astype(np.int32)
+            for pick in (None, cp.asarray(permutation)):
+                indices = np.arange(height) if pick is None else permutation
+                for scale, first in ((2048., None), (2048., 0), (2048., 64), (.5, None)):
+                    x.bh.fill(sentinel)
+                    x.bl.fill(sentinel)
+                    expected = [np.full((slots, 64), sentinel, dtype=np.uint16) for _ in range(2)]
+                    it = x.blocks(df, coeff, scale, pick, leading_from=first)
+                    for ib, ((high, low), sub) in enumerate(it):
+                        rows = indices[ib*64:ib*64+len(sub)]
+                        a = np.zeros((n, 64), dtype=np.float32)
+                        a[:, :len(rows)] = (q[rows].astype(np.float32)
+                                            * s[rows][:, np.arange(n) >> step] * np.float32(scale)).T
+                        h = a.astype(np.float16)
+                        h[np.abs(h) < 2.**-14] = 0.
+                        l = ((a - h.astype(np.float32)) * np.float32(1024.)).astype(np.float16)
+                        for j, bits in enumerate((h.view(np.uint16), l.view(np.uint16))):
+                            if j == 1 and first is not None and ib*64 >= first:
+                                continue
+                            for col in physical.T:
+                                keep = col >= 0
+                                expected[j][col[keep]] = bits[keep]
+                        for target, actual in zip(expected, (high, low)):
+                            packed = target.reshape(-1, 2, 64).transpose(0, 2, 1)
+                            np.testing.assert_array_equal(packed.reshape(slots, 64), actual.get())
 
     def test_paired_exchange_stores(self):
         import ctypes

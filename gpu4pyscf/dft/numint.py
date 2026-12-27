@@ -3097,7 +3097,9 @@ def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma
         if kernel(1, ptr(reduced.data.ptr), *args, ptr(buf.data.ptr),
                   ptr(int(buf.data.ptr) + 16 * plane), stream):
             raise RuntimeError('SYCL NLC gradient panel failed')
-        out[idx] += reduced[:width]
+        # The mask lists each active AO once. Read only len(idx)
+        # rows of the reusable buffer, including the last partial panel.
+        _occupied_rows(libdpnp_helper.sycl_occupied_rows, out, reduced, idx, scatter=True)
     return out
 
 

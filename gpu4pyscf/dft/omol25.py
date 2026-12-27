@@ -400,7 +400,10 @@ def evaluate_omol25(
     # Preserve all quadrature points and their weights. Spatially compact
     # blocks reduce the number of active shells in the AO screening step.
     spatial = False
-    if large and sycl and not grid_response and _workspace is None:
+    # The first solve in a fixed-geometry batch owns all three grids.
+    # Later solves reuse the same point order, block size and screening.
+    shared_grids = (not warm and 3072 <= mol.nao <= 4096 and cderi_dtype == 'auto')
+    if large and sycl and not grid_response and (_workspace is None or shared_grids):
         from gpu4pyscf.dft import numint
         spatial = (numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
                    and hasattr(gen_grid.libgdft, 'GDFT_grid_order'))
@@ -410,10 +413,16 @@ def evaluate_omol25(
     # point-charge plans and grids while the original FP64 solve is in flight.
     # Keep warm workspaces, tight memory and older libraries on eager setup.
     deferred = []
-    overlap_setup = (spatial and use_coarse and level_shift is None
-                     and 3072 <= mol.nao <= 4096 and cderi_dtype == 'auto'
-                     and hasattr(gen_grid.libgdft, 'GDFT_rks_atomic')
-                     and cp.cuda.runtime.memGetInfo()[0] > 12.e9 + 160 * mol.nao**2)
+    atomic_grid = spatial and use_coarse and cderi_dtype == 'auto' and _workspace is None
+    overlap_setup = (atomic_grid and level_shift is None and 3072 <= mol.nao <= 4096
+                     and hasattr(gen_grid.libgdft, 'GDFT_rks_atomic'))
+    stage_overlap = False
+    if overlap_setup:
+        from gpu4pyscf.dft._omol25_scf import OverlapSolve
+        overlap_reserve = 12.e9 + 160 * mol.nao**2
+        stage_overlap = OverlapSolve._can_stage(mf)
+        if not stage_overlap:
+            overlap_setup = cp.cuda.runtime.memGetInfo()[0] > overlap_reserve
 
     def _prepare(func, *args):
         if overlap_setup:
@@ -537,6 +546,8 @@ def evaluate_omol25(
             mf.nlcgrids._rks_block_size = 24576
         if spatial:
             mf.nlcgrids._spatial_block = mf.nlcgrids._rks_block_size = 16384
+            if cderi_dtype == 'auto' and nlc_grid_level == 1:
+                mf.nlcgrids._centered_block = 4096
         _prepare(mf.nlcgrids.build)
 
     orig_nlc = mf._numint.nr_nlc_vxc
@@ -761,7 +772,7 @@ def evaluate_omol25(
         st['cyc'] += 1
         # The first atomic guess uses a fully FP64 potential. Give only
         # this coarse pass the native sparse projection and symmetric Gram.
-        if spatial and use_coarse and cderi_dtype == 'auto':
+        if atomic_grid:
             mf._numint._atomic_vxc_grid = grids_coarse if st['cyc'] == 1 else None
         if large or compact or precise:
             st['shell_input'] = dm_ if getattr(dm_, '_closed_shell', None) else None
@@ -968,12 +979,15 @@ def evaluate_omol25(
     if large or host_solve or ((compact or precise) and mol.nao >= 768):
         from gpu4pyscf.dft._omol25_scf import OccupiedSolver
         mf.eig = OccupiedSolver(mf, _workspace.coeff if warm else None, host=host_solve)
+    pending = None
     predictor = None
     correction = None
     if (large or compact or precise) and use_coarse and level_shift is None:
         from gpu4pyscf.dft._omol25_scf import CoarseExchange, GridCorrection
         if large:
-            predictor = CoarseExchange(mf, st)
+            if stage_overlap:
+                pending = OverlapSolve.stage(mf)
+            predictor = CoarseExchange(mf, st, pending.s if pending is not None else None)
             mf.get_k = predictor
             mf.get_ovlp = lambda *a, **kw: predictor.s
             if (not warm and 3072 <= mol.nao <= 4096 and cderi_dtype == 'auto'
@@ -1021,10 +1035,10 @@ def evaluate_omol25(
         # The occupied-space XC update needs the same overlap as the SCF.
         overlap = mf.get_ovlp()
         mf.get_ovlp = lambda *a, **kw: overlap
-    pending = None
     if not warm and 128 <= mol.nao <= 4096 and (predictor is not None or compact or precise):
-        from gpu4pyscf.dft._omol25_scf import OverlapSolve
-        pending = OverlapSolve(predictor.s if predictor is not None else overlap)
+        if pending is None:
+            from gpu4pyscf.dft._omol25_scf import OverlapSolve
+            pending = OverlapSolve(predictor.s if predictor is not None else overlap)
         mf.check_linear_dependency = pending
     if warm:
         mf.get_ovlp = lambda *a, **kw: _workspace.s
@@ -1125,8 +1139,12 @@ def evaluate_omol25(
 
     t_scf0 = time.perf_counter()
     try:
+        retry_launch = False
         if pending is not None:
-            pending.start()
+            if stage_overlap and deferred:
+                retry_launch = not pending.start_for_setup(overlap_reserve)
+            else:
+                pending.start()
         if deferred:
             # Use the same construction order. The existing finally joins
             # the solve even if a constructor or a grid allocation fails.
@@ -1136,6 +1154,8 @@ def evaluate_omol25(
             deferred.clear()
             # Preserve the original SCF timer. Total wall includes setup.
             t_scf0 += time.perf_counter() - t_setup
+        if retry_launch:
+            pending.start()
         start_dm = dm0
         if high_spin or compare_spin:
             try:
@@ -1464,6 +1484,8 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
     the first converged density, integration grids, overlap factorization
     and density-fitting tensors. Large systems can also use the linearized
     exchange and grid changes to predict the first few potential builds.
+    On a single tile, eligible fixed grids use the same spatial grouping
+    as an independent evaluation. This keeps every point and signed weight.
     Two full builds are required after prediction before convergence.
     Every environment gets a fresh QM/MM
     wrapper, nuclear energy and SCF solution. The cache is local to this
