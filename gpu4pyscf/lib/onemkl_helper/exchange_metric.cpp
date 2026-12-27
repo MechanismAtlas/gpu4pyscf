@@ -149,6 +149,9 @@ void term_peaks(sycl::queue &q, const double *peak, double *values, int rows, in
 // would be discarded. This reallocates but never increases the original
 // triangular allowance. Reserve more than the FP64 roundoff of all the
 // products and reductions, including up to ceil(max_aux/8) inner blocks.
+// Reuse each eight-value inverse bound for two adjacent row blocks.
+// The independent reductions keep the order and budget of each row. For
+// an odd tail the second reduction uses the last row and makes no store.
 void select_terms(sycl::queue &q, const double *bound, const double *values, unsigned *masks,
                   int rows, int n, int pitch) {
     constexpr int wg = 64, groups = wg/16;
@@ -156,12 +159,12 @@ void select_terms(sycl::queue &q, const double *bound, const double *values, uns
     constexpr int count = 4;
     int nr = (rows+31)/32, nb = (n+31)/32, nk = nb*parts, stride = pitch/span_k;
     int words = (nk+31)/32;
-    q.parallel_for(sycl::nd_range<1>(size_t(nr)*nb*wg, wg),
+    q.parallel_for(sycl::nd_range<1>(size_t((nr+1)/2)*nb*wg, wg),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            int b = it.get_group_linear_id(), j = b%nb, r = b/nb;
+            int b = it.get_group_linear_id(), j = b%nb, r = 2*(b/nb);
             int id = it.get_local_linear_id(), lane = id%16;
             int used = sycl::min((n+span_k-1)/span_k, (j+1)*parts);
-            double pairs[2*steps], acc[count] = {};
+            double pairs[2][2*steps], acc[2][count] = {};
             constexpr double bins[count] = {6, 24, 96, 384};
             constexpr double base = threshold * (1.-1.e-10);
 #pragma unroll
@@ -170,50 +173,65 @@ void select_terms(sycl::queue &q, const double *bound, const double *values, uns
 #pragma unroll
                 for (int x = 0; x < 2; ++x) {
                     int k = first+16*x;
-                    double z = 0.;
+                    double z[2] = {};
                     if (k < used) {
-                        double peak = 0.;
+                        double peak[2] = {};
 #pragma unroll
                         for (int i = 0; i < span_k; ++i) {
-                            double v = values[i*nr*stride+r*stride+k];
                             double u = bound[(i+1)*nb*nk+j*nk+k];
-                            peak = sycl::fmax(peak, v);
-                            z = sycl::fma(v, u, z);
+#pragma unroll
+                            for (int a = 0; a < 2; ++a) {
+                                int row = sycl::min(r+a, nr-1);
+                                double v = values[(i*nr+row)*stride+k];
+                                peak[a] = sycl::fmax(peak[a], v);
+                                z[a] = sycl::fma(v, u, z[a]);
+                            }
                         }
                         double col = bound[j*nk+k];
-                        z = sycl::isfinite(peak) && sycl::isfinite(col)
-                            ? sycl::fmin(z, peak*col) : std::numeric_limits<double>::infinity();
-                    }
-                    pairs[2*w+x] = z;
 #pragma unroll
-                    for (int l = 0; l < count; ++l)
-                        if (z <= base*bins[l]) acc[l] += z;
+                        for (int a = 0; a < 2; ++a) {
+                            z[a] = sycl::isfinite(peak[a]) && sycl::isfinite(col)
+                                ? sycl::fmin(z[a], peak[a]*col)
+                                : std::numeric_limits<double>::infinity();
+                        }
+                    }
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        pairs[a][2*w+x] = z[a];
+#pragma unroll
+                        for (int l = 0; l < count; ++l)
+                            if (z[a] <= base*bins[l]) acc[a][l] += z[a];
+                    }
                 }
             }
-            double budget = base*used, limit = base, hi = 1024*base;
 #pragma unroll
-            for (int l = 0; l < count; ++l) {
-                double sum = sycl::reduce_over_group(it.get_group(), acc[l], sycl::plus<double>());
-                if (sum <= budget) limit = base*bins[l];
-                else hi = sycl::fmin(hi, base*bins[l]);
-            }
+            for (int a = 0; a < 2; ++a) {
+                double budget = base*used, limit = base, hi = 1024*base;
 #pragma unroll
-            for (int iter = 0; iter < 3; ++iter) {
-                double mid = (limit+hi)*.5, sum = 0.;
+                for (int l = 0; l < count; ++l) {
+                    double sum = sycl::reduce_over_group(it.get_group(), acc[a][l], sycl::plus<double>());
+                    if (sum <= budget) limit = base*bins[l];
+                    else hi = sycl::fmin(hi, base*bins[l]);
+                }
 #pragma unroll
-                for (int l = 0; l < 2*steps; ++l)
-                    if (pairs[l] <= mid) sum += pairs[l];
-                sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<double>());
-                if (sum <= budget) limit = mid;
-                else hi = mid;
-            }
+                for (int iter = 0; iter < 3; ++iter) {
+                    double mid = (limit+hi)*.5, sum = 0.;
 #pragma unroll
-            for (int w = 0; w < steps; ++w) {
-                int word = w*groups+id/16;
-                unsigned bits = (pairs[2*w] <= limit ? 0 : 1u << lane)
-                              | (pairs[2*w+1] <= limit ? 0 : 1u << (lane+16));
-                unsigned mask = sycl::reduce_over_group(it.get_sub_group(), bits, sycl::bit_or<unsigned>());
-                if (!lane && word < words) masks[b*words+word] = mask;
+                    for (int l = 0; l < 2*steps; ++l)
+                        if (pairs[a][l] <= mid) sum += pairs[a][l];
+                    sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<double>());
+                    if (sum <= budget) limit = mid;
+                    else hi = mid;
+                }
+#pragma unroll
+                for (int w = 0; w < steps; ++w) {
+                    int word = w*groups+id/16;
+                    unsigned bits = (pairs[a][2*w] <= limit ? 0 : 1u << lane)
+                                  | (pairs[a][2*w+1] <= limit ? 0 : 1u << (lane+16));
+                    unsigned mask = sycl::reduce_over_group(it.get_sub_group(), bits, sycl::bit_or<unsigned>());
+                    if (!lane && r+a < nr && word < words)
+                        masks[((r+a)*nb+j)*words+word] = mask;
+                }
             }
         });
 }

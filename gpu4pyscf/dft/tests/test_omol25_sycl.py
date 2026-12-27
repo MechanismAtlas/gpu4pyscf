@@ -2260,6 +2260,34 @@ class DeviceKernels(unittest.TestCase):
                 np.testing.assert_allclose(value.get(), ref, rtol=1e-10, atol=1e-10)
             self.assertEqual(kernel.call_count, 2)
 
+    def test_radial_aux_blocks(self):
+        """Preserve angular boundaries, irregular pair tails and the fallback."""
+        from unittest.mock import patch
+        from gpu4pyscf.df import j_engine_3c2e as md
+
+        l = np.repeat([0, 1, 2, 3, 4], [13, 1, 6, 5, 2])
+        k = np.r_[7, 7 + np.cumsum(np.arange(len(l)) % 9 + 1)].astype(np.int32)
+        bas = np.zeros((k[-1] - k[0], 8), dtype=np.int32)
+        bas[:, md.ANG_OF] = np.repeat(l, np.diff(k))
+        mol = SimpleNamespace(nbas=7, mol=SimpleNamespace(nao=3384),
+                              _bas=np.zeros((7, 8), dtype=np.int32))
+        opt = SimpleNamespace(mol=mol, auxmol=SimpleNamespace(_bas=bas),
+                              ksh_offsets=k)
+        offsets = np.array([0, 1, 128, 256, 385, 1409], dtype=np.int32)
+        p, s = md._radial_aux_blocks(opt, offsets)
+        self.assertEqual(p.dtype, np.int32)
+        self.assertEqual(s.dtype, np.int32)
+        expect = [i for a, b in zip(offsets, offsets[1:]) for i in range(a, b, 128)]
+        np.testing.assert_array_equal(p.get(), expect + [1409])
+        np.testing.assert_array_equal(s.get(), k[[0, 6, 12, 13, 14, *range(20, 28)]])
+        for bad in ([0], [0, 4, 4], [0, 2**22 + 1]):
+            self.assertIsNone(md._radial_aux_blocks(opt, np.array(bad, dtype=np.int32)))
+        with patch.object(md.cp, 'asarray', side_effect=[p, MemoryError()]):
+            self.assertIsNone(md._radial_aux_blocks(opt, offsets))
+        with patch.object(md.cp, 'asarray', side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                md._radial_aux_blocks(opt, offsets)
+
     def test_radial_coulomb(self):
         """Check both Hermite contractions on nearby and distant centers."""
         from unittest.mock import patch
@@ -2283,7 +2311,9 @@ class DeviceKernels(unittest.TestCase):
                 ref = np.einsum('ijp,ji->p', ints, d)
                 np.testing.assert_allclose(actual.get(), ref, atol=1.e-10, rtol=1.e-10)
             self.assertEqual(kernel.call_count, 2)
-        actual = md.contract_int3c2e_auxvec(mol, aux, cp.asarray(coeff), opt)
+        with patch.object(md, '_radial_aux_blocks', wraps=md._radial_aux_blocks) as blocks:
+            actual = md.contract_int3c2e_auxvec(mol, aux, cp.asarray(coeff), opt)
+        self.assertEqual(blocks.call_count, 1)
         ref = np.einsum('ijp,p->ij', ints, coeff)
         np.testing.assert_allclose(actual.get(), ref, atol=1.e-10, rtol=1.e-10)
 
@@ -3384,7 +3414,7 @@ class DeviceKernels(unittest.TestCase):
         if not _supported() or not hasattr(lib, 'exchange_project_terms'):
             self.skipTest('PVC only')
         rng = np.random.default_rng(1103)
-        for m, n in ((1, 33), (63, 256), (129, 1025), (72, 187), (128, 512)):
+        for m, n in ((1, 33), (63, 256), (129, 1025), (72, 187), (128, 512), (129, 257)):
             with self.subTest(rows=m, auxiliaries=n):
                 nr, nb = (m+31)//32, (n+31)//32
                 pitch = 32*nb + 64
@@ -3400,6 +3430,13 @@ class DeviceKernels(unittest.TestCase):
                 if nr > 2:
                     x[32:64] = 1.25e-9*(1.+rng.uniform(-1.e-7, 1.e-7, (32, n)))
 
+                if (m, n) == (129, 257):
+                    # A distinct, well-separated decision in each 32-row block.
+                    # The final block has only one row and no paired neighbor.
+                    u = np.triu(np.ones_like(u))
+                    pattern = (np.arange(m)[:, None]//32 + np.arange(n)//8) % 5
+                    x = np.where(pattern < 2, 2.**-8, 2.**-48)
+
                 perm = cp.asarray(rng.permutation(n).astype(np.int32))
                 raw = cp.asarray(x)
                 mat = cp.asarray(u)
@@ -3409,7 +3446,8 @@ class DeviceKernels(unittest.TestCase):
                 tmp = cp.empty((nr*32, pitch), dtype=np.float64)
                 peak = cp.empty((nr*4, pitch), dtype=np.float64)
                 flags = cp.empty((8, nr, pitch//8), dtype=np.float64)
-                masks = cp.empty((nr, nb, (nk+31)//32), dtype=np.uint32)
+                guard = cp.full((nr+1, nb, (nk+31)//32), 0x57291824, dtype=np.uint32)
+                masks = guard[:nr]
                 output = cp.full((m+1, n), 19., dtype=np.float64)
                 self.assertEqual(lib.exchange_pack_terms(
                     _pointer(mat), _pointer(packed), _pointer(bounds), n, pitch), 0)
@@ -3418,6 +3456,7 @@ class DeviceKernels(unittest.TestCase):
                     *map(_pointer, params), 1, n, m, n, pitch), 0)
                 result = output.get()
                 np.testing.assert_array_equal(result[m], 19.)
+                np.testing.assert_array_equal(guard[-1].get(), 0x57291824)
                 # Check zeroed lanes as well as the values used for screening.
                 padded = np.zeros((nr*32, pitch))
                 padded[:m, :n] = x
@@ -3436,6 +3475,8 @@ class DeviceKernels(unittest.TestCase):
                 bits = np.unpackbits(masks.get().view(np.uint8), axis=2, bitorder='little')
                 self.assertFalse(bits[:, :, len(inner):].any())
                 used = bits[:, :, :len(inner)].transpose(0, 2, 1)
+                if (m, n) == (129, 257):
+                    np.testing.assert_array_equal(used, bound > 1.25e-9)
                 omitted = np.where(used, 0., bound).sum(axis=1)
                 budget = 1.25e-9*np.minimum(4*(np.arange(nb)+1), len(inner))
                 self.assertTrue((omitted <= budget).all())

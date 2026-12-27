@@ -162,6 +162,38 @@ def _radial_offsets(auxmol, start):
     return np.asarray(offsets, dtype=np.int32)
 
 
+def _radial_aux_blocks(opt, pairs):
+    """Partition the radial J back transformation without changing the pair list."""
+    k = opt.ksh_offsets
+    if (opt.mol.mol.nao > 4096 or opt.mol._bas[:, ANG_OF].max() > 3 or
+            not 1 < len(k) < 65536 or not 1 < len(pairs) < 65536 or
+            not 0 < pairs[-1] <= 2**22):
+        return None
+    # Each group of 128 pairs can run independently. Only split the
+    # existing intervals so each new interval has a single angular order.
+    counts = (np.diff(pairs) + 127) // 128
+    total = int(counts.sum())
+    if (counts <= 0).any() or total + 1 + len(k) > 65536:
+        return None
+    starts = np.cumsum(counts) - counts
+    idx = np.repeat(np.arange(len(counts)), counts)
+    p = np.empty(total + 1, dtype=np.int32)
+    p[:-1] = pairs[idx] + (np.arange(total) - starts[idx]) * 128
+    p[-1] = pairs[-1]
+
+    # Accumulate six neighboring blocks locally for s, p and d. The
+    # original block boundaries preserve complete runs on each center.
+    # Leave the higher orders to the original kernels at their usual size.
+    order = opt.auxmol._bas[k[:-1] - opt.mol.nbas, ANG_OF]
+    edges = np.r_[0, np.flatnonzero(np.diff(order)) + 1, len(order)]
+    groups = [k[a:b:6 if order[a] <= 2 else 1] for a, b in zip(edges, edges[1:])]
+    shells = np.concatenate(groups + [k[-1:]])
+    try:
+        return cp.asarray(p), cp.asarray(shells)
+    except cp.cuda.memory.OutOfMemoryError:
+        return None
+
+
 class Int3c2eOpt:
     def __init__(self, mol, auxmol):
         self.mol = mol
@@ -668,6 +700,12 @@ class Int3c2eOpt:
                 shells = cp.empty((auxmol.nbas, 6), dtype=np.float64)
                 sums = cp.empty_like(aux_xyz)
                 fn_aux = libvhf_md.sycl_contract_auxvec_radial
+                if n_dm == 1 and n_devs == 1:
+                    blocks = _radial_aux_blocks(self, shl_pair_offsets_h)
+                    if blocks is not None:
+                        pair_ij_offsets, ksh_offsets = blocks
+                        sp_blocks = len(pair_ij_offsets) - 1
+                        ksh_blocks = len(ksh_offsets) - 1
                 prefix = (ctypes.c_void_p(shells.data.ptr), ctypes.c_void_p(sums.data.ptr))
             for i_dm in range(n_dm):
                 libvhf_md.aux_to_Rt(
