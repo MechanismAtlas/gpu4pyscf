@@ -125,6 +125,21 @@ class _NLCReference:
         return not -1.e-6 <= change < limit**2
 
 
+def _compact_pulay(nao, charge, automatic):
+    """Choose history transfer and trial screening for a cold coarse start."""
+    screen = automatic and 256 <= nao <= 1600
+    if nao < 768:
+        # The smaller fits start a new DIIS history on the fine grid.
+        return False, screen
+    if charge and not screen:
+        return False, False
+
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    if 64 * nao**2 >= get_avail_mem(exclude_memory_pool=True) // 8:
+        return False, False
+    return True, screen
+
+
 def _tighten_coulomb(df):
     """Restart incremental J once at the final screening precision."""
     if not getattr(df, '_response_j', False):
@@ -596,12 +611,12 @@ def evaluate_omol25(
     # The first fine-grid integration gives the correction for the
     # coarse Fock matrix at the same density. Transfer two recent
     # densities to this model when only the XC quadrature changes.
-    transfer = (compact and 768 <= mol.nao and mol.charge == 0 and use_coarse
-                and level_shift is None and coarse_j_auxbasis is None
-                and not grid_response and not warm and switch_cycle == 5)
-    if transfer:
-        from gpu4pyscf.lib.cupy_helper import get_avail_mem
-        transfer = 64 * mol.nao**2 < get_avail_mem(exclude_memory_pool=True) // 8
+    transfer = screen_trial = False
+    if (compact and use_coarse and level_shift is None and switch_cycle == 5
+            and coarse_j_auxbasis is None and not grid_response and not warm):
+        automatic = (_workspace is None and not has_mm and cderi_dtype == 'auto'
+                     and automatic_cutoff)
+        transfer, screen_trial = _compact_pulay(mol.nao, mol.charge, automatic)
     # Close nuclear contacts can produce a large transient redistribution
     # of charge. Keep this preconditioner on the restricted FP32 fit, with
     # its usual coarse-grid transition and no transferred DIIS history.
@@ -609,8 +624,6 @@ def evaluate_omol25(
                      and mol.charge == 0 and dm0 is None and _workspace is None
                      and use_coarse and switch_cycle == 7 and coarse_j_auxbasis is None
                      and level_shift is None and not grid_response and conv_tol_grad is None)
-    screen_history = (transfer and mol.nao <= 1600 and _workspace is None and not has_mm
-                      and cderi_dtype == 'auto' and automatic_cutoff)
     live_diis = [None]
     class _TrackDIIS(orig_DIIS):
         def __init__(self, *args, **kwargs):
@@ -626,16 +639,16 @@ def evaluate_omol25(
             return self._device.count
 
         def update(self, s, d, f, *args, **kwargs):
-            if transfer:
+            if transfer or screen_trial:
                 source = st.get('shell_input')
                 energies = st.get('orbital_energies')
-                if screen_history:
+                if screen_trial:
                     from gpu4pyscf.dft._omol25_scf import _screen_fock
-                if not st['fine'] and source is not None:
+                if transfer and not st['fine'] and source is not None:
                     history = st.setdefault('coarse_history', [])
                     history.append((source, f.copy(), energies))
                     del history[:-2]
-                elif st['fine_steps'] == 1:
+                elif transfer and st['fine_steps'] == 1:
                     history = st.pop('coarse_history', [])
                     if history and source is not None and correction.delta is not None:
                         # Use the same linearized grid potential and frozen
@@ -647,11 +660,11 @@ def evaluate_omol25(
                         for dm, coarse, previous in history:
                             st['shell_input'] = dm
                             trial = coarse + shift
-                            if screen_history:
+                            if screen_trial:
                                 trial = _screen_fock(mf, st, dm, previous, trial)
                             self._mix(s, dm, trial, *args, **kwargs)
                         st['shell_input'] = source
-                if screen_history:
+                if screen_trial:
                     f = _screen_fock(mf, st, source, energies, f)
                     if st['cyc'] == 12:
                         st.pop('charge_response', None)
@@ -1128,7 +1141,7 @@ def evaluate_omol25(
     if large or precise or spin_refine or correction is not None:
         def _observe(env):
             st['last_gradient'] = float(env['norm_gorb'])
-            if screen_charge or fit_response or screen_history:
+            if screen_charge or fit_response or screen_trial:
                 st['orbital_energies'] = env.get('mo_energy')
             # An ill-conditioned DIIS fit near a spin crossing can raise
             # the energy and converge to an excited stationary point. Give

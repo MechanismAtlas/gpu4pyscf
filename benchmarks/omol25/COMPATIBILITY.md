@@ -1,12 +1,71 @@
 # OMol25 dataset compatibility
 
-**Keep the proposed labels separate from OMol25.** The six-system
-tests check the accelerated solver against the specified FP64
-calculation. Only four of 3,308 independent FP64 controls met both
-absolute limits against the stored labels. On 2,985 inputs the two
-references are too far apart for any result to meet both sets of
-tolerances. These deliberately varied panels do not estimate the
-fraction of the full dataset that would pass.
+**Keep the new labels separate from OMol25.** Only 4 of 4,446 independent
+FP64 controls passed both absolute limits against the stored labels.
+On 4,063 inputs, no result can meet both the project and published-label
+limits. These panels deliberately cover different chemical and numerical
+cases. The counts do not estimate a population pass rate.
+
+### Two additional validation panels
+
+We froze the geometries before reading the labels. Both panels consist
+of restricted singlets from the training split with elements up to argon.
+All 988 neutral structures have a composition, charge and multiplicity
+combination absent from the earlier inventory. The 150 ions span charges
+−3 to +2. Some share compositions with earlier ions. All 4,446 IDs and
+sets of nuclear positions are distinct.
+
+The accelerated solver in the [twenty-eighth checkpoint](RESULTS.md#twenty-eighth-pvc-checkpoint)
+passed all 1,138 comparisons with the required FP64 calculation. The
+largest errors were 0.004016 meV/atom and 2.680 meV/Å. **Neither solver
+passed both limits on any of the 1,138 published labels.** The table
+counts FP64 results within each strict limit and cases where the two
+references differ by at least twice the limit. A conflict in either
+quantity precludes a joint pass.
+
+| Panel | Compared | Energy passes | Force passes | Both pass | Energy conflicts | Force conflicts | Either conflict |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Earlier panels | 3,308 | 12 | 1,629 | 4 | 2,964 | 212 | 2,985 |
+| Additional neutrals | 988 | 1 | 541 | 0 | 935 | 33 | 939 |
+| Additional ions | 150 | 0 | 33 | 0 | 139 | 6 | 139 |
+| All panels | 4,446 | 13 | 2,203 | 4 | 4,038 | 251 | 4,063 |
+
+All 1,138 FP64 energies exceeded their published values after conversion
+with ASE 2014 units. The median excess was 0.39868 meV/atom for neutrals
+and 0.47317 for ions. Median peak force errors were 4.787 and 5.795 meV/Å.
+These differences are much larger than the numerical errors above. They
+do not justify fitting an energy offset to the validation panels.
+
+### Mixing labels across an expanded set of pairs
+
+Combining these panels with the 2,366 restricted singlets below gives
+3,504 structures in 3,161 composition, charge and spin groups. Of these,
+239 groups contain at least two structures. We tested all 626 pairs,
+giving each pair equal weight. The 374 additional pairs are charged.
+Of these, 133 connect a new ion to an earlier geometry and 241 link two
+new ions. The table compares total energy gaps with published gaps.
+
+| Method | Members recalculated | Comparisons | Mean absolute error, meV | Maximum, meV | Reversals |
+|---|---|---:|---:|---:|---:|
+| FP64 | Both | 626 | 0.93534 | 6.45671 | 0 |
+| FP64 | One | 1,252 | 10.94734 | 23.21765 | 5 |
+| Lime842 | Both | 626 | 0.93516 | 6.45072 | 0 |
+| Lime842 | One | 1,252 | 10.96119 | 23.20936 | 5 |
+
+Recomputing both members preserved all orderings. The two solvers'
+recomputed gaps differed by at most 0.02915 meV. Replacing just one
+member reversed the same five orderings with both solvers. Two of the
+five are new, with absolute published gaps of 2.478 and 18.964 meV.
+There were no asymmetric ties. Comparisons sharing a structure are
+dependent. For a pair that crosses the label boundary, recompute both
+members with the same method.
+
+For reproduction, use [the label comparison](README.md#agreement-with-published-omol25-labels)
+and [mixed_labels.py](mixed_labels.py) on the combined records.
+The accelerated predictions used Lime847, New846 and Lime844 with
+the same engine. The ordered geometry files have SHA-256 digests
+`7ae3a5346a12c3b97cd80bd66f9e554e154002b55ca682007cc25a35af10f031` (neutral)
+and `062b5ebab2204fc88214605454a8b464e5cb100c3abf087e5b0d0dad5e0cd19a` (charged).
 
 ## What happens when only one structure has a new label?
 

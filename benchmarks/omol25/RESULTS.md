@@ -12,32 +12,32 @@ as numerical benchmarks. They do not certify a direct dataset extension.
 
 ## Latest verified performance
 
-The [twenty-seventh checkpoint](#twenty-seventh-pvc-checkpoint) used the default
+The [twenty-eighth checkpoint](#twenty-eighth-pvc-checkpoint) used the default
 evaluator on all twelve tiles of one Aurora node. The
-[component table](#component-times-for-the-twenty-seventh-build) compares
+[component table](#component-times-for-the-twenty-eighth-build) compares
 its synchronized profiles with the original implementation.
 
-| 136-atom QM/MM | Certified `2f7156f7` | Oak783 | Speedup |
+| 136-atom QM/MM | Certified `2f7156f7` | Lime842 | Speedup |
 |---|---:|---:|---:|
-| One cold evaluation | 159.40 s | 22.69 s | 7.03× |
-| Wall time for twelve cold evaluations | 198.22 s | 32.111 s | 6.17× |
-| Mean evaluation in that run | 173.91 s | 24.981 s | 6.96× |
+| One cold evaluation | 159.40 s | 22.61 s | 7.05× |
+| Wall time for twelve cold evaluations | 198.22 s | 32.171 s | 6.16× |
+| Mean evaluation in that run | 173.91 s | 24.999 s | 6.96× |
 
-The cold wall time gives 1,345.33 frames per node-hour.
-The sustained test completed 48 frames in 95.107 s including
-startup, or 1,816.90 frames per node-hour. At fixed geometry,
-the 60 additional charge environments took 13.559 s on average
-and at most 18.542 s for SCF and both gradients.
+The cold wall time gives 1,342.83 frames per node-hour.
+The sustained test completed 48 frames in 94.548 s including
+startup, or 1,827.64 frames per node-hour. At fixed geometry,
+the 60 additional charge environments took 13.561 s on average
+and at most 18.540 s for SCF and both gradients.
 
-| QM atoms | Original frames per tile-hour | Oak783 frames per tile-hour | Oak783 frames per node-hour | Speedup |
+| QM atoms | Original frames per tile-hour | Lime842 frames per tile-hour | Lime842 frames per node-hour | Speedup |
 |---|---:|---:|---:|---:|
-| 21 | 900.6 | 6,195.05 | 74,340.64 | 6.88× |
-| 42 | 401.1 | 2,190.18 | 26,282.18 | 5.46× |
-| 63 | 167.2 | 661.87 | 7,942.42 | 3.96× |
+| 21 | 900.6 | 6,603.19 | 79,238.24 | 7.33× |
+| 42 | 401.1 | 2,147.06 | 25,764.75 | 5.35× |
+| 63 | 167.2 | 683.52 | 8,202.25 | 4.09× |
 
 The packed rates use the common wall interval after warmup. All 792
 evaluations passed verification, including 144 warmups. For estimates
-on diverse geometries, see the [2,366-frame training panel](#twenty-sixth-pvc-checkpoint).
+on diverse geometries, see the [2,366-frame training panel](#mixed-workload-on-a-single-node).
 The [benchmark guide](README.md) explains how to measure a new workload.
 
 ## Starting point
@@ -4783,3 +4783,171 @@ The log suffixes start with `ji645m` for the independent suite,
 `ji645o` for the charge comparisons and `ji645p` for the paired
 enzyme runs. The [published-label compatibility limits](COMPATIBILITY.md)
 still apply.
+
+## Twenty-eighth PVC checkpoint
+
+### Charge response for small molecules and ions
+
+Lime842 extends the trial Fock preconditioner to more fresh compact
+restricted calculations. It builds a sparse model of the fitted charge
+response and uses it to choose trial orbitals. The physical energy and
+analytic forces retain the original functional, grids, density fit and
+convergence tests. The new default path excludes external MM charges,
+warm starts and explicit choices of fit precision or screening cutoff.
+
+* At 256–767 atomic orbitals, the fine grid starts a new DIIS history.
+  For double-precision fits up to 640 orbitals the model projects the
+  fit in FP64 and rounds only the trial probes to FP32.
+* At 768–1,600 orbitals, eligible ions now use the same transfer of
+  up to two recent coarse steps as neutral systems. This path also
+  changes the initial orbital level shift and incremental exchange.
+  The timings measure the combined changes.
+
+The solver constructs the model only through step four, when the
+previous orbital gradient is below 0.65.
+Small orbital gaps, unsuitable fit storage or insufficient memory can
+prevent the response update. The solver then uses the original Fock
+matrix. All model data belong to one evaluation.
+
+The intermediate Mint806 build enabled the smaller neutral case through
+640 orbitals. In four matched packed tests with 21 atoms, all 1,728
+evaluations passed, including warmups. Every one of 720 matched timed
+pairs took ten cycles on Oak783 and eight on Mint806. Throughput rose
+from 73,451.11 to 78,588.11 frames per node-hour.
+A separate three-way comparison on 132 charged geometries included all
+six method orders and one repeated geometry for load balance. All 399
+evaluations passed. Across the 132 geometries the cycle totals were
+1,661 without the change, 1,437 with only the current trial update and
+1,415 with history transfer. Two transfer trials needed additional cycles
+relative to the original solver, including one that went from 25 to 31.
+
+### Mixed workload on a single node
+
+Each job ran all 2,366 training geometries with the same worker pool.
+The rates include input processing, startup, evaluation and exit. We
+pooled the two elapsed times per version. The six launches ran in order
+Oak, Mint, Lime, Mint, Oak, Lime.
+
+| Version | First wall, s | Second wall, s | SCF cycles, first / second | Frames per node-hour |
+|---|---:|---:|---:|---:|
+| Oak783 | 480.981 | 481.775 | 26,193 / 26,192 | 17,694.21 |
+| Mint806 | 478.311 | 478.177 | 24,901 / 24,914 | 17,810.14 |
+| Lime842 | 468.609 | 469.214 | 24,093 / 24,081 | 18,164.61 |
+
+Lime gained 2.66% over Oak and 1.99% over Mint.
+Of the 1,214 geometries newly eligible relative to Oak, 1,160 used
+fewer cycles in the two runs combined, 41 were unchanged and 13 used
+more. The median time saved per eligible geometry was 172 ms after
+averaging the repeats. Compared with Mint the 448 additional geometries
+saved 1,629 cycles over both repeats. Other cases also changed in time,
+so these throughput comparisons include effects beyond the predictor.
+
+All 14,196 results passed their own FP64 checks. Worst errors were
+0.009473 meV/atom and 4.42721 meV/Å. In the original 192 neutral pairs,
+all six runs preserved energy order, with maximum gap error below
+0.02923 meV against FP64. The maximum force error in the mixed panel
+increased from 4.21026 meV/Å on Oak to 4.42721 on Lime.
+
+### Independent training geometries
+
+Two more panels were reserved for validation. All 3,264 accelerated
+results passed. The table gives one launch per version and panel,
+so small differences include startup and runtime variation.
+
+| Panel | Version | SCF cycles | Wall, s | Frames per node-hour | Max energy error, meV/atom | Max force error, meV/Å |
+|---|---|---:|---:|---:|---:|---:|
+| 988 neutral | Oak783 | 10,508 | 241.661 | 14,718.15 | 0.002266 | 2.6491 |
+| 988 neutral | Mint806 | 10,275 | 240.845 | 14,767.99 | 0.002243 | 2.6183 |
+| 988 neutral | Lime842 | 10,234 | 240.386 | 14,796.20 | 0.002243 | 2.6795 |
+| 150 charged | Oak783 | 1,657 | 39.566 | 13,647.95 | 0.004015 | 1.5496 |
+| 150 charged | Lime842 | 1,408 | 39.041 | 13,831.57 | 0.004015 | 2.4702 |
+
+The references here are independent FP64 calculations. On these same
+1,138 inputs, **zero** FP64 and zero Lime results met both published
+OMol25 limits. See the [label comparison](COMPATIBILITY.md) before
+combining records from different sources.
+
+### Independent default suite
+
+All 69 core tests, 187 additional SYCL tests, ten parity cases and
+twelve full-node cold checks passed. The single cold evaluation took
+22.61 s. The cold node run took 32.171 s and averaged 24.999 s per
+worker. The sustained run completed 48 frames in 94.548 s. All 72
+fixed-geometry counterfactuals passed, with the 60 incremental SCF and
+gradient times averaging 13.561 s and reaching 18.540 s. These enzyme
+tests use the same solver path as Oak783.
+
+| Reference comparison | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1897 | — |
+| Iodomethane | 0.057115 | 0.7403 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2217 | — |
+| Zinc complex | 0.017076 | 0.3546 | — |
+| Iron quintet | 0.001793 | 0.0684 | — |
+| Enzyme, one cold evaluation | 0.007303 | 1.2023 | — |
+| Enzyme, twelve cold workers | 0.008117 | 1.2369 | — |
+| Enzyme, sustained | 0.007943 | 1.2368 | 0.1680 |
+| Enzyme, 24 displaced geometries | 0.011720 | 1.5138 | 0.4008 |
+| Native and changed charges | 0.008297 | 3.8001 | 0.4847 |
+| Small systems, 60 evaluations | 0.057115 | 0.8577 | — |
+
+### Component times for the twenty-eighth build
+
+Each cell compares mean exclusive seconds from the original build
+and Lime842, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 57 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.196 | 0.823 → 0.336 | 1.662 → 0.973 | 40.020 → 5.800 |
+| Coulomb builds and solves | 0.560 → 0.219 | 0.943 → 0.667 | 2.631 → 1.164 | 23.321 → 2.779 |
+| Density-fitting construction | 0.799 → 0.462 | 0.975 → 0.559 | 1.489 → 0.868 | 18.822 → 4.315 |
+| Integral setup | 1.131 → 0.100 | 1.157 → 0.118 | 1.252 → 0.136 | 8.013 → 0.506 |
+| Semilocal potential and grid setup | 2.532 → 0.316 | 2.391 → 1.115 | 5.038 → 1.526 | 17.793 → 4.005 |
+| VV10 potential and gradient | 0.216 → 0.079 | 0.579 → 0.219 | 0.919 → 0.639 | 5.157 → 2.022 |
+| Overlap and orbital solves | 0.718 → 0.160 | 1.166 → 0.281 | 1.930 → 0.466 | 14.915 → 0.965 |
+| SCF updates and initial density | 0.285 → 0.373 | 0.307 → 0.541 | 0.439 → 1.407 | 1.013 → 1.161 |
+| Core Hamiltonian and embedding | 0.177 → 0.045 | 0.172 → 0.048 | 0.236 → 0.070 | 1.759 → 0.249 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.002 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.055 | 0.147 → 0.013 | 0.513 → 0.041 | 8.429 → 0.602 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.010 | 1.057 → 0.016 | 13.723 → 0.085 |
+| Other Coulomb and exchange forces | 0.473 → 0.185 | 0.630 → 0.272 | 0.985 → 0.457 | 9.859 → 2.252 |
+| Other gradient and evaluation | 0.385 → 0.413 | 0.465 → 0.019 | 0.390 → 0.430 | 0.590 → 0.522 |
+| Total | 8.619 → 2.613 | 10.752 → 4.200 | 19.454 → 8.197 | 167.818 → 25.267 |
+| Mean cycles | 10.500 → 8.000 | 8.000 → 9.000 | 12.500 → 13.000 | 14.500 → 10.000 |
+
+The 74-file source manifest has SHA-256
+`460bc73f8d60717d9347a8307ceabeb2f5506124fdf5578ff2993d6cdb1095e9`.
+The archive has SHA-256
+`dee5e8c3cc66bf3334281a12f586b680825569309877d9101a15cb87eb0d072d`.
+The suite log suffixes start with `ji646l842`.
+
+### Repeated measurements on a second node
+
+Each comparison used the same node for four launches in order Oak,
+Lime, Lime, Oak. The packed rates exclude one warmup per worker. The
+136-atom runs include startup. Each rate divides the total frame count
+by the two corresponding wall intervals. The last column counts faster
+Lime evaluations at the same tile, worker and position in the batch.
+
+| Atoms | Oak783 per node-hour | Lime842 per node-hour | Rate change | Faster paired evaluations |
+|---|---:|---:|---:|---:|
+| 21 | 74,156.94 | 79,593.64 | +7.33% | 711/720 |
+| 42 | 26,276.06 | 26,219.74 | -0.21% | 178/384 |
+| 63 | 8,259.86 | 8,262.39 | +0.03% | 103/192 |
+| 136 | 1,820.10 | 1,822.61 | +0.14% | 47/96 |
+
+All 3,168 packed evaluations, including warmups, and all 192 enzyme
+evaluations passed the reference checks. The 21-atom runs again took
+eight cycles instead of ten. The 42-atom runs took nine cycles in both
+versions and the 63-atom runs took thirteen or fourteen. Both versions
+took ten cycles on the enzyme. The latter three workloads use solver
+paths already present in Oak783. Their timing differences do not
+establish additional speedups. These logs use suffixes
+`ji647b` through `ji647e`.

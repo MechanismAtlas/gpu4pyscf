@@ -237,9 +237,16 @@ class ChargeResponse:
             return None
         b = fit._cderi[0]
         order = fit._aux_sorting
+        if fit._cderi_idx is None or not len(fit._cderi_idx):
+            return None
         addr = fit._cderi_idx[0]
-        if (not isinstance(b, cp.ndarray) or b.dtype != np.float32
-                or b.ndim != 2 or b.shape[1] != addr.size):
+        if (not isinstance(b, cp.ndarray) or b.ndim != 2 or
+                not isinstance(addr, cp.ndarray) or addr.shape != (b.shape[1],)):
+            return None
+        if sparse and (addr.dtype != np.int32 or not 0 < addr.size <= mol.nao**2):
+            return None
+        if b.dtype != np.float32 and not (
+                sparse and mol.nao <= 640 and b.dtype == np.float64):
             return None
         o, v, gap = orbitals
         n, m = mol.nao, mol.natm
@@ -277,6 +284,10 @@ class ChargeResponse:
         # Use the same Cartesian transform as the exchange gradient. The
         # probe metric itself is the full Coulomb metric.
         weights = cp.asarray(cross) @ cp.asarray(a)
+        if b.dtype == np.float64:
+            # Keep the fit and projection in double precision. Round only
+            # the packed probes consumed by the trial preconditioner.
+            return metric, (weights @ b).astype(np.float32)
         return metric, weights.astype(np.float32) @ b
 
     def __init__(self, mol, aux, a, b, addr, o, v, gap):

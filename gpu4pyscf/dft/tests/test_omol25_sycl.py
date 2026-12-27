@@ -4115,6 +4115,77 @@ class DeviceKernels(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 x.apply(f, orbital)
 
+    def test_compact_pulay(self):
+        """Check size boundaries and memory declines on both charge paths."""
+        from unittest.mock import patch
+        from gpu4pyscf.dft.omol25 import _compact_pulay
+        from gpu4pyscf.lib import cupy_helper
+
+        with patch.object(cupy_helper, 'get_avail_mem') as available:
+            for charge in (0, -1, 2):
+                for n in (255, 256, 640, 641, 767):
+                    self.assertEqual(_compact_pulay(n, charge, True), (False, n >= 256))
+                    self.assertEqual(_compact_pulay(n, charge, False), (False, False))
+            available.assert_not_called()
+            for n in (768, 1024, 1600, 1601, 2047):
+                for charge in (0, -1, 2):
+                    for auto in (False, True):
+                        screen = auto and n <= 1600
+                        available.return_value = 512 * n**2
+                        self.assertEqual(_compact_pulay(n, charge, auto), (False, False))
+                        available.return_value += 8
+                        self.assertEqual(_compact_pulay(n, charge, auto),
+                                         (not charge or screen, screen))
+
+    def test_double_fit_charge_probes(self):
+        """Project the double fit before rounding the compact probes."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.df._exchange_metric import AtomicResponse
+        from gpu4pyscf.dft._omol25_scf import ChargeResponse
+
+        mol = gto.M(atom='O 0 0 0; H 0 1 0; H 1 0 0', basis='sto-3g', verbose=0)
+        aux = mol.copy()
+        aux.cart = True
+        n = mol.nao
+        i, j = np.tril_indices(n)
+        index = cp.asarray(i*n+j, dtype=np.int32)
+        rng = np.random.default_rng(179)
+        a = rng.normal(size=(aux.nao, 13))
+        b = rng.normal(size=(13, len(i)))
+        order = rng.permutation(aux.nao)
+        fit = SimpleNamespace(_cderi=[cp.asarray(b)], _cderi_idx=[index],
+                              _aux_coef_host=a[np.argsort(order)], _aux_sorting=order,
+                              intopt=SimpleNamespace(auxmol=aux))
+        df = SimpleNamespace(_rsh_df={0.3: fit})
+        o = np.eye(n)[:, :mol.nelec[0]]
+        orbitals = o, None, None
+        probes = gto.fakemol_for_charges(mol.atom_coords(), expnt=[1.6, 1., 1.])
+        ref = gto.intor_cross('int2c2e_cart', probes, aux) @ a @ b
+        with patch.object(AtomicResponse, 'plan', return_value=object()) as make:
+            actual = ChargeResponse.plan(mol, df, orbitals, sparse=True)
+            self.assertIs(actual, make.return_value)
+            metric, packed, addr, width = make.call_args.args
+            self.assertIs(addr, index)
+            self.assertEqual(width, n)
+            self.assertEqual(packed.dtype, np.float32)
+            np.testing.assert_allclose(packed.get(), ref.astype(np.float32), rtol=2e-7)
+            np.testing.assert_allclose(metric, probes.intor_symmetric('int2c2e'))
+            np.testing.assert_array_equal(fit._cderi[0].get(), b)
+            # A dense response still requires the original FP32 layout.
+            self.assertIsNone(ChargeResponse.plan(mol, df, orbitals))
+            with patch.object(ChargeResponse, '_probes', side_effect=MemoryError):
+                self.assertIsNone(ChargeResponse.plan(mol, df, orbitals, sparse=True))
+            make.assert_called_once()
+        # Decline inconsistent address maps before building the projection.
+        with patch.object(ChargeResponse, '_probes', side_effect=AssertionError):
+            for bad in (None, [], [None], [index[:-1]], [index[None, :]], [index.astype(np.int64)]):
+                fit._cderi_idx = bad
+                self.assertIsNone(ChargeResponse.plan(mol, df, orbitals, sparse=True))
+            fit._cderi_idx = [cp.arange(n*n+1, dtype=np.int32)]
+            fit._cderi = [cp.empty((13, n*n+1), dtype=np.float64)]
+            self.assertIsNone(ChargeResponse.plan(mol, df, orbitals, sparse=True))
+
     def test_screen_fock(self):
         """Reject a late start and release the response after a memory decline."""
         from unittest.mock import Mock, patch
