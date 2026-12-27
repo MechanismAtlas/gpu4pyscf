@@ -8,6 +8,42 @@ references are too far apart for any result to meet both sets of
 tolerances. These deliberately varied panels do not estimate the
 fraction of the full dataset that would pass.
 
+## What happens when only one structure has a new label?
+
+**Three energy orderings reversed when we combined sources.** A single
+method can give consistent energy differences even when combining its
+absolute energies with those from a different method changes the ordering.
+For example, adding 10 meV to both energies leaves the gap unchanged.
+Adding it only to the lower energy of a 3 meV pair reverses the order.
+
+We reused 2,366 restricted singlet structures from the training panels
+below. Among 2,162 composition and charge groups, 180 contained multiple
+structures, all from the 384-structure paired panel. We checked all 252
+possible pairs in those groups, including 60 additional combinations
+beyond the 192 originally selected. Each published pair was the reference.
+We first recalculated both members with the required FP64 method. We then
+replaced one label at a time, giving two comparisons for each pair.
+
+| Recalculated with FP64 | Comparisons | Mean absolute gap error (meV) | Maximum (meV) | Reversed order |
+|---|---:|---:|---:|---:|
+| Both structures | 252 | 0.90946 | 6.45671 | 0 |
+| One structure | 504 | 9.89783 | 23.21765 | 3 |
+
+The three reversals involved distinct pairs with absolute published
+gaps of 2.461, 2.991 and 6.304 meV. All three also reversed in the
+same direction with the accelerated solver in trial Mix762. No comparison
+introduced or removed a tie. Errors here are for the entire energy gap.
+A pair can share a composition without representing two conformations
+of the same molecule. These comparisons share observations, so 3/504
+is specific to this sample.
+
+Keep the label source with each structure. For relative energies that
+cross the source boundary, recalculate both members with one method
+before using a small difference. The [mixing check](mixed_labels.py)
+uses raw training labels and ASE 2014 units. The ordered geometry-only
+input has SHA-256
+`d2b0f69fbdb8a01b064285dec3aacce4e4f6a0b230f4202de131350baf82ccf3`.
+
 ## Independent pairs from 384 neutral singlets
 
 The fixed-grid solver reproduced the FP64 controls on all 384 frames.

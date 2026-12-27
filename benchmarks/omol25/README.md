@@ -223,6 +223,28 @@ both strict 0.15 meV/atom bounds. The count uses all converged controls,
 including those whose trial failed. A zero count does not establish
 agreement. Check the actual errors, convergence and pass counts separately.
 
+### Energy ordering across label sources
+
+Before combining new and published labels, check whether replacing just
+one member of a pair changes its energy ordering.
+
+```bash
+python "$bench/mixed_labels.py" targets.jsonl trial.jsonl
+python "$bench/mixed_labels.py" targets.jsonl control.jsonl --fp64
+```
+
+Use the same `--units` and `--grid-response` settings as for the label
+comparison. You can supply several disjoint prediction files after the
+target file. The check requires a converged result for each target with
+matching geometry and method. It groups by elemental composition, charge,
+multiplicity and unrestricted singlet flag. It counts each pair once in
+`both_recalculated` and twice in `one_recalculated`, once with each member
+replaced. Both use the original published gap as the reference and report
+meV per pair. Strict reversals and ties found on only one side are counted
+separately. No energy offsets are fitted. This diagnostic complements
+the absolute energy, force and convergence tests above. See the
+[measured example](COMPATIBILITY.md#what-happens-when-only-one-structure-has-a-new-label).
+
 ### Timing a mixed shard on a full node
 
 For a throughput run with independent geometries, give each Aurora node
