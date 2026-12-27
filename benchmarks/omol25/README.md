@@ -299,6 +299,27 @@ Nonconvergence produces a complete output with a nonzero exit status.
 Treat a directory without a summary as incomplete. Keep the failed run
 for diagnosis and use a fresh directory for a retry.
 
+### Detecting a stalled worker
+
+By default the dispatcher stops after an hour without a reply from
+any worker. A single worker can stall while other tiles keep producing
+results. Add `--request-timeout SECONDS` to `pool.py` to detect that
+case earlier. Use a finite positive value that allows time for the
+slowest expected calculation, including first-use compilation.
+
+The parent measures elapsed time separately for each pending worker
+startup acknowledgement, evaluation, memory release and retirement
+during scheduling. It accepts an available reply when it polls, even
+if input preparation or checking a previous result delayed that poll.
+This limits how long the dispatcher waits for a missing reply.
+Input reads, result verification and shutdown can take additional time.
+
+On expiry the dispatcher reports the tile, worker and input ID or stage.
+It saves completed valid replies from that poll, stops assigning work
+and exits with an error. The run has no completion summary. Combine
+this option with `--checkpoint` from the first attempt to recover
+without repeating already verified calculations.
+
 ### Splitting and recovering large runs
 
 Use the [sharding and recovery guide](SHARDS.md) to prepare independent

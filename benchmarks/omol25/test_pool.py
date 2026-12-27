@@ -136,6 +136,86 @@ class Dispatch(unittest.TestCase):
         self.assertEqual([t['tile'] for t in out], [1, 1, 1, 1, 0])
         self.assertEqual(released, [fast, slow])
 
+    def test_stalled_worker_while_other_tile_advances(self):
+        # The idle timeout never fires. The worker on tile zero has yet
+        # to send its first result as tile one finishes its third request.
+        slow, fast = Mock(), Mock()
+        now = [0.]
+        budgets = []
+
+        def finish(req, timeout):
+            budgets.append(timeout)
+            now[0] += min(2., timeout)
+            return [fast]
+
+        def result():
+            g = fast.send.call_args.args[0]
+            return dict(id=g['id'], method='default', converged=False,
+                        geometry_sha256=labels.fingerprint(g))
+
+        fast.recv.side_effect = result
+        windows = [pool.plan([record(i, 64) for i in range(6)], 1)]
+        with patch.object(pool, 'wait', side_effect=finish), \
+                patch.object(pool.time, 'monotonic', side_effect=lambda: now[0]):
+            it = pool.dispatch(windows, [[slow], [fast]], 3600, request_timeout=5.)
+            self.assertEqual([next(it)['id'] for _ in range(3)], ['1', '2', '3'])
+            with self.assertRaisesRegex(TimeoutError, 'Tile 0 worker 0 .* during 0'):
+                next(it)
+        self.assertEqual(budgets, [5., 3., 1.])
+        self.assertEqual(fast.send.call_count, 3)
+
+    def test_timed_ready_release_and_retirement(self):
+        # Every control message gets a fresh interval, even when reusing
+        # a pipe or switching from a pipe to a process sentinel.
+        for stage, messages in [('ready', 0), ('release', 2), ('exit', 1)]:
+            with self.subTest(stage=stage):
+                now = [0.]
+                pipes = [Mock(), Mock()] if stage == 'exit' else [Mock()]
+                jobs = {p: Mock() for p in pipes}
+                for p in pipes:
+                    p.recv.return_value = 'ready'
+                windows = [pool.plan([record(1, 64)], 1)]
+                received = []
+
+                def finish(req, timeout):
+                    self.assertEqual(timeout, 5.)
+                    now[0] += timeout
+                    if len(received) == messages:
+                        return []
+                    received.append(req)
+                    return req
+
+                with patch.object(pool, 'wait', side_effect=finish), \
+                        patch.object(pool.time, 'monotonic', side_effect=lambda: now[0]):
+                    it = pool.dispatch(windows, [pipes], 3600, jobs=jobs,
+                                       whole=True, request_timeout=5.)
+                    if stage == 'release':
+                        pipes[0].recv.side_effect = [
+                            'ready', dict(id='1', method='default', converged=False,
+                                          geometry_sha256=labels.fingerprint(record(1, 64)))]
+                        self.assertEqual(next(it)['id'], '1')
+                    rank = 1 if stage == 'exit' else 0
+                    with self.assertRaisesRegex(TimeoutError, f'Tile 0 worker {rank} .* during {stage}'):
+                        next(it)
+
+    def test_expired_request_already_ready(self):
+        pipe = Mock()
+        pipe.recv.side_effect = [
+            dict(id='0', method='default', converged=False, geometry_sha256=labels.fingerprint(record(0))),
+            'released']
+        with patch.object(pool, 'wait', side_effect=lambda keys, timeout: keys) as wait, \
+                patch.object(pool.time, 'monotonic', side_effect=[0., 6., 10., 16.]):
+            out = list(pool.dispatch([pool.plan([record(0)], 1)], [[pipe]], 3600, request_timeout=5.))
+        self.assertEqual([r['id'] for r in out], ['0'])
+        self.assertEqual([c.kwargs['timeout'] for c in wait.call_args_list], [0., 0.])
+
+    def test_bad_request_timeout(self):
+        for value in (0., -1., float('inf'), float('nan')):
+            self.args.request_timeout = value
+            with self.assertRaisesRegex(ValueError, 'request timeout'):
+                pool.run(self.args, worker=simulate)
+            self.assertFalse(self.args.output.exists())
+
     def test_reject_invalid_first_window_before_start(self):
         for line in ('', json.dumps(dict(record(0), energy_eV=1.))):
             self.args.inputs.write_text(line)

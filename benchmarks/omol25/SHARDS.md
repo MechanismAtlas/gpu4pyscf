@@ -33,6 +33,14 @@ The result check establishes identity and completeness. Numerical parity with in
 
 A direct result directory must contain both predictions.jsonl and the completed summary.json. Verification checks every worker interval against the tile and worker limits, rejects overlapping uses of the same worker, and checks the counts, elapsed time and rates. The pool only writes its summary after all workers exit successfully. Keep results from other campaigns outside this tree.
 
+For streams where a worker could hang while other tiles continue, use
+the optional [per-request timeout](README.md#detecting-a-stalled-worker)
+on `pool.py`. A timeout leaves the attempt incomplete. Preserve it for
+recovery and stop all of its processes before starting another attempt.
+Use the same code for the entire recovery chain. The checkpoint includes
+a digest of the worker pool implementation, including changes to timeout
+handling.
+
 For restartable runs, add --checkpoint to pool.py on **every attempt**, keep the same installation and runtime, and retain every stopped attempt. Use the recovery instructions in README.md. For example, to recover a shard that still has work pending, move the stopped attempt to attempts/w000000-r000000/1 and run the following commands. The parent directories must already exist.
 
     name=w000000-r000000

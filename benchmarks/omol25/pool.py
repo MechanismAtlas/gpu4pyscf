@@ -12,6 +12,7 @@ from functools import lru_cache, partial
 import gc
 from itertools import chain, islice
 import json
+import math
 import multiprocessing as mp
 from multiprocessing.connection import wait
 import os
@@ -134,7 +135,13 @@ def perform(pipe, tile, limit, grid_response=False):
         pipe.send(result)
 
 
-def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=False):
+def _check_request_timeout(seconds):
+    if seconds is not None and not (math.isfinite(seconds) and seconds > 0):
+        raise ValueError('Expected a finite positive request timeout')
+
+
+def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=False,
+             request_timeout=None):
     """Keep tiles busy across windows, draining each tile before a class change."""
     from labels import method, values
     # Every active worker owns exactly one outstanding request. A tile
@@ -146,6 +153,38 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
     levels = {}
     waiting = 0
     windows = iter(windows)
+    _check_request_timeout(request_timeout)
+
+    # All deadlines use the same interval. Insertion order therefore
+    # gives the nearest deadline, even when replies arrive out of order.
+    deadlines = {}
+
+    def watch(key):
+        if request_timeout is not None:
+            deadlines[key] = time.monotonic() + request_timeout
+
+    def ready():
+        keys = [*requests, *retiring]
+        if not deadlines:
+            return wait(keys, timeout=timeout), None
+        first = next(iter(deadlines))
+        remaining = max(0., deadlines[first] - time.monotonic())
+        # Poll even at zero. A result may have arrived while we verified
+        # a previous result or prepared the next input window.
+        finished = wait(keys, timeout=min(timeout, remaining))
+        error = None
+        if first not in finished and time.monotonic() >= deadlines[first]:
+            if first in retiring:
+                tile, rank, _, _ = retiring[first]
+                name = 'exit'
+            else:
+                tile, rank, _, g = requests[first]
+                name = g if isinstance(g, str) else g['id']
+            error = TimeoutError(f'Tile {tile} worker {rank} exceeded '
+                                 f'{request_timeout:g} s during {name}')
+        for key in finished:
+            del deadlines[key]
+        return finished, error
 
     def refill():
         # Advance after the last input is assigned. Results in flight
@@ -162,6 +201,7 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
         p = pipes[tile][rank]
         p.send(g)
         requests[p] = tile, rank, k, g
+        watch(p)
         running[tile] += 1
 
     def fill(tile, k):
@@ -185,10 +225,11 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
                     # Before a heavier class starts, wait for the unused
                     # processes to relinquish their device contexts. Other
                     # tiles can keep working during teardown.
-                    for p in group[k:]:
+                    for rank, p in enumerate(group[k:], k):
                         p.send(None)
                         proc = jobs.pop(p)
-                        retiring[proc.sentinel] = tile, proc, p
+                        retiring[proc.sentinel] = tile, rank, proc, p
+                        watch(proc.sentinel)
                         running[tile] += 1
                     del group[k:]
                     return
@@ -204,6 +245,7 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
             running[tile] = len(group)
             for rank, p in enumerate(group):
                 requests[p] = tile, rank, None, 'ready'
+                watch(p)
     while requests or retiring:
         # Another tile can consume the end of a window. A previously
         # underfilled tile may now have work for its idle ranks. Keep
@@ -215,32 +257,34 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
                     fill(tile, k)
             if len(requests) == before:
                 break
-        finished = wait([*requests, *retiring], timeout=timeout)
-        if not finished:
+        finished, error = ready()
+        if not finished and error is None:
             raise TimeoutError('No progress from the worker pool')
+        # Preserve replies already waiting when a different worker timed
+        # out. Never assign another record after detecting the timeout.
         for p in finished:
             if p in retiring:
-                tile, proc, conn = retiring.pop(p)
+                tile, _, proc, conn = retiring.pop(p)
                 conn.close()
                 proc.join(timeout=10)
                 if proc.exitcode != 0:
                     raise RuntimeError(f'Worker exit status {proc.exitcode}')
                 running[tile] -= 1
-                if not running[tile]:
+                if not running[tile] and error is None:
                     advance(tile)
                 continue
             tile, rank, k, g = requests.pop(p)
             running[tile] -= 1
             try:
                 item = p.recv()
-            except (EOFError, ConnectionError) as error:
+            except (EOFError, ConnectionError) as exc:
                 name = g if isinstance(g, str) else g['id']
-                raise RuntimeError(f'Lost tile {tile} worker {rank} during {name}') from error
+                raise RuntimeError(f'Lost tile {tile} worker {rank} during {name}') from exc
             if isinstance(g, str):
                 expected = 'released' if g == 'release' else 'ready'
                 if item != expected:
                     raise ValueError(f'Expected {expected} acknowledgement')
-                if not running[tile]:
+                if not running[tile] and error is None:
                     advance(tile)
                 continue
             if item['id'] != g['id'] or item['method'] != method(False, grid_response):
@@ -248,6 +292,8 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
             values(g, item)  # Check exact geometry identity and finite values.
             item.update(tile=tile, worker=rank, limit=k)
             yield item
+            if error is not None:
+                continue
             refill()
             if levels.get(k):
                 send(tile, rank, k, levels[k].pop()[2])
@@ -255,10 +301,14 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
                 del active[tile]
                 for other in range(k):
                     send(tile, other, k, 'release')
+        if error is not None:
+            raise error
 
 
 def run(args, worker=perform):
     start = time.perf_counter()
+    request_timeout = getattr(args, 'request_timeout', None)
+    _check_request_timeout(request_timeout)
     from labels import emit, records
     grid_response = getattr(args, 'grid_response', False)
     if grid_response:
@@ -311,7 +361,7 @@ def run(args, worker=perform):
                 time.sleep(.02)
         with (args.output / 'predictions.jsonl').open('x') as fp:
             for item in dispatch(batches, pipes, 3600, grid_response=grid_response,
-                                 jobs=jobs, whole=whole):
+                                 jobs=jobs, whole=whole, request_timeout=request_timeout):
                 begin, end = item['start'], item['end']
                 if not (start <= begin < end <= time.perf_counter()):
                     raise ValueError('Invalid worker timing interval')
@@ -371,6 +421,9 @@ if __name__ == '__main__':
     p.add_argument('--tiles', type=int, choices=range(1, 13), default=12)
     p.add_argument('--workers', type=int, choices=(1, 2, 3, 4, 6), default=1,
                    help='Maximum concurrent processes per tile')
+    p.add_argument('--request-timeout', type=float, metavar='SECONDS',
+                   help='Stop if any worker fails to reply within this interval, '
+                   'even while others are making progress')
     p.add_argument('--checkpoint', action='store_true',
                    help='Record implementation and per-result checksums for recovery.py')
     p.add_argument('--window', type=int, default=4096,
