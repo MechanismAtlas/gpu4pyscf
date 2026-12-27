@@ -657,6 +657,7 @@ def evaluate_omol25(
                         st.pop('charge_response', None)
             # Precondition the Fock matrix entering DIIS. Leave the energy
             # and orbital residual evaluations outside DIIS unchanged.
+            rotate = False
             if fit_response and 3 <= st['cyc'] <= 11:
                 from gpu4pyscf.dft._omol25_scf import ChargeResponse
                 if 'fit_response' not in st:
@@ -666,15 +667,27 @@ def evaluate_omol25(
                 model = st['fit_response']
                 if model is not None:
                     try:
+                        source = st.get('shell_input')
+                        energy = st.get('orbital_energies')
                         orbitals = ChargeResponse._orbitals(
-                            st.get('shell_input'), st.get('orbital_energies'), shift=0.025, minimum=.04)
-                        f = model.apply(f, orbitals)
+                            source, energy, shift=.0125 if short_transition else .025, minimum=.04)
+                        if short_transition and 1 <= st['fine_steps'] <= 3:
+                            from gpu4pyscf.dft._omol25_scf import _condition_charge
+                            trial = _condition_charge(model, f, orbitals, st['fine_steps'])
+                            rotate = trial is not f
+                            f = trial
+                        else:
+                            f = model.apply(f, orbitals)
                     except cp.cuda.memory.OutOfMemoryError:
                         st['fit_response'] = None
                 if st['cyc'] == 11 or st['fit_response'] is None:
                     st['fit_response'] = None
                     for obj in mf.with_df._rsh_df.values():
                         obj._exchange_response = None
+            if rotate:
+                from gpu4pyscf.dft._omol25_scf import _condition_rotation
+                mixed = self._mix(s, d, f, *args, **kwargs)
+                return _condition_rotation(mixed, s, source, energy, st['fine_steps'])
             if not screen_charge or not 4 <= st['cyc'] <= 12:
                 return self._mix(s, d, f, *args, **kwargs)
             from gpu4pyscf.dft._omol25_scf import ChargeResponse
@@ -736,7 +749,13 @@ def evaluate_omol25(
     reserve = 40 if compare_spin and max_cycle >= 100 else 0
     trial = None
     spent = 0
+    # For a fresh spatial QM/MM solve, use the fitted response to
+    # shorten the transition. Require two complete fine-grid builds
+    # regardless of how many predicted steps were possible.
+    short_transition = (fit_response and spatial and coarse_grid_level == 0 and
+                        fine_grid_level == 3 and nlc_grid_level == 1)
     st = {
+        'short_transition': short_transition,
         'cyc': 0,
         'fine': not use_coarse,
         'exact_prec': not use_coarse,
@@ -914,8 +933,9 @@ def evaluate_omol25(
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj._coarse_exchange = coarse
             step = st['fine_steps']
+            full_step = 3 if short_transition else 4
             if (_workspace is None and not grid_response and 3072 <= mol.nao <= 4096
-                    and step >= 4):
+                    and step >= full_step):
                 for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                     obj._gram_overlap = predictor.s if step <= 8 else None
                     if step > 8:
@@ -932,7 +952,7 @@ def evaluate_omol25(
                 elif step == 1:
                     if previous is None or not previous.tails:
                         st['exchange'] = ExchangePrediction(st)
-                elif step == 4 or st['last_gradient'] < .004:
+                elif step >= full_step or st['last_gradient'] < .004:
                     st.pop('exchange', None)
                 for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                     obj._exchange_prediction = st.get('exchange')
@@ -1048,13 +1068,16 @@ def evaluate_omol25(
         # Return to full integration sooner when close contacts require
         # tighter convergence. The correction never enters the gradient.
         correction = GridCorrection(mf._numint.nr_rks, grids_coarse, grids_fine, st,
-                                    last=3 if precise else 4)
+                                    last=3 if precise or short_transition else 4)
         mf._numint.nr_rks = correction
         original_fock = mf.get_fock
 
         def _initial_fock(h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, *args, **kw):
             if cycle == 1 and not st['fine'] and not precise:
-                kw['level_shift_factor'] = .4 if large else (0.25 if transfer else .1)
+                if large:
+                    kw['level_shift_factor'] = .5 if short_transition else .4
+                else:
+                    kw['level_shift_factor'] = .25 if transfer else .1
             return original_fock(h1e, s1e, vhf, dm, cycle, *args, **kw)
         mf.get_fock = _initial_fock
 

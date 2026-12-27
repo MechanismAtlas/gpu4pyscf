@@ -4589,3 +4589,117 @@ The archive has SHA-256
 `f7956992067c5c9a94f2ed0c8fa61a36c0acb356674a4782e869b2e1de82b0f6`.
 The log suffixes start with `ji6454` for the independent suite,
 `ji6459` for the paired packed runs and `ji6457` for the mixed stream.
+
+## Twenty-seventh PVC checkpoint
+
+### Shorter transition to the fine grid
+
+An eligible fresh enzyme solve now takes ten SCF cycles in the paired
+test. The new solver preconditions the DIIS input with a quadratic in
+the fitted charge response. It damps occupied-to-virtual rotations in
+the first two fine steps and gives more weight to small orbital gaps
+on step three. Exchange updates approximately 12% and 22% of the
+fitted rows in the first two steps, then returns to complete builds.
+The grid predictor ends after the third step. Two complete fine
+steps and the original convergence tests remain mandatory. The
+preconditioner changes the trial orbitals. The physical energy and
+gradients still come from the original functional and grids.
+
+The new path requires spatial grid support, eligibility for the
+fitted charge response, external charges and the default 0/3/1
+coarse, fine and nonlocal levels. In paired tests with six charge fields, all 30 non-vacuum
+comparisons went from eleven to ten cycles. The six vacuum pairs
+remained at twelve. All 72 results passed against their respective
+FP64 references. The largest changes between versions were
+0.002567 meV/atom, 1.020 meV/Å on QM atoms and 0.124 meV/Å on MM atoms.
+
+### Matched enzyme throughput
+
+Four 48-frame jobs ran on one node in Reed, Oak, Oak, Reed order.
+The rates use the sum of the two full wall times for each version,
+including startup. Oak was faster in all 96 matched worker and frame
+comparisons. Mean evaluator savings were 0.719 s for the first frame
+and 0.647 s thereafter. Across all 192 calculations the maximum
+errors were 0.008698 meV/atom and 1.256 meV/Å against FP64.
+
+| Version | Wall times for 48 frames, s | SCF cycles | Frames per node-hour |
+|---|---:|---:|---:|
+| Reed763 | 97.656, 97.741 | 11 | 1,768.70 |
+| Oak783 | 95.186, 95.104 | 10 | 1,816.17 |
+
+### Independent validation
+
+All 69 core tests, 185 additional SYCL tests and ten parity cases
+passed with default settings. A single cold enzyme calculation took
+22.69 s. All twelve cold workers passed in 32.111 s wall time,
+averaging 24.981 s per evaluator. That corresponds to
+1,345.33 frames per node-hour. A separate 48-frame run took
+95.107 s including startup, yielding 1,816.90 frames per node-hour.
+
+| Atoms | Workers per tile | Timed / checked | Frames per tile-hour | Frames per node-hour |
+|---|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 6,195.05 | 74,340.64 |
+| 42 | 4 | 192 / 240 | 2,190.18 | 26,282.18 |
+| 63 | 2 | 96 / 120 | 661.87 | 7,942.42 |
+
+All 792 packed evaluations passed without exhausting device memory.
+These sizes use the existing compact solver. In the 63-atom run the
+slowest tile took 43.51 s, compared with 41.99 s in the prior
+checkpoint. This single suite does not establish a change in packed
+throughput. All 72 fixed-geometry charge calculations passed. The
+60 incremental SCF and gradient calculations averaged 13.559 s and
+took at most 18.542 s.
+
+| Reference comparison | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1556 | — |
+| Iodomethane | 0.057115 | 0.7785 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2568 | — |
+| Zinc complex | 0.017076 | 0.3623 | — |
+| Iron quintet | 0.001793 | 0.0682 | — |
+| Enzyme, one cold evaluation | 0.007337 | 1.1717 | — |
+| Enzyme, twelve cold workers | 0.007923 | 1.2120 | — |
+| Enzyme, sustained | 0.007754 | 1.2207 | 0.1694 |
+| Enzyme, 24 displaced geometries | 0.011467 | 1.5180 | 0.3959 |
+| Native and changed charges | 0.008365 | 3.8349 | 0.4867 |
+| Small systems, 60 evaluations | 0.057115 | 0.8611 | — |
+
+### Component times for the twenty-seventh build
+
+Each cell compares mean exclusive seconds from the original build
+and Oak783, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 57 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.206 | 0.823 → 0.334 | 1.662 → 0.979 | 40.020 → 5.794 |
+| Coulomb builds and solves | 0.560 → 0.229 | 0.943 → 0.683 | 2.631 → 1.191 | 23.321 → 2.787 |
+| Density-fitting construction | 0.799 → 0.467 | 0.975 → 0.558 | 1.489 → 0.861 | 18.822 → 4.298 |
+| Integral setup | 1.131 → 0.101 | 1.157 → 0.121 | 1.252 → 0.142 | 8.013 → 0.509 |
+| Semilocal potential and grid setup | 2.532 → 0.346 | 2.391 → 1.120 | 5.038 → 1.542 | 17.793 → 3.987 |
+| VV10 potential and gradient | 0.216 → 0.079 | 0.579 → 0.215 | 0.919 → 0.630 | 5.157 → 2.019 |
+| Overlap and orbital solves | 0.718 → 0.184 | 1.166 → 0.298 | 1.930 → 0.477 | 14.915 → 0.973 |
+| SCF updates and initial density | 0.285 → 0.325 | 0.307 → 0.529 | 0.439 → 1.430 | 1.013 → 1.210 |
+| Core Hamiltonian and embedding | 0.177 → 0.048 | 0.172 → 0.048 | 0.236 → 0.075 | 1.759 → 0.249 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.003 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.057 | 0.147 → 0.014 | 0.513 → 0.041 | 8.429 → 0.600 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.010 | 1.057 → 0.016 | 13.723 → 0.089 |
+| Other Coulomb and exchange forces | 0.473 → 0.195 | 0.630 → 0.274 | 0.985 → 0.450 | 9.859 → 2.228 |
+| Other gradient and evaluation | 0.385 → 0.408 | 0.465 → 0.019 | 0.390 → 0.442 | 0.590 → 0.515 |
+| Total | 8.619 → 2.655 | 10.752 → 4.222 | 19.454 → 8.279 | 167.818 → 25.261 |
+| Mean cycles | 10.500 → 10.000 | 8.000 → 9.000 | 12.500 → 13.000 | 14.500 → 10.000 |
+
+The 74-file source manifest has SHA-256
+`4f818306cc4e9043a7de59d23e2c29ee2c1eb46133c431bab8b3aec9be3db723`.
+The archive has SHA-256
+`b130e256a19f33826ff48d2f2964859d56ec6aeb377ff4584dd3f6afd78a4394`.
+The log suffixes start with `ji645m` for the independent suite,
+`ji645o` for the charge comparisons and `ji645p` for the paired
+enzyme runs. The [published-label compatibility limits](COMPATIBILITY.md)
+still apply.

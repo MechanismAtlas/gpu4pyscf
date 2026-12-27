@@ -281,17 +281,18 @@ class ExchangePrediction:
     by the squared block maxima already available in the quantization
     scales. The last complete coarse exchange uses the same integrals
     as the first fine-grid build. When available, save its two tails and
-    update the dominant 15% of rows on the first fine step as well as
-    the second. Expand the update to 25% on step three, or step two
-    with the fitted preconditioner. Always revert to complete
-    builds in the original order for convergence and gradients.
+    update the dominant 15% of rows, expanding to 25% on step three
+    or step two with a fitted response. The shorter transition uses
+    12% and 22% for one step each. Always revert to complete builds
+    in the original order for convergence and gradients.
     """
 
     def __init__(self, state, *, coarse=False):
         self.state = state
         self.first = 0 if coarse else 1
         # Stronger preconditioning reaches the larger explicit update sooner.
-        self.expand = 2 if coarse and state.get('fit_response') is not None else 3
+        fitted = state.get('fit_response') is not None or state.get('short_transition')
+        self.expand = 2 if coarse and fitted else 3
         self.source = self.rows = None
         self.tails = {}
         self.rotated = False
@@ -313,7 +314,8 @@ class ExchangePrediction:
         self.leading_only = len(q)
         if self.rotated and step == 0 and nao >= 3072:
             self.leading_only = _leading_only_start(weights[indices], block)
-        self.cuts = tuple(block * max(1, round(f * len(q) / block)) for f in (.15, .25))
+        fractions = (.12, .22) if self.state.get('short_transition') else (.15, .25)
+        self.cuts = tuple(block * max(1, round(f * len(q) / block)) for f in fractions)
         self.cut = self.cuts[0]
         self.prefixes = {}
         self.rows = cp.asarray(indices, dtype=np.int32)

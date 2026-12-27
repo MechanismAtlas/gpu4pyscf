@@ -3986,6 +3986,85 @@ class DeviceKernels(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.project(raw[:, :-1], out)
 
+    def test_transition_rotation(self):
+        """Check the occupied-virtual transform in a rank-deficient AO basis."""
+        from unittest.mock import patch
+        from gpu4pyscf.dft import _omol25_scf as solver
+
+        rng = np.random.default_rng(913)
+        for n, retained, k in ((24, 24, 1), (71, 58, 17), (22, 19, 18)):
+            c = np.linalg.qr(rng.normal(size=(n, retained)))[0]
+            weight = rng.uniform(.4, 3., size=retained)
+            s = (c * weight) @ c.T
+            c /= np.sqrt(weight)
+            e = np.sort(rng.normal(size=retained))
+            e[k] = e[k-1]
+            f = rng.normal(size=(n, n))
+            f += f.T
+            ref = c.T @ f @ c
+            gaps = np.maximum(e[None, k:] - e[:k, None], .04)
+            src = SimpleNamespace(_closed_shell=k, mo_coeff=cp.asarray(c))
+            arg = cp.asarray(f), cp.asarray(s), src, cp.asarray(e)
+            for step in range(1, 4):
+                out = solver._condition_rotation(*arg, step).get()
+                want = ref.copy()
+                gain = .7 if step < 3 else 1. + .075 / (gaps*gaps + .36**2)
+                want[:k, k:] *= gain
+                want[k:, :k] = want[:k, k:].T
+                np.testing.assert_allclose(c.T @ out @ c, want, atol=3.e-12, rtol=3.e-12)
+                np.testing.assert_array_equal(out, out.T)
+            np.testing.assert_array_equal(arg[0].get(), f)
+            for step in (0, 4):
+                self.assertIs(solver._condition_rotation(*arg, step), arg[0])
+            self.assertIs(solver._condition_rotation(*arg[:2], None, arg[3], 1), arg[0])
+            self.assertIs(solver._condition_rotation(*arg[:3], arg[3][:-1], 3), arg[0])
+            with patch.object(solver.cp, 'maximum', side_effect=MemoryError):
+                self.assertIs(solver._condition_rotation(*arg, 3), arg[0])
+
+    def test_transition_charge(self):
+        """Only strengthen successful responses during the grid transition."""
+        from unittest.mock import Mock
+        from gpu4pyscf.dft._omol25_scf import _condition_charge
+        f = cp.asarray(np.arange(49., dtype=np.float64).reshape(7, 7))
+        first = .6 * f
+        for step, gain in enumerate((0., 1.45, 1.1, 1.55, 0.)):
+            model = SimpleNamespace(apply=Mock(side_effect=lambda x, orb: .6 * x))
+            result = _condition_charge(model, f, None, step)
+            factor = 1. + gain * (-1.55 * .4 + 1.2 * .16) if gain else .6
+            np.testing.assert_allclose(result.get(), factor * f.get(), atol=1.e-12)
+            self.assertEqual(model.apply.call_count, 2 if gain else 1)
+        model = SimpleNamespace(apply=lambda x, orb: x)
+        self.assertIs(_condition_charge(model, f, None, 2), f)
+        model.apply = lambda x, orb: first if x is f else x
+        self.assertIs(_condition_charge(model, f, None, 1), first)
+        model.apply = Mock(side_effect=[first, MemoryError()])
+        self.assertIs(_condition_charge(model, f, None, 3), first)
+        model.apply = Mock(side_effect=[first, RuntimeError('submission')])
+        with self.assertRaisesRegex(RuntimeError, 'submission'):
+            _condition_charge(model, f, None, 1)
+
+    def test_transition_exchange(self):
+        """Both partial updates must refer to the last complete coarse K."""
+        from gpu4pyscf.df._sparse_exchange import ExchangePrediction, _supported
+        if not _supported():
+            self.skipTest('PVC only')
+        state = dict(fine_steps=0, predicted_step=0, short_transition=True)
+        df = SimpleNamespace(_cderi=[cp.zeros((3200, 1), dtype=np.int16)],
+                             _cderi_scales=[cp.ones((3200, 1), dtype=np.float32)])
+        plan = ExchangePrediction(state, coarse=True)
+        self.assertEqual(len(plan.select(df, 64, 2, 2**31)), 3200)
+        x = cp.ones((1, 1, 2, 2), dtype=np.float32)
+        for n in (384, 704):
+            plan.capture(n * x, .5 * x, lower=False)
+        plan.complete(3201 * x.astype(np.float64))
+        for step, n in ((1, 384), (2, 704)):
+            state['fine_steps'] = step
+            self.assertEqual(len(plan.select(df, 64, 2, 2**31)), n)
+            out = 2 * n * x.astype(np.float64)
+            plan.complete(out)
+            np.testing.assert_array_equal(out.get(), 3200 + n)
+            self.assertEqual(state['predicted_step'], step)
+
     def test_atomic_response(self):
         """Check sparse charge fitting against the dense first copy of each pair."""
         from unittest.mock import patch

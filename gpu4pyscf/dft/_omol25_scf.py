@@ -147,6 +147,62 @@ class _DevicePulay:
         return out
 
 
+def _condition_charge(model, fock, orbitals, step):
+    """Use two powers of the fitted charge response in the grid transition.
+
+    For a fixed set of orbitals the screened map is I + R. Apply it to
+    the correction itself to obtain R^2 F. The quadratic term damps the
+    large charge-transfer modes as the linear term strengthens the
+    response of the others. Only the DIIS trial uses this polynomial.
+    """
+    first = model.apply(fock, orbitals)
+    if first is fock or not 1 <= step <= 3:
+        return first
+    try:
+        delta = first - fock
+        second = model.apply(delta, orbitals)
+        if second is delta:
+            return first
+        # Dampen the second step when the explicit K prefix expands.
+        gain = (1.45, 1.1, 1.55)[step-1]
+        return fock + (1.55 * gain) * delta + (1.2 * gain) * (second - delta)
+    except cp.cuda.memory.OutOfMemoryError:
+        return first
+
+
+def _condition_rotation(fock, overlap, source, energy, step):
+    """Rescale the mixed occupied-virtual block, preserving both diagonals.
+
+    Damp rotations while K and the grid are predicted. At the first
+    complete build, boost low-gap pairs with a bounded Lorentzian factor.
+    S C is the dual basis, including when C has fewer columns than rows.
+    """
+    k = getattr(source, '_closed_shell', 0)
+    if not k or step not in (1, 2, 3) or energy is None:
+        return fock
+    c = source.mo_coeff
+    if (c.dtype != np.float64 or energy.shape != (c.shape[1],)
+            or not 0 < k < c.shape[1] or fock.shape != (len(c), len(c))
+            or overlap.shape != fock.shape):
+        return fock
+    try:
+        occ = c[:, :k]
+        dual = overlap @ occ
+        action = fock @ occ
+        if step < 3:
+            # Project out occupied components without forming C_virtual.
+            shift = -.3 * (action - dual @ (occ.T @ action))
+        else:
+            vir = c[:, k:]
+            gap = cp.maximum(energy[k:, None] - energy[None, :k], .04)
+            gain = .075 / (gap*gap + .36**2)
+            shift = overlap @ (vir @ (gain * (vir.T @ action)))
+        change = shift @ dual.T
+        return fock + (change + change.T)
+    except cp.cuda.memory.OutOfMemoryError:
+        return fock
+
+
 class ChargeResponse:
     """Screen a DIIS step in a small space of atomic charge fluctuations.
 
@@ -1193,7 +1249,8 @@ class CoarseExchange:
         self.root = vectors @ (x.T @ self.s)
         xyz = mol.atom_coords()
         d2 = np.sum((xyz[:, None, :] - xyz[None, :, :])**2, axis=2)
-        gamma = cp.asarray(.32 / np.sqrt(1. + d2 / 2.7**2))
+        strength = .4 if self.state.get('short_transition') else .32
+        gamma = cp.asarray(strength / np.sqrt(1. + d2 / 2.7**2))
         slices = mol.aoslice_by_atom()
         atom = cp.asarray(np.repeat(np.arange(mol.natm, dtype=np.int32),
                                     slices[:, 3] - slices[:, 2]))
@@ -1224,7 +1281,11 @@ class CoarseExchange:
                     and self.root is not None):
                 # Estimate only the omitted part of the exchange response.
                 # Reduce the tail weight when the explicit prefix grows.
-                scale = 0.18 if step < getattr(prediction, 'expand', 3) else 0.09
+                early = step < getattr(prediction, 'expand', 3)
+                if self.state.get('short_transition'):
+                    scale = .24 if early else .15
+                else:
+                    scale = .18 if early else .09
                 r = self.root
                 delta = r @ (dm - self.tail_density) @ r
                 k += scale * (r @ (self.weight * delta) @ r)
