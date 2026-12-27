@@ -125,6 +125,14 @@ class _NLCReference:
         return not -1.e-6 <= change < limit**2
 
 
+def _tighten_coulomb(df):
+    """Restart incremental J once at the final screening precision."""
+    if not getattr(df, '_response_j', False):
+        # A tight increment on a coarse base would retain its old error.
+        df._inc_j_cache = None
+        df._response_j = True
+
+
 def _close_contact(mol):
     """Identify near-coincident nuclei whose forces amplify roundoff."""
     xyz = mol.atom_coords()
@@ -230,8 +238,13 @@ def evaluate_omol25(
         The default is 1e-8, tightened to 1e-10 on small open shells.
         Large SYCL closed shells using quantized exchange use 5e-07 for
         the range-separated exchange and its derivative only.
+        For compact closed shells on the 1e-6 energy test, the default
+        direct Coulomb path tightens to 1e-13 during final refinement.
     max_cycle : int, optional
-        Default SCF budget is 40. Small open shells and systems containing
+        The default is 40 steps. Compact SYCL closed shells with fewer
+        than 40 atoms and 641–2047 AOs get up to 64 when using the default
+        coarse start and late Coulomb refinement in an isolated molecule.
+        Small open shells and systems containing
         atoms beyond Ar on SYCL get up to 100 steps for slow spin and
         charge relaxation. Small doublets can use the first eight steps to
         compare atomic and MINAO starts. A supplied limit takes precedence.
@@ -263,8 +276,6 @@ def evaluate_omol25(
         # Nuclear charges in the built molecule can be reduced by ECPs.
         from pyscf.gto import charge
         heavy = any(charge(symbol) >= 19 for symbol, _ in mol._atom)
-    if max_cycle is None:
-        max_cycle = 100 if spin_refine or heavy or (molecular and grid_response) else 40
     can_restart = (spin_refine and dm0 is None and level_shift is None
                    and _workspace is None)
     # Close contacts and diffuse heavy-element bases can amplify small
@@ -273,6 +284,19 @@ def evaluate_omol25(
                and mol.nao < 2048 and (heavy or _close_contact(mol)))
     compact = (rks and mol.nao < 2048 and not precise and
                cderi_compute_dtype == np.float32)
+    # The small-molecule energy test resolves errors introduced by
+    # screening incremental density differences at the initial cutoff.
+    # Leave tabulated J, explicit cutoffs and reused workspaces alone.
+    late_j = (compact and mol.natm < 40 and mol.nao > 640 and
+              cderi_dtype == 'auto' and int3c2e_cutoff is None and
+              not grid_response and _workspace is None and dm0 is None and
+              coarse_grid_level is not None and coarse_grid_level < fine_grid_level and
+              (mm_coords is None or mm_charges is None or len(mm_charges) == 0))
+    if max_cycle is None:
+        if spin_refine or heavy or (molecular and grid_response):
+            max_cycle = 100
+        else:
+            max_cycle = 64 if late_j else 40
     # The small tabulated-J path can use FP64 exchange throughout.
     # Avoiding split panels saves launches and keeps the force residual low.
     small = compact and cderi_dtype == 'auto' and mol.nao <= 640
@@ -510,6 +534,15 @@ def evaluate_omol25(
             grids_fine._spatial_block = grids_fine._rks_block_size = 4096
             if cderi_dtype == 'auto':
                 grids_fine._centered_block = grids_fine._spatial_block
+        elif (compact and cderi_dtype == 'auto' and 768 <= mol.nao <= 1600
+              and use_coarse and coarse_grid_level == 0 and fine_grid_level == 3
+              and nlc_grid_level == 1 and not has_mm and not grid_response
+              and _workspace is None):
+            from gpu4pyscf.dft import numint
+            if numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384:
+                # Only permute the private fine grid. Keep the default AO
+                # width and atomic grouping if centered ordering declines.
+                grids_fine._centered_block = numint.MIN_BLK_SIZE
         _prepare(grids_fine.build)
 
     fit_response = False
@@ -576,6 +609,8 @@ def evaluate_omol25(
                      and mol.charge == 0 and dm0 is None and _workspace is None
                      and use_coarse and switch_cycle == 7 and coarse_j_auxbasis is None
                      and level_shift is None and not grid_response and conv_tol_grad is None)
+    screen_history = (transfer and mol.nao <= 1600 and _workspace is None and not has_mm
+                      and cderi_dtype == 'auto' and automatic_cutoff)
     live_diis = [None]
     class _TrackDIIS(orig_DIIS):
         def __init__(self, *args, **kwargs):
@@ -593,9 +628,12 @@ def evaluate_omol25(
         def update(self, s, d, f, *args, **kwargs):
             if transfer:
                 source = st.get('shell_input')
+                energies = st.get('orbital_energies')
+                if screen_history:
+                    from gpu4pyscf.dft._omol25_scf import _screen_fock
                 if not st['fine'] and source is not None:
                     history = st.setdefault('coarse_history', [])
-                    history.append((source, f.copy()))
+                    history.append((source, f.copy(), energies))
                     del history[:-2]
                 elif st['fine_steps'] == 1:
                     history = st.pop('coarse_history', [])
@@ -606,10 +644,17 @@ def evaluate_omol25(
                         shift = correction.delta[2]
                         if st['cached_nlc'] is not None:
                             shift = shift + st['cached_nlc'][2]
-                        for dm, coarse in history:
+                        for dm, coarse, previous in history:
                             st['shell_input'] = dm
-                            self._mix(s, dm, coarse + shift, *args, **kwargs)
+                            trial = coarse + shift
+                            if screen_history:
+                                trial = _screen_fock(mf, st, dm, previous, trial)
+                            self._mix(s, dm, trial, *args, **kwargs)
                         st['shell_input'] = source
+                if screen_history:
+                    f = _screen_fock(mf, st, source, energies, f)
+                    if st['cyc'] == 12:
+                        st.pop('charge_response', None)
             # Precondition the Fock matrix entering DIIS. Leave the energy
             # and orbital residual evaluations outside DIIS unchanged.
             if fit_response and 3 <= st['cyc'] <= 11:
@@ -931,6 +976,8 @@ def evaluate_omol25(
         if relax_grid and st['live_nlc_steps']:
             mf.with_df._inc_j_cache = None
             mf.with_df._response_j = True
+        elif late_j and st['fine'] and st['exact_prec']:
+            _tighten_coulomb(mf.with_df)
         veff = orig_get_veff(mol_, dm_, dm_last, vhf_last, hermi, **kwargs)
         if retain and not warm:
             st['veff'] = veff
@@ -1058,7 +1105,7 @@ def evaluate_omol25(
     if large or precise or spin_refine or correction is not None:
         def _observe(env):
             st['last_gradient'] = float(env['norm_gorb'])
-            if screen_charge or fit_response:
+            if screen_charge or fit_response or screen_history:
                 st['orbital_energies'] = env.get('mo_energy')
             # An ill-conditioned DIIS fit near a spin crossing can raise
             # the energy and converge to an excited stationary point. Give

@@ -4463,3 +4463,129 @@ The archive has SHA-256
 Run suffixes start with `ji644ag` for the gates, profiles and fixed
 cases, `ji644f` for the matched enzyme batches, `ji644acz0` for the
 exchange check and `ji644agcz0` for the Coulomb check.
+
+## Twenty-sixth PVC checkpoint
+
+Reed763 improved packed throughput for the 42-atom case by
+**12.49%** over Pike735. An Aurora node ran four batches in the
+order Pike, Reed, Reed, Pike. Both versions used four workers per
+tile. After one warmup per worker, each batch timed 192 evaluations.
+
+| Build | Batch wall times, s | Timed frames | Cycles per frame | Frames per node-hour |
+|---|---:|---:|---:|---:|
+| Pike735 | 29.606, 29.536 | 384 | 11 | 23,374.50 |
+| Reed763 | 26.261, 26.314 | 384 | 9 | 26,293.56 |
+
+All 960 evaluations passed, including warmups. Reed was faster on all
+384 matched tile, worker and frame positions. The largest differences
+from the FP64 reference were 0.000868 meV/atom and 0.615 meV/Å.
+
+### What changed
+
+For eligible neutral restricted molecules with 768–1,600 atomic
+orbitals, the solver uses a damped charge response to precondition the
+Fock matrices entering DIIS. The same operation applies to transferred
+coarse history. An early orbital residual below 0.65 is required by step
+four. The preconditioner uses the existing sparse density fit. Physical
+energy, force and convergence checks still use the calculated potentials.
+
+The private fine grid for eligible compact molecules in this size band
+groups points around atoms, retaining the signed quadrature and 16,384
+points per block. The existing ordering remains available on fallback.
+
+A separate change addresses late energy noise in compact molecules with
+fewer than 40 atoms. Screening density differences can leave an error
+of several microhartrees in the accumulated Coulomb energy. On the
+default isolated coarse-start path with 641–2,047 orbitals the solver
+rebuilds the Coulomb matrix at a screening threshold of 1e−13 on entering
+final precision. It retains this precision for subsequent increments.
+The default iteration budget there rises from 40 to 64. Explicit
+limits and the stopping criteria are unchanged. In a 128-geometry
+comparison, 55 calculations used fewer steps and the rest tied. Both
+arms passed all FP64 checks. The longest runs used 34 and 20 steps,
+respectively, before and after tightening.
+
+### Independent validation
+
+All 69 core and 182 additional SYCL tests passed. All ten parity cases
+passed, with peak errors of 0.057115 meV/atom and 0.763 meV/Å. One
+cold enzyme evaluation took 23.26 s. All twelve cold workers passed
+in 32.869 s wall time, averaging 25.653 s and eleven cycles per
+evaluation. That gives 1,314.33 frames per node-hour. A separate
+48-frame run took 97.775 s including startup, or 1,767.32 frames per
+node-hour.
+
+| Atoms | Workers per tile | Timed / checked | Frames per tile-hour | Frames per node-hour |
+|---|---:|---:|---:|---:|
+| 21 | 6 | 360 / 432 | 6,203.04 | 74,436.51 |
+| 42 | 4 | 192 / 240 | 2,189.07 | 26,268.84 |
+| 63 | 2 | 96 / 120 | 685.82 | 8,229.88 |
+
+All 792 packed evaluations passed without exhausting device memory.
+All 72 fixed-geometry charge evaluations passed, with peak errors
+of 0.008544 meV/atom, 3.806 meV/Å for QM atoms and 0.496 meV/Å for
+MM atoms. The 60 incremental SCF and gradient evaluations averaged
+13.574 s and took at most 18.550 s. Another 24 displaced enzyme
+structures passed, with maxima of 0.012772 meV/atom, 2.401 meV/Å
+and 0.412 meV/Å.
+
+The full mixed stream used 2,366 distinct restricted singlets with a
+4,096-record window and up to six workers per tile. It finished in
+479.826 s from ingestion through exit, or **17,751.42 frames per
+node-hour**, with no retries. All 2,366 passed against same-geometry
+FP64 controls. The largest errors were 0.009473 meV/atom and
+4.211 meV/Å. All 192 designated energy gaps preserved their ordering
+and differed by at most 0.02925 meV. These rates describe the tested
+workloads. Only the paired 42-atom comparison above measures a
+throughput improvement over the previous checkpoint.
+
+A separate Pike735 control stream stopped twice on invalid GPU
+reads. Checkpoint recovery retained 1,462 and 172 rows and computed
+the remaining 732 in a third attempt. The joined file contained each
+ID once and passed all FP64 checks. No rate is assigned to it. Both
+inputs in flight at the faults completed on replay. The cause of the
+faults remains unresolved.
+
+**The published-label check still fails.** Only 4 of these 2,366
+calculations met both tolerances against the published labels. For
+2,199 of the structures even the FP64 and published acceptance regions
+are disjoint. The [compatibility analysis](COMPATIBILITY.md) explains
+why these labels must be distinguished in a dataset extension.
+
+### Component times for the twenty-sixth build
+
+Each cell compares mean exclusive seconds from the original build
+and Reed763, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 64 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.208 | 0.823 → 0.330 | 1.662 → 0.973 | 40.020 → 6.212 |
+| Coulomb builds and solves | 0.560 → 0.227 | 0.943 → 0.675 | 2.631 → 1.177 | 23.321 → 2.932 |
+| Density-fitting construction | 0.799 → 0.466 | 0.975 → 0.557 | 1.489 → 0.869 | 18.822 → 4.313 |
+| Integral setup | 1.131 → 0.100 | 1.157 → 0.118 | 1.252 → 0.140 | 8.013 → 0.509 |
+| Semilocal potential and grid setup | 2.532 → 0.344 | 2.391 → 1.124 | 5.038 → 1.540 | 17.793 → 4.059 |
+| VV10 potential and gradient | 0.216 → 0.080 | 0.579 → 0.211 | 0.919 → 0.628 | 5.157 → 2.016 |
+| Overlap and orbital solves | 0.718 → 0.180 | 1.166 → 0.277 | 1.930 → 0.475 | 14.915 → 1.044 |
+| SCF updates and initial density | 0.285 → 0.325 | 0.307 → 0.549 | 0.439 → 1.412 | 1.013 → 1.204 |
+| Core Hamiltonian and embedding | 0.177 → 0.047 | 0.172 → 0.046 | 0.236 → 0.071 | 1.759 → 0.254 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.003 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.057 | 0.147 → 0.013 | 0.513 → 0.040 | 8.429 → 0.596 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.010 | 1.057 → 0.016 | 13.723 → 0.093 |
+| Other Coulomb and exchange forces | 0.473 → 0.193 | 0.630 → 0.278 | 0.985 → 0.444 | 9.859 → 2.237 |
+| Other gradient and evaluation | 0.385 → 0.416 | 0.465 → 0.018 | 0.390 → 0.441 | 0.590 → 0.522 |
+| Total | 8.619 → 2.653 | 10.752 → 4.210 | 19.454 → 8.228 | 167.818 → 25.995 |
+| Mean cycles | 10.500 → 10.000 | 8.000 → 9.000 | 12.500 → 13.000 | 14.500 → 11.000 |
+
+The 74-file source manifest has SHA-256
+`9985fc035994b2bfa255fbadd78a81ae1550a3415fbad2ba8731ed905098a5f7`.
+The archive has SHA-256
+`f7956992067c5c9a94f2ed0c8fa61a36c0acb356674a4782e869b2e1de82b0f6`.
+The log suffixes start with `ji6454` for the independent suite,
+`ji6459` for the paired packed runs and `ji6457` for the mixed stream.

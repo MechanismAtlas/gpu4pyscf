@@ -13,6 +13,18 @@ from gpu4pyscf.dft import numint
 
 @unittest.skipUnless(getattr(cp, '__gpu4pyscf_cupy_facade__', False), 'SYCL only')
 class DeviceKernels(unittest.TestCase):
+    def test_tight_coulomb_restart(self):
+        from gpu4pyscf.dft.omol25 import _tighten_coulomb
+        for state in ({}, {'_response_j': False}):
+            df = SimpleNamespace(int3c2e_cutoff=1.e-8, _inc_j_cache=object(), **state)
+            _tighten_coulomb(df)
+            self.assertTrue(df._response_j)
+            self.assertIsNone(df._inc_j_cache)
+            accurate = df._inc_j_cache = object()
+            _tighten_coulomb(df)
+            self.assertIs(df._inc_j_cache, accurate)
+            self.assertEqual(df.int3c2e_cutoff, 1.e-8)
+
     def test_checked_metric(self):
         from unittest.mock import patch
         from gpu4pyscf.df import _metric_factor as solver
@@ -3974,6 +3986,89 @@ class DeviceKernels(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.project(raw[:, :-1], out)
 
+    def test_atomic_response(self):
+        """Check sparse charge fitting against the dense first copy of each pair."""
+        from unittest.mock import patch
+        from gpu4pyscf.df import _exchange_metric as metric
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        if not _supported() or not hasattr(metric._library(), 'exchange_response'):
+            self.skipTest('PVC only')
+        rng = np.random.default_rng(954)
+        n, k, m = 43, 8, 13
+        c = np.linalg.qr(rng.normal(size=(n, n)))[0]
+        o, v = c[:, :k], c[:, k:]
+        gap = rng.uniform(.15, 2., size=(k, n-k))
+        orbital = tuple(cp.asarray(a) for a in (o, v, gap))
+        z = rng.normal(size=(m, m))
+        mat = np.eye(m) + z.T @ z
+        rows, cols = np.tril_indices(n)
+        pick = rng.permutation(len(rows))[:353]
+        i, j = rows[pick], cols[pick]
+        raw = np.r_[i*n+j, j[:11]*n+i[:11]].astype(np.int32)
+        index = cp.asarray(raw)
+        q = rng.normal(scale=.01, size=(m, len(raw))).astype(np.float32)
+        packed = cp.asarray(q)
+        make = metric.AtomicResponse.plan
+        x = make(mat, packed, index, n)
+        self.assertIsNotNone(x)
+        np.testing.assert_array_equal(index.get(), raw)
+        dense = np.zeros((m, n, n))
+        dense[:, i, j] = dense[:, j, i] = q[:, :len(i)]
+        fock = rng.normal(scale=.005, size=(n, n))
+        f = cp.asarray(np.asfortranarray(fock))
+        dx = -v @ ((o.T @ fock @ v)/gap).T
+        charge = 4 * np.einsum('mij,ij->m', dense, dx @ o.T)
+        corr = np.einsum('m,mij->ij', .38*np.linalg.solve(mat, charge), dense)
+        result = x.apply(f, orbital)
+        np.testing.assert_allclose(result.get(), fock + .91*corr, atol=2.e-13, rtol=1.e-12)
+        np.testing.assert_array_equal(f.get(), fock)
+        self.assertIs(x.apply(f, None), f)
+        huge = f / np.max(np.abs(corr))
+        self.assertIs(x.apply(huge, orbital), huge)
+        self.assertIsNone(make(mat, packed[:, :-1], index, n))
+        self.assertIsNone(make(mat, packed, index, n-1))
+        self.assertIsNone(make(mat, packed, index, 1601))
+        self.assertIsNone(make(mat*1.e-9, packed, index, n))
+        with patch.object(metric, '_library', return_value=None):
+            self.assertIsNone(make(mat, packed, index, n))
+        with patch.object(x, 'kernel', return_value=1):
+            with self.assertRaises(RuntimeError):
+                x.apply(f, orbital)
+
+    def test_screen_fock(self):
+        """Reject a late start and release the response after a memory decline."""
+        from unittest.mock import Mock, patch
+        from gpu4pyscf.dft._omol25_scf import ChargeResponse, _screen_fock
+
+        mf = SimpleNamespace(mol=object(), with_df=object())
+        f, source, energy, target = object(), object(), object(), object()
+        st = dict(cyc=3, last_gradient=.7)
+        model = Mock()
+        model.apply.return_value = target
+        with (patch.object(ChargeResponse, '_orbitals', return_value=source),
+              patch.object(ChargeResponse, 'plan', return_value=model) as build):
+            self.assertIs(_screen_fock(mf, st, source, energy, f), f)
+            st.update(cyc=5, last_gradient=.1)
+            self.assertIs(_screen_fock(mf, st, source, energy, f), f)
+            build.assert_not_called()
+            for cycle in (4, 4, 5, 12):
+                st.update(cyc=cycle)
+                self.assertIs(_screen_fock(mf, st, source, energy, f), target)
+            self.assertEqual(model.apply.call_count, 4)
+            build.assert_called_once_with(mf.mol, mf.with_df, source, sparse=True)
+            st.update(cyc=13)
+            self.assertIs(_screen_fock(mf, st, source, energy, f), f)
+            st.update(cyc=7)
+            model.apply.side_effect = RuntimeError
+            with self.assertRaises(RuntimeError):
+                _screen_fock(mf, st, source, energy, f)
+            model.apply.side_effect = MemoryError
+            self.assertIs(_screen_fock(mf, st, source, energy, f), f)
+            self.assertIsNone(st['charge_response'])
+            self.assertIs(_screen_fock(mf, st, source, energy, f), f)
+            self.assertEqual(model.apply.call_count, 6)
+
     def test_exchange_response(self):
         """Compare sparse preconditioning with the dense linearized density."""
         from gpu4pyscf.df._exchange_metric import ExchangeResponse, _library
@@ -4158,6 +4253,80 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_allclose(w, np.linalg.eigvalsh(a), atol=1e-9)
         np.testing.assert_allclose(v.T @ v, np.eye(len(a)), atol=1e-10)
         np.testing.assert_allclose(a @ v, v * w, atol=1e-9)
+
+    def test_compact_fine_grid(self):
+        """Only the private L3 grid requests the new permutation."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid, omol25
+
+        class Observed(Exception):
+            pass
+
+        def build(grid):
+            grids.append((grid.level, getattr(grid, '_centered_block', None)))
+            self.assertFalse(hasattr(grid, '_spatial_block'))
+            self.assertFalse(hasattr(grid, '_rks_block_size'))
+            if grid.level == 1 or stop_early:
+                raise Observed
+            return grid
+
+        for n, q, devices, block, options, target in (
+                (24, 0, 1, 16384, {}, 16384),
+                (24, -2, 1, 16384, {}, 16384),
+                (40, 2, 1, 16384, {}, 16384),
+                (20, 0, 1, 16384, {}, None),
+                (44, 0, 1, 16384, {}, None),
+                (24, 0, 2, 16384, {}, None),
+                (24, 0, 1, 8192, {}, None),
+                (24, 0, 1, 16384, dict(cderi_dtype=np.float64), None),
+                (24, 0, 1, 16384, dict(grid_response=True), None),
+                (24, 0, 1, 16384, dict(dm0=object()), None),
+                (24, 0, 1, 16384, dict(coarse_grid_level=None), None),
+                (24, 0, 1, 16384, dict(fine_grid_level=4), None),
+                (24, 0, 1, 16384, dict(nlc_grid_level=2), None)):
+            mol = gto.M(atom=[('C', (2.*i, 0., 0.)) for i in range(n)],
+                        charge=q, basis='def2-tzvpd', verbose=0)
+            grids = []
+            stop_early = bool(options)
+            with (self.subTest(nao=mol.nao, charge=q, devices=devices,
+                               block=block, options=options),
+                  patch.object(numint, 'num_devices', devices),
+                  patch.object(numint, 'MIN_BLK_SIZE', block),
+                  patch.object(gen_grid.Grids, 'build', build),
+                  patch.object(omol25.gpu_qmmm, '_PointChargeIntegrals', return_value=object())):
+                with self.assertRaises(Observed):
+                    omol25.evaluate_omol25(mol, **options)
+                expected = [(options.get('fine_grid_level', 3), target)]
+                if not stop_early:
+                    expected.extend([(0, None), (1, None)])
+                self.assertEqual(grids, expected)
+
+    def test_compact_grid_fallback(self):
+        """A declined centered order returns to the original atomic grouping."""
+        from unittest.mock import patch
+        from gpu4pyscf.dft import gen_grid
+        from gpu4pyscf.lib import cupy_helper
+
+        grid = SimpleNamespace(coords=cp.asarray(np.zeros((16640, 3))), _centered_block=16384)
+        mol = SimpleNamespace(natm=2, atom_coords=lambda: np.eye(2, 3))
+        order = gen_grid._spatial_order
+        old = SimpleNamespace(GDFT_grid_order_bytes=None, GDFT_grid_order=None)
+        with patch.object(gen_grid, 'libgdft', old):
+            self.assertIsNone(order(grid, mol))
+        old.GDFT_grid_center_keys = None
+        with patch.object(gen_grid, 'libgdft', old):
+            with patch.object(cupy_helper, 'get_avail_mem', return_value=0):
+                self.assertIsNone(order(grid, mol))
+            with (patch.object(cupy_helper, 'get_avail_mem', return_value=1 << 35),
+                  patch.object(cp, 'empty', side_effect=MemoryError) as alloc):
+                self.assertIsNone(order(grid, mol))
+                self.assertTrue(alloc.called)
+                alloc.side_effect = RuntimeError('unexpected device error')
+                with self.assertRaisesRegex(RuntimeError, 'unexpected device error'):
+                    order(grid, mol)
+        self.assertFalse(hasattr(grid, '_spatial_block'))
+        self.assertFalse(hasattr(grid, '_rks_block_size'))
 
     def test_counterfactual_grid_layout(self):
         """Shared grids should use the same layout through the entire batch."""

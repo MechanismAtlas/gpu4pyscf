@@ -730,7 +730,82 @@ class ExchangeMetric:
         return out[:len(raw)]
 
 
-class ExchangeResponse:
+class _PairResponse:
+    """Project a trial density change and scatter the charge correction."""
+
+    def bind(self, index, n):
+        """Build a private map with a single writer per unordered pair."""
+        from gpu4pyscf.df._sparse_exchange import _first_indices
+
+        pairs, probes = self.panel.shape
+        if (self.count != pairs or index.shape != (pairs,) or not 0 < n <= 4096
+                or not 0 < pairs <= n*n or index.dtype != np.int32):
+            return False
+        # Some shell blocks contain both orientations, including copies
+        # that straddle a batch boundary. Suppress them in a private copy.
+        addr = cp.asnumpy(index).copy()
+        if addr.min() < 0 or addr.max() >= n*n:
+            return False
+        self.n = n
+        self.address = cp.asarray(_first_indices(addr, n))
+        self.scratch = cp.empty(((pairs+63)//64+2, probes), dtype=np.float64)
+        self.peak = cp.empty(1, dtype=np.float32)
+        return True
+
+    def apply(self, fock, orbitals):
+        if orbitals is None or fock.shape != (self.n, self.n) or fock.dtype != np.float64:
+            return fock
+        o, v, gap = orbitals
+        if (o.dtype != np.float64 or v.dtype != np.float64 or gap.dtype != np.float64
+                or o.shape[0] != self.n or v.shape[0] != self.n
+                or gap.shape != (o.shape[1], v.shape[1])):
+            return fock
+        delta, damping = self._rotation(fock, o, v, gap)
+        change = cp.ascontiguousarray(delta @ o.T)
+        base = cp.ascontiguousarray(fock)
+        out = cp.empty(fock.shape, dtype=np.float64)
+        args = (self.panel, self.address, change, self.inverse, self.scratch, base, out, self.peak)
+        rc = self.kernel(*map(_pointer, args), self.n, *self.panel.shape, ctypes.c_double(damping))
+        if rc:
+            raise RuntimeError(f'Applying exchange response failed ({rc})')
+        # Reject nonfinite or exceptionally large orbital steps.
+        return out if float(self.peak.get()[0]) < .5 else fock
+
+
+class AtomicResponse(_PairResponse):
+    """Damped inverse Coulomb metric of the compact RKS charge probes."""
+
+    @classmethod
+    def plan(cls, metric, packed, index, n):
+        from gpu4pyscf.df._sparse_exchange import _supported
+
+        if (not _supported() or not 0 < n <= 1600 or packed.ndim != 2 or
+                packed.dtype != np.float32 or index.dtype != np.int32 or
+                not 0 < packed.shape[0] <= 256 or metric.shape != (len(packed), len(packed)) or
+                index.shape != (packed.shape[1],) or not 0 < index.size <= n*n):
+            return None
+        kernel = getattr(_library(), 'exchange_response', None)
+        if kernel is None:
+            return None
+        # Scale the bare metric inverse to damp charge transfer. This avoids
+        # expanding each probe into an AO matrix to form a full Hessian.
+        inverse = .38 * np.linalg.inv(metric)
+        if not np.isfinite(inverse).all() or np.max(np.abs(inverse)) > 1.e4:
+            return None
+        plan = cls()
+        plan.kernel = kernel
+        plan.panel = cp.ascontiguousarray(packed.T)
+        plan.count = index.size
+        plan.inverse = cp.asarray(np.ascontiguousarray(inverse, dtype=np.float64))
+        return plan if plan.bind(index, n) else None
+
+    @staticmethod
+    def _rotation(fock, o, v, gap):
+        # Contract the smaller occupied dimension first.
+        return -v @ (((o.T @ fock) @ v) / gap).T, .91
+
+
+class ExchangeResponse(_PairResponse):
     """Coarse electrostatic response for the restricted DIIS update.
 
     Use one auxiliary s function per atom as a test charge. For a
@@ -801,40 +876,6 @@ class ExchangeResponse:
             raise RuntimeError(f'Collecting exchange probes failed ({rc})')
         self.count = end
 
-    def bind(self, index, n):
-        """Match the two symmetric writes of the sparse unpacker exactly."""
-        from gpu4pyscf.df._sparse_exchange import _first_indices
-
-        pairs, probes = self.panel.shape
-        if (self.count != pairs or index.shape != (pairs,) or not 0 < n <= 4096
-                or not 0 < pairs <= n*n or index.dtype != np.int32):
-            return False
-        # Some shell blocks contain both orientations, including copies
-        # that straddle a batch boundary. Suppress them in a private copy.
-        addr = cp.asnumpy(index).copy()
-        if addr.min() < 0 or addr.max() >= n*n:
-            return False
-        self.n = n
-        self.address = cp.asarray(_first_indices(addr, n))
-        self.scratch = cp.empty(((pairs+63)//64+2, probes), dtype=np.float64)
-        self.peak = cp.empty(1, dtype=np.float32)
-        return True
-
-    def apply(self, fock, orbitals):
-        if orbitals is None or fock.shape != (self.n, self.n) or fock.dtype != np.float64:
-            return fock
-        o, v, gap = orbitals
-        if (o.dtype != np.float64 or v.dtype != np.float64 or gap.dtype != np.float64
-                or o.shape[0] != self.n or v.shape[0] != self.n
-                or gap.shape != (o.shape[1], v.shape[1])):
-            return fock
-        delta = -v @ ((v.T @ (fock @ o)) / gap.T)
-        change = cp.ascontiguousarray(delta @ o.T)
-        base = cp.ascontiguousarray(fock)
-        out = cp.empty(fock.shape, dtype=np.float64)
-        args = (self.panel, self.address, change, self.inverse, self.scratch, base, out, self.peak)
-        rc = self.kernel(*map(_pointer, args), self.n, *self.panel.shape, ctypes.c_double(0.8))
-        if rc:
-            raise RuntimeError(f'Applying exchange response failed ({rc})')
-        # Reject nonfinite or exceptionally large orbital steps.
-        return out if float(self.peak.get()[0]) < .5 else fock
+    @staticmethod
+    def _rotation(fock, o, v, gap):
+        return -v @ ((v.T @ (fock @ o)) / gap.T), .8

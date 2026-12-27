@@ -172,7 +172,7 @@ class ChargeResponse:
         return c[:, :occ], c[:, occ:], gap
 
     @classmethod
-    def plan(cls, mol, df, orbitals):
+    def plan(cls, mol, df, orbitals, *, sparse=False):
         fits = getattr(df, '_rsh_df', None)
         if not fits or len(fits) != 1:
             return None
@@ -199,16 +199,19 @@ class ChargeResponse:
         try:
             if not isinstance(order, slice):
                 a = a[order]
+            if sparse:
+                from gpu4pyscf.df._exchange_metric import AtomicResponse
+                metric, packed = cls._probes(mol, aux, a, b)
+                return AtomicResponse.plan(metric, packed, addr, n)
             return cls(mol, aux, a, b, addr, o, v, gap)
         except cp.cuda.memory.OutOfMemoryError:
             return None
         except np.linalg.LinAlgError:
             return None
 
-    def __init__(self, mol, aux, a, b, addr, o, v, gap):
+    @staticmethod
+    def _probes(mol, aux, a, b):
         from pyscf import gto
-        n, k = o.shape
-        m = mol.natm
         # A single normalized s Gaussian per atom, slightly wider on H.
         zeta = np.where(mol.atom_charges() <= 1, 1., 1.6)
         probes = gto.fakemol_for_charges(mol.atom_coords(), expnt=zeta)
@@ -218,7 +221,12 @@ class ChargeResponse:
         # Use the same Cartesian transform as the exchange gradient. The
         # probe metric itself is the full Coulomb metric.
         weights = cp.asarray(cross) @ cp.asarray(a)
-        packed = weights.astype(np.float32) @ b
+        return metric, weights.astype(np.float32) @ b
+
+    def __init__(self, mol, aux, a, b, addr, o, v, gap):
+        n, k = o.shape
+        m = mol.natm
+        metric, packed = self._probes(mol, aux, a, b)
         tmp = cp.zeros((n*n, m), dtype=np.float32)
         row, col = divmod(addr, n)
         tmp[addr] = packed.T
@@ -248,6 +256,31 @@ class ChargeResponse:
         if not float(cp.max(cp.abs(corr))) < .5:
             return fock
         return fock + .91 * corr.astype(np.float64)
+
+
+def _screen_fock(mf, st, source, energy, fock):
+    """Precondition the trial Fock and the matching transferred history."""
+    cycle = st['cyc']
+    if not 3 <= cycle <= 12 or not st['last_gradient'] < .65:
+        return fock
+    # Require a well-behaved early step. A late first update can disrupt
+    # DIIS on systems with persistent charge oscillations.
+    if cycle > 4 and 'charge_response' not in st:
+        return fock
+    if 'charge_response' in st and st['charge_response'] is None:
+        return fock
+    try:
+        orbitals = ChargeResponse._orbitals(source, energy, minimum=.04)
+        if orbitals is None:
+            return fock
+        if 'charge_response' not in st:
+            st['charge_response'] = ChargeResponse.plan(mf.mol, mf.with_df, orbitals, sparse=True)
+        model = st['charge_response']
+        if model is not None:
+            return model.apply(fock, orbitals)
+    except cp.cuda.memory.OutOfMemoryError:
+        st['charge_response'] = None
+    return fock
 
 
 class PotentialEnergy:
