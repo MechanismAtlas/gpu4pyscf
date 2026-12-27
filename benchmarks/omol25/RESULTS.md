@@ -10,8 +10,35 @@ PySCF reference. A separate [comparison with stored OMol25 labels](#comparison-w
 found discrepancies even in the tight FP64 control. Treat the PVC results
 as numerical benchmarks. They do not certify a direct dataset extension.
 
-See the [twenty-third PVC checkpoint](#twenty-third-pvc-checkpoint) for the latest
-throughput, verification and timing breakdown.
+## Latest verified performance
+
+The [twenty-seventh checkpoint](#twenty-seventh-pvc-checkpoint) used the default
+evaluator on all twelve tiles of one Aurora node. The
+[component table](#component-times-for-the-twenty-seventh-build) compares
+its synchronized profiles with the original implementation.
+
+| 136-atom QM/MM | Certified `2f7156f7` | Oak783 | Speedup |
+|---|---:|---:|---:|
+| One cold evaluation | 159.40 s | 22.69 s | 7.03× |
+| Wall time for twelve cold evaluations | 198.22 s | 32.111 s | 6.17× |
+| Mean evaluation in that run | 173.91 s | 24.981 s | 6.96× |
+
+The cold wall time gives 1,345.33 frames per node-hour.
+The sustained test completed 48 frames in 95.107 s including
+startup, or 1,816.90 frames per node-hour. At fixed geometry,
+the 60 additional charge environments took 13.559 s on average
+and at most 18.542 s for SCF and both gradients.
+
+| QM atoms | Original frames per tile-hour | Oak783 frames per tile-hour | Oak783 frames per node-hour | Speedup |
+|---|---:|---:|---:|---:|
+| 21 | 900.6 | 6,195.05 | 74,340.64 | 6.88× |
+| 42 | 401.1 | 2,190.18 | 26,282.18 | 5.46× |
+| 63 | 167.2 | 661.87 | 7,942.42 | 3.96× |
+
+The packed rates use the common wall interval after warmup. All 792
+evaluations passed verification, including 144 warmups. For estimates
+on diverse geometries, see the [2,366-frame training panel](#twenty-sixth-pvc-checkpoint).
+The [benchmark guide](README.md) explains how to measure a new workload.
 
 ## Starting point
 
@@ -4663,6 +4690,25 @@ took at most 18.542 s.
 | Enzyme, 24 displaced geometries | 0.011467 | 1.5180 | 0.3959 |
 | Native and changed charges | 0.008365 | 3.8349 | 0.4867 |
 | Small systems, 60 evaluations | 0.057115 | 0.8611 | — |
+
+### Repeated 63-atom comparison
+
+To check the apparent slowdown in the single suite, we alternated
+the two builds in Reed, Oak, Oak, Reed order on the same node. The
+four jobs used two workers per tile. All 480 evaluations passed,
+including 96 warmups. The maximum errors were 0.001859 meV/atom
+and 2.251 meV/Å, rounded up.
+
+| Build | Seconds for each 96-frame run | Timed frames taking 14 cycles | Frames per node-hour |
+|---|---|---:|---:|
+| Reed763 | 41.741, 42.065 | 27/192 | 8,247.54 |
+| Oak783 | 41.441, 42.706 | 38/192 | 8,214.13 |
+
+The remaining timed frames took 13 cycles. Oak finished sooner on
+eight of twelve tiles in the first comparison and four in the
+second. Its aggregate rate was 0.41% lower. These results show no
+consistent change in 63-atom throughput. The log suffixes begin
+with `ji645v` on PBS 9267916.
 
 ### Component times for the twenty-seventh build
 
