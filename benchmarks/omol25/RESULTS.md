@@ -4563,8 +4563,8 @@ node-hour**, with no retries. All 2,366 passed against same-geometry
 FP64 controls. The largest errors were 0.009473 meV/atom and
 4.211 meV/Å. All 192 designated energy gaps preserved their ordering
 and differed by at most 0.02925 meV. These rates describe the tested
-workloads. Only the paired 42-atom comparison above measures a
-throughput improvement over the previous checkpoint.
+workloads. The [paired mixed comparison](#mixed-workloads-in-both-run-orders)
+uses the intermediate Grove758 build as its control.
 
 A separate Pike735 control stream stopped twice on invalid GPU
 reads. Checkpoint recovery retained 1,462 and 172 rows and computed
@@ -4578,6 +4578,40 @@ calculations met both tolerances against the published labels. For
 2,199 of the structures even the FP64 and published acceptance regions
 are disjoint. The [compatibility analysis](COMPATIBILITY.md) explains
 why these labels must be distinguished in a dataset extension.
+
+### Mixed workloads in both run orders
+
+We ran the same 2,366 training structures on two allocations, reversing
+the order of the two builds for the second allocation. Grove758 includes
+the grid ordering and late Coulomb rebuild. Reed763 adds the charge
+preconditioner. Both used the same input order, pool and worker limits.
+Each row includes ingestion, setup and shutdown.
+
+| PBS job | Run suffix | Build | Total SCF cycles | Seconds | Frames/node-hour |
+|---|---|---|---:|---:|---:|
+| 9267916 | `ji6451_Mix762` | Grove758 | 27,778 | 501.854 | 16,972.27 |
+| 9267916 | `ji6457_Mix766` | Reed763 | 26,171 | 479.826 | 17,751.42 |
+| 9267934 | `ji646a_Mix795` | Reed763 | 26,172 | 481.733 | 17,681.18 |
+| 9267934 | `ji646b_Mix796` | Grove758 | 27,780 | 503.442 | 16,918.73 |
+
+Reed763 improved throughput by 4.59% and 4.51% on the two allocations.
+Pooling elapsed time within each build gives **17,716.23** frames per
+node-hour for Reed763 and **16,945.46** for Grove758, a 4.55%
+increase. The same 2,366 inputs were used four times. The comparison
+measures repeatability on this workload.
+
+The panel contains 1,014 neutral structures with 768–1,600 atomic
+orbitals eligible for the charge update. Across both allocations,
+Reed763 took fewer cycles in 1,861 of their 2,028 paired evaluations,
+the same number in 129, and more in 38. Total cycles on these
+structures fell from 25,046 to 21,821. The pool records cycle counts.
+It does not record whether an individual update was accepted.
+
+All 9,464 results passed the numerical gates against fixed FP64 controls.
+Errors stayed below 0.009473 meV/atom and 4.211 meV/Å. In each run,
+all 192 designated energy differences preserved their ordering and
+deviated by less than 0.02925 meV from FP64. These checks do not
+resolve the differences from published labels.
 
 ### Component times for the twenty-sixth build
 
