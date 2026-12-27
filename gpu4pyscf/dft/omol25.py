@@ -349,7 +349,15 @@ def evaluate_omol25(
         dm0 = _workspace.dm
     if sycl:
         mf.with_df._fixed_geometry = True
-        mf.with_df._tabulate_j = (compact or spin_refine) and mol.nao <= 640
+        # The spherical table saves repeated direct fits on medium sizes.
+        # Above this range the exchange projection needs the same memory.
+        spherical_j = (compact and 640 < mol.nao < 1024 and cderi_dtype == 'auto'
+                       and compute_forces and fused_polish
+                       and _workspace is None and dm0 is None and not grid_response
+                       and int3c2e_cutoff is None and coarse_j_auxbasis is None
+                       and (mm_coords is None or mm_charges is None or len(mm_charges) == 0))
+        mf.with_df._spherical_j = spherical_j
+        mf.with_df._tabulate_j = spherical_j or ((compact or spin_refine) and mol.nao <= 640)
         mf.with_df._full_precision_gradient = precise or small or (grid_response and compact)
         mf.with_df._fp64_exchange_fit = compact
         mf.with_df._cache_exchange_panels = (
@@ -1383,8 +1391,9 @@ def evaluate_omol25(
         vars(mf._numint).pop('_capture_xc_gradient', None)
         vars(mf._numint).pop('_atomic_vxc_grid', None)
         mf._numint._prefer_sbf16_vxc = False
-        if rks and getattr(mf.with_df, '_j_table', None) is not None:
-            # The restricted tabulated J is already a full-density fit.
+        if rks and not spherical_j and getattr(mf.with_df, '_j_table', None) is not None:
+            # The small Cartesian table is already a full-density fit.
+            # Keep the usual final refinement for larger systems.
             mf.with_df._refine_coulomb = False
         if not retain:
             mf.with_df._j_table = None

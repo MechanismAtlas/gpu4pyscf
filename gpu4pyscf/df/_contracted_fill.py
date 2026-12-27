@@ -1,9 +1,8 @@
 # Licensed under the Apache License, Version 2.0.
-"""Optional direct mixed-range fill for single-tile exchange fits.
+"""Contracted three-center integrals for single-tile density fitting.
 
-Keep the (fill, projection) choice together. The component-major Cartesian
-ordering is private to this pair of operations. In particular, it never
-reaches the gradient, response solver, general three-center or Coulomb paths.
+Keep each fill paired with its column transform. The component-major
+Cartesian ordering stays private to these two operations.
 """
 from copy import copy
 import ctypes
@@ -88,9 +87,14 @@ def _pointer(a):
 
 def build(metric, opt, context, offsets, standard, omega, lr, sr):
     """Use the normal evaluator when the optional small index map cannot fit."""
+    if omega != -.3 or lr != 1. or sr is None or abs(sr-.15) > 1.e-12:
+        return None
+    return _build(metric, opt, context, offsets, standard, abs(omega), lr, sr)
+
+
+def _build(metric, opt, context, offsets, standard, omega, lr, sr):
     fill = getattr(bdiv.libvhf_rys, 'exchange_fill_contracted', None)
     if (fill is None or not metric.active or context is None
-            or omega != -.3 or lr != 1. or sr is None or abs(sr-.15) > 1.e-12
             or metric.index.nbytes > metric.map_room):
         return None
     idx, starts, splits, cart, _, aux_splits, sorting = context
@@ -132,7 +136,7 @@ def build(metric, opt, context, offsets, standard, omega, lr, sr):
     # Only the Cartesian source indices differ. The host count array lives
     # in this closure and is consumed synchronously by the launch routine.
     args = (_pointer(bas), _pointer(env), _pointer(idx))
-    factors = tuple(ctypes.c_double(x) for x in (abs(omega), lr, sr))
+    factors = tuple(ctypes.c_double(x) for x in (omega, lr, sr))
 
     def evaluate(batch, work):
         entry = batches[batch]
@@ -165,6 +169,14 @@ class _ColumnProjection:
 
     def project(self, raw, dest):
         return self.project_columns(raw, dest, (self.kernel, self.index, self.coeff))
+
+
+def build_coulomb(opt, context, offsets, standard, columns, project, room):
+    """Return the full Coulomb operator in the original spherical basis."""
+    view = _ColumnProjection(opt.auxmol.nao, columns, project, room)
+    # The range-separated correction is multiplied by lr - sr, so
+    # equal unit coefficients give 1/r for any splitting parameter.
+    return _build(view, opt, context, offsets, standard, .3, 1., 1.)
 
 
 def build_compact(opt, context, offsets, standard, omega, lr, sr,

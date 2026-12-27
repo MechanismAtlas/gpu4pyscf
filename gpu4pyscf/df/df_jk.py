@@ -1410,7 +1410,49 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     t1 = log.timer_debug1('vj and vk', *t1)
     return vj, vk
 
-def _coulomb_table(opt, nao, max_bytes, lower=None):
+def _spherical_coulomb(opt, pairs, lower, budget):
+    """Contract each Cartesian batch once and retain only spherical columns."""
+    from gpu4pyscf.df import _contracted_fill
+    from gpu4pyscf.df.df import _apply_auxiliary_columns, _auxiliary_columns
+
+    cart, n = int(opt.auxmol.nao), len(lower)
+    if (not 0 < n <= cart <= 4096 or lower.shape != (n, n)
+            or lower.dtype != numpy.float64 or pairs * cart >= 2**31
+            or 8 * (pairs * cart + n * (n + cart)) > budget):
+        return None
+    standard, _, offsets, _, context = opt.int3c2e_evaluator(
+        ao_pair_batch_size=32768, reorder_aux=False, return_clone_context=True)
+    if context is None or len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != pairs:
+        return None
+    # Angular classes can exceed the requested batch size. Budget the
+    # actual largest raw batch, plus the table, solves and pair metadata.
+    batch = int(numpy.max(numpy.diff(offsets)))
+    room = budget - 8 * (pairs * n + batch * cart + 3 * n**2 + 4 * pairs)
+    if room <= 0 or not 0 < batch <= pairs:
+        return None
+    columns = _auxiliary_columns(opt.auxmol)
+    if columns is None or columns[1].shape[1] != n:
+        return None
+
+    def gather(raw, dest, source):
+        return _apply_auxiliary_columns(source, raw, dest)
+
+    evaluate = _contracted_fill.build_coulomb(
+        opt, context, offsets, standard, columns, gather, room)
+    if evaluate is None:
+        return None
+    raw = cp.empty((batch, cart), dtype=numpy.float64)
+    table = cp.empty((pairs, n), dtype=numpy.float64)
+    for k, (first, last) in enumerate(zip(offsets, offsets[1:])):
+        first, last = int(first), int(last)
+        block, project = evaluate(k, raw[:last-first])
+        project(block, table[first:last])
+    inv_t = solve_triangular(lower, cp.eye(n), lower=True, overwrite_b=True).T
+    inv_t = cp.ascontiguousarray(inv_t)
+    return table, (lower, inv_t, inv_t)
+
+
+def _coulomb_table(opt, nao, max_bytes, lower=None, *, spherical=False):
     """Tabulate the screened, unwhitened three-center integrals in FP64.
 
     Use the compact table only when pair addresses already index the
@@ -1427,12 +1469,24 @@ def _coulomb_table(opt, nao, max_bytes, lower=None):
     # A diagonal shell block stores both orientations. Count each entry
     # just once there and supply the missing transpose on off-diagonals.
     idx = cp.asnumpy(addr)
+    if (idx.ndim != 1 or idx.dtype.kind not in 'iu' or len(idx) > nao**2
+            or idx.min() < 0 or idx.max() >= nao**2):
+        return None
     i, j = divmod(idx, nao)
     present = numpy.zeros(nao**2, dtype=bool)
     present[idx] = True
     if present.sum() != len(addr):
         return None
     weight = cp.asarray(numpy.where(present[j*nao+i], .5, 1.))
+    if spherical:
+        if lower is None:
+            return None
+        result = _spherical_coulomb(opt, len(addr), lower, max_bytes)
+        if result is None:
+            return None
+        integrals, transform = result
+        return integrals, addr, weight, transform
+
     evaluate, _, offsets, _ = opt.int3c2e_evaluator(
         ao_pair_batch_size=32768, reorder_aux=False)
     integrals = cp.empty((len(addr), naux), dtype=numpy.float64)
@@ -1461,7 +1515,15 @@ def _table_j(table, dm, aux, lower):
         _, inv_t, basis = transform
         white = basis.T @ rho
         fit = inv_t @ white
-        projected = basis @ white
+        if basis is inv_t:
+            # Spherical table. Explicit triangular inverses can amplify
+            # rounding in diffuse fits. Refine with the original Cholesky
+            # factors before using the coefficients for either contraction.
+            residual = rho - lower @ (lower.T @ fit)
+            fit = fit + inv_t @ (inv_t.T @ residual)
+            projected = fit
+        else:
+            projected = basis @ white
     else:
         fit = solve_triangular(lower, aux.apply_CT_dot(rho), lower=True)
         fit = solve_triangular(lower.T, fit, lower=False)
@@ -1559,15 +1621,31 @@ def get_j(dfobj, dm, hermi=1):
     inc_key = (id(intopt), dm_shape, hermi)
     if (keep_fit and getattr(dfobj, '_tabulate_j', False) and j_auxbasis is None
             and num_devices == 1 and dm.dtype == numpy.float64 and dfobj._cd_j2c[1] == 'cd'):
-        if getattr(dfobj, '_j_table', None) is None:
-            # Bound this per-process optimization when several workers
-            # share a tile. A rejected plan stays on the direct engine.
-            budget = min(1 << 30, get_avail_mem(exclude_memory_pool=True) // 16)
-            lower = None
-            if len(dm) <= 512 and getattr(dfobj, '_fp64_exchange_fit', False):
-                lower = dfobj._cd_j2c[0]
-            dfobj._j_table = _coulomb_table(dfobj.intopt, len(dm), budget, lower)
-            dfobj._tabulate_j = dfobj._j_table is not None
+        spherical = getattr(dfobj, '_spherical_j', False)
+        factor = dfobj._cd_j2c[0]
+        table = getattr(dfobj, '_j_table', None)
+        if table is None or (spherical and (table[3] is None or table[3][0] is not factor)):
+            free = get_avail_mem(exclude_memory_pool=True)
+            if spherical:
+                # Retain space for other processes and the exchange fit.
+                budget = min(8 << 30, (free - 16_000_000_000) // 2)
+                try:
+                    table = _coulomb_table(
+                        dfobj.intopt, len(dm), budget, factor, spherical=True)
+                except MemoryError:
+                    table = None
+                except cp.cuda.memory.OutOfMemoryError:
+                    table = None
+                if table is not None and get_avail_mem(exclude_memory_pool=True) < 8.e9:
+                    table = None
+            else:
+                budget = min(1 << 30, free // 16)
+                lower = None
+                if len(dm) <= 512 and getattr(dfobj, '_fp64_exchange_fit', False):
+                    lower = factor
+                table = _coulomb_table(dfobj.intopt, len(dm), budget, lower)
+            dfobj._j_table = table
+            dfobj._tabulate_j = table is not None
         if dfobj._j_table is not None:
             vj, fit = _table_j(dfobj._j_table, dm, dfobj.intopt.auxmol, dfobj._cd_j2c[0])
             dfobj._inc_j_cache = (inc_key, intopt, dm.copy(), vj.copy(), 0, fit)

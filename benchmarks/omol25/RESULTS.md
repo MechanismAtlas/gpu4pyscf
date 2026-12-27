@@ -12,32 +12,32 @@ as numerical benchmarks. They do not certify a direct dataset extension.
 
 ## Latest verified performance
 
-The [twenty-eighth checkpoint](#twenty-eighth-pvc-checkpoint) used the default
+The [twenty-ninth checkpoint](#twenty-ninth-pvc-checkpoint) used the default
 evaluator on all twelve tiles of one Aurora node. The
-[component table](#component-times-for-the-twenty-eighth-build) compares
+[component table](#component-times-for-the-twenty-ninth-build) compares
 its synchronized profiles with the original implementation.
 
-| 136-atom QM/MM | Certified `2f7156f7` | Lime842 | Speedup |
+| 136-atom QM/MM | Certified `2f7156f7` | Fern904 | Speedup |
 |---|---:|---:|---:|
-| One cold evaluation | 159.40 s | 22.61 s | 7.05× |
-| Wall time for twelve cold evaluations | 198.22 s | 32.171 s | 6.16× |
-| Mean evaluation in that run | 173.91 s | 24.999 s | 6.96× |
+| One cold evaluation | 159.40 s | 22.64 s | 7.04× |
+| Wall time for twelve cold evaluations | 198.22 s | 32.125 s | 6.17× |
+| Mean evaluation in that run | 173.91 s | 24.953 s | 6.97× |
 
-The cold wall time gives 1,342.83 frames per node-hour.
-The sustained test completed 48 frames in 94.548 s including
-startup, or 1,827.64 frames per node-hour. At fixed geometry,
-the 60 additional charge environments took 13.561 s on average
-and at most 18.540 s for SCF and both gradients.
+The cold wall time gives 1,344.75 frames per node-hour.
+The sustained test completed 48 frames in 95.223 s including
+startup, or 1,814.70 frames per node-hour. At fixed geometry,
+the 60 additional charge environments took 13.555 s on average
+and at most 18.598 s for SCF and both gradients.
 
-| QM atoms | Original frames per tile-hour | Lime842 frames per tile-hour | Lime842 frames per node-hour | Speedup |
+| QM atoms | Original frames per tile-hour | Fern904 frames per tile-hour | Fern904 frames per node-hour | Speedup |
 |---|---:|---:|---:|---:|
-| 21 | 900.6 | 6,603.19 | 79,238.24 | 7.33× |
-| 42 | 401.1 | 2,147.06 | 25,764.75 | 5.35× |
-| 63 | 167.2 | 683.52 | 8,202.25 | 4.09× |
+| 21 | 900.6 | 6,602.10 | 79,225.21 | 7.33× |
+| 42 | 401.1 | 2,238.32 | 26,859.78 | 5.58× |
+| 63 | 167.2 | 685.17 | 8,222.05 | 4.10× |
 
 The packed rates use the common wall interval after warmup. All 792
 evaluations passed verification, including 144 warmups. For estimates
-on diverse geometries, see the [2,366-frame training panel](#mixed-workload-on-a-single-node).
+on diverse geometries, see the [2,366-frame training panel](#coulomb-table-on-the-mixed-training-workload).
 The [benchmark guide](README.md) explains how to measure a new workload.
 
 ## Starting point
@@ -4976,3 +4976,144 @@ All 9,464 results passed against FP64. Maximum errors were below
 pairs retained their FP64 ordering in every run. The largest gap
 error was below 0.02929 meV. The [compatibility audit](COMPATIBILITY.md)
 separately assesses agreement with the published training labels.
+
+## Twenty-ninth PVC checkpoint
+
+### Reusing the Coulomb integrals on medium molecules
+
+Fern904 computes a table of three-center integrals once per eligible
+calculation. Each SCF iteration contracts the table with the current
+density. Storing the auxiliary functions in their spherical basis
+reduces storage, and batches unsupported by the contracted integral
+kernel keep the regular evaluation. The long- and short-range
+coefficients for this table are both one, giving the full Coulomb
+interaction. Exchange keeps its own range separation.
+
+The automatic path covers fresh compact restricted force calculations
+with 641–1,023 atomic orbitals, default fitting and screening options,
+and final energy refinement enabled. It excludes MM charges, external
+workspaces and grid response. The table has to fit alongside the
+largest actual integral batch, pair indices and solve buffers. Its
+budget is the smaller of 8 GiB and half the free bytes above 16 GB.
+The code checks again for at least 8 GB free after construction.
+These samples cannot reserve memory against concurrent workers.
+Insufficient space, unsupported layouts and allocation failures fall
+back to the original calculation. The table is released before the
+final direct refinement and gradients.
+
+#### Precision check
+
+On diffuse auxiliary bases the fitted coefficients can be sensitive
+to small errors in the inverse factors even when the Coulomb matrix
+passes its check. Each tabulated fit now forms the residual against
+the original FP64 Cholesky factors and applies one correction before
+either use of the fitted coefficients.
+
+We tested clusters of one to twelve water molecules twice with three
+densities per cluster. The test requested the table directly.
+Forty-eight of the 72 comparisons used it, six of those inside the
+automatic size range. The rest exercised fallback. All 72 passed
+against direct fitting. The maximum absolute differences were below
+1.38 × 10⁻⁷ for a fit coefficient, 1.27 × 10⁻¹⁰ for a Coulomb matrix
+element and 3.42 × 10⁻¹¹ hartree for the Coulomb energy.
+
+#### Repeated 42-atom benchmark
+
+Four launches ran in the order Lime842, Fern904, Fern904, Lime842.
+Each launch used four workers on each of twelve tiles. All 960
+evaluations passed, including one warmup per worker. All took nine
+SCF cycles. Warm wall throughput improved from 26,223.18 to
+26,979.05 frames per node-hour, or +2.882%. The individual orders
+gave +2.714% and +3.052%. Fern finished faster in 369 of 384
+matched warm evaluations and all 24 paired tile intervals. The log
+suffixes start with `ji649a`.
+
+### Coulomb table on the mixed training workload
+
+Each launch used the same ordered list of 2,366 structures and the
+same worker limits on one node. Worker assignments can vary. The control
+runs bracket the two candidate runs. Wall times include input,
+worker startup, evaluation and exit.
+
+| Version | First wall, s | Second wall, s | SCF cycles, first / second | Frames per node-hour |
+|---|---:|---:|---:|
+| Lime842 | 466.848 | 466.661 | 24,084 / 24,083 | 18,248.58 |
+| Fern904 | 463.219 | 463.755 | 24,086 / 24,086 | 18,377.21 |
+
+The paired rate changes were +0.783% and +0.626%, giving
++0.705% pooled. The static criteria cover 472 structures, including
+188 assigned to four workers per tile and 284 to two. The timing runs
+did not count actual table activations. In that cohort the median
+saving was 231 ms per structure after averaging the two launches.
+The aggregate cycle counts in this cohort were 9,698 and
+9,700 for Lime and Fern respectively.
+
+All 9,464 energies and force arrays passed against the independent
+FP64 calculations. Maximum differences were 0.009473 meV/atom and
+4.427224 meV/Å. All 252 within-composition energy comparisons
+retained the FP64 ordering in each launch. The largest energy-gap
+error was 0.029235 meV. The runs are Lime892, Fern893, Fern894
+and Lime895. These tests compare implementations of the specified
+Hamiltonian. The [compatibility analysis](COMPATIBILITY.md) covers
+differences from the published dataset.
+
+### Independent default suite
+
+All 69 core tests, 189 additional SYCL tests, ten parity cases and
+twelve cold worker checks passed. The enzyme took 22.64 s in isolation
+and 32.125 s wall time for twelve workers, averaging 24.953 s per
+worker. The sustained run completed 48 frames in 95.223 s. All
+72 fixed-geometry counterfactuals passed. The 60 incremental SCF and
+gradient times averaged 13.555 s and reached 18.598 s. The enzyme
+is outside the new table range.
+
+| Reference comparison | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1705 | — |
+| Iodomethane | 0.057115 | 0.7652 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2349 | — |
+| Zinc complex | 0.017076 | 0.3575 | — |
+| Iron quintet | 0.001793 | 0.0687 | — |
+| Enzyme, one cold evaluation | 0.008189 | 1.1698 | — |
+| Enzyme, twelve cold workers | 0.007546 | 1.2457 | — |
+| Enzyme, sustained | 0.007931 | 1.2559 | 0.1689 |
+| Enzyme, 24 displaced geometries | 0.011410 | 1.4837 | 0.4021 |
+| Native and changed charges | 0.008298 | 3.8528 | 0.4869 |
+| Small systems, 60 evaluations | 0.057115 | 0.8619 | — |
+
+### Component times for the twenty-ninth build
+
+Each cell compares mean exclusive seconds from the original build
+and Fern904, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 86 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.201 | 0.823 → 0.335 | 1.662 → 0.977 | 40.020 → 5.792 |
+| Coulomb builds and solves | 0.560 → 0.227 | 0.943 → 0.548 | 2.631 → 1.186 | 23.321 → 2.787 |
+| Density-fitting construction | 0.799 → 0.474 | 0.975 → 0.527 | 1.489 → 0.870 | 18.822 → 4.313 |
+| Integral setup | 1.131 → 0.101 | 1.157 → 0.122 | 1.252 → 0.140 | 8.013 → 0.514 |
+| Semilocal potential and grid setup | 2.532 → 0.325 | 2.391 → 1.113 | 5.038 → 1.530 | 17.793 → 3.985 |
+| VV10 potential and gradient | 0.216 → 0.080 | 0.579 → 0.215 | 0.919 → 0.637 | 5.157 → 2.013 |
+| Overlap and orbital solves | 0.718 → 0.164 | 1.166 → 0.281 | 1.930 → 0.487 | 14.915 → 0.983 |
+| SCF updates and initial density | 0.285 → 0.397 | 0.307 → 0.559 | 0.439 → 1.470 | 1.013 → 1.244 |
+| Core Hamiltonian and embedding | 0.177 → 0.045 | 0.172 → 0.051 | 0.236 → 0.066 | 1.759 → 0.252 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.002 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.057 | 0.147 → 0.016 | 0.513 → 0.041 | 8.429 → 0.591 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.010 | 1.057 → 0.016 | 13.723 → 0.093 |
+| Other Coulomb and exchange forces | 0.473 → 0.191 | 0.630 → 0.308 | 0.985 → 0.451 | 9.859 → 2.227 |
+| Other gradient and evaluation | 0.385 → 0.419 | 0.465 → 0.019 | 0.390 → 0.443 | 0.590 → 0.533 |
+| Total | 8.619 → 2.693 | 10.752 → 4.107 | 19.454 → 8.318 | 167.818 → 25.327 |
+| Mean cycles | 10.500 → 8.000 | 8.000 → 9.000 | 12.500 → 13.000 | 14.500 → 10.000 |
+
+The 74-file source manifest has SHA-256
+`e8ba56031b55817f31702d52c3349bb6cb8bac0844b59469b33ab13f93e33c17`.
+The archive has SHA-256
+`c1f3776483ec17564d49fb1b398bd46824c13110cf705c8d023c48fb61483c7a`.
+The suite log suffixes start with `ji648y`.

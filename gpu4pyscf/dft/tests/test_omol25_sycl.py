@@ -2793,6 +2793,79 @@ class DeviceKernels(unittest.TestCase):
         obj.reset()
         self.assertIsNone(obj._j_table)
 
+    def test_spherical_coulomb_table(self):
+        from unittest.mock import patch
+        from pyscf import df as cpu_df, gto
+        from gpu4pyscf.df import df, df_jk, _contracted_fill
+
+        # One water fits in a single mixed-angular-momentum batch. The
+        # cluster produces both contracted and conventional shell batches.
+        water = [('O', 0., 0.), ('H', 1., 0.), ('H', 0., 1.)]
+        atoms = [(element, (x + 3*(i % 3), y + 3*(i // 3), 0.))
+                 for i in range(5) for element, x, y in water]
+        mol = gto.M(atom=atoms, basis='def2-tzvpd', verbose=0)
+        obj = df.DF(mol, auxbasis='def2-universal-jkfit')
+        obj._fixed_geometry = obj._tabulate_j = obj._spherical_j = True
+        obj.build(build_cderi=False)
+        metric = obj.auxmol.intor_symmetric('int2c2e')
+        eri = cpu_df.incore.aux_e2(mol, obj.auxmol, aosym='s1').reshape(mol.nao**2, -1)
+        rng = np.random.default_rng(41)
+        table = None
+        for _ in range(2):
+            x = rng.normal(size=(mol.nao, 7)) * .1
+            dm = x @ x.T
+            got = df_jk.get_j(obj, cp.asarray(dm))
+            if table is not None:
+                self.assertIs(table, obj._j_table)
+            table = obj._j_table
+            self.assertIsNotNone(table)
+            self.assertEqual(table[0].shape, (len(table[1]), len(metric)))
+            self.assertIs(table[3][1], table[3][2])
+            fit = np.linalg.solve(metric, eri.T @ dm.ravel())
+            np.testing.assert_allclose(got.get().ravel(), eri @ fit, rtol=1e-9, atol=2e-9)
+            np.testing.assert_allclose(obj._inc_j_cache[-1].get(), fit, rtol=2e-7, atol=2e-7)
+
+        lower = obj._cd_j2c[0]
+        self.assertIsNone(df_jk._coulomb_table(obj.intopt, mol.nao, 0, lower, spherical=True))
+        with patch.object(_contracted_fill, 'build_coulomb', return_value=None):
+            self.assertIsNone(df_jk._coulomb_table(
+                obj.intopt, mol.nao, 1 << 30, lower, spherical=True))
+
+        # A refused table must leave the ordinary direct fit operational.
+        for error in cp.cuda.memory.OutOfMemoryError:
+            obj._j_table = obj._inc_j_cache = None
+            obj._tabulate_j = True
+            with patch.object(df_jk, '_spherical_coulomb', side_effect=error):
+                fallback = df_jk.get_j(obj, cp.asarray(dm))
+            self.assertIsNone(obj._j_table)
+            self.assertFalse(obj._tabulate_j)
+            np.testing.assert_allclose(fallback.get(), got.get(), rtol=1e-9, atol=2e-9)
+        obj.reset()
+        self.assertIsNone(obj._j_table)
+
+    def test_spherical_coulomb_refinement(self):
+        from pyscf import gto
+        from gpu4pyscf.df import df, df_jk
+
+        # A unit density excites the ill-conditioned fit. Checking J alone
+        # misses an error in the coefficients needed for derivatives.
+        water = [('O', 0., 0.), ('H', 1., 0.), ('H', 0., 1.)]
+        atoms = [(element, (x + 3*(i % 3), y + 3*(i // 3), 0.))
+                 for i in range(6) for element, x, y in water]
+        mol = gto.M(atom=atoms, basis='def2-tzvpd', verbose=0)
+        obj = df.DF(mol, auxbasis='def2-universal-jkfit')
+        obj._fixed_geometry = obj._response_j = True
+        obj._spherical_j = obj._tabulate_j = True
+        dm = cp.eye(mol.nao)
+        matrix = df_jk.get_j(obj, dm).get()
+        self.assertIsNotNone(obj._j_table)
+        fit = obj._inc_j_cache[-1].get()
+        obj._spherical_j = obj._tabulate_j = False
+        obj._inc_j_cache = obj._j_table = None
+        direct = df_jk.get_j(obj, dm).get()
+        np.testing.assert_allclose(matrix, direct, rtol=1.e-9, atol=2.e-9)
+        np.testing.assert_allclose(fit, obj._inc_j_cache[-1].get(), rtol=2.e-7, atol=2.e-7)
+
     def test_occupied_rows(self):
         from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
 
