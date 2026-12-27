@@ -4951,3 +4951,28 @@ took ten cycles on the enzyme. The latter three workloads use solver
 paths already present in Oak783. Their timing differences do not
 establish additional speedups. These logs use suffixes
 `ji647b` through `ji647e`.
+
+### Mixed training panel on the second node
+
+The same four-launch design covered all 2,366 structures per run. Times
+include ingestion, startup, evaluation and worker exit. The worker pool
+and input order stayed fixed. The runs have log suffixes starting with
+`ji647k`.
+
+| Version | First wall, s | Second wall, s | SCF cycles, first / second | Frames per node-hour |
+|---|---:|---:|---:|---:|
+| Oak783 | 479.544 | 479.136 | 26,188 / 26,174 | 17,769.43 |
+| Lime842 | 466.145 | 466.469 | 24,079 / 24,081 | 18,266.09 |
+
+Lime improved throughput by 2.875% and 2.716% in the two orders, or
+2.795% across both. The 1,214 newly eligible structures accounted for
+4,190 of the 4,202 cycles saved. Their median saving was 173 ms per
+structure after averaging both runs. Across the whole panel the median
+was 95 ms. Some of the wall time gain came from work outside the newly
+eligible cases.
+
+All 9,464 results passed against FP64. Maximum errors were below
+0.009473 meV/atom and 4.42723 meV/Å. All 252 same-composition energy
+pairs retained their FP64 ordering in every run. The largest gap
+error was below 0.02929 meV. The [compatibility audit](COMPATIBILITY.md)
+separately assesses agreement with the published training labels.
