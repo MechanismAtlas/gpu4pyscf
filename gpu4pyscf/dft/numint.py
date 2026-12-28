@@ -776,6 +776,122 @@ def _mgga_occupied_weights(orbitals, wv, out):
         raise RuntimeError('mgga_occupied_weights failed')
 
 
+class _SubpanelGrid(ctypes.Structure):
+    # Borrowed host arrays. The native planner copies all persistent data
+    # before returning. Only the sorted grid, shell layout and basis matter.
+    _fields_ = [('shape', ctypes.c_int * 8), ('ptr', ctypes.c_void_p * 8),
+                ('words', ctypes.c_size_t * 8), ('cutoff', ctypes.c_double)]
+
+
+class _Subpanels:
+    """Owned by a single private SCF grid. No density survives a call."""
+
+    def __init__(self):
+        self.centered = False
+        self._owners = ()
+        self._key = None
+        self._token = ctypes.c_void_p()
+        self._slot = ctypes.byref(self._token)
+        self._release = getattr(libgdft, 'GDFT_release_subpanels', None)
+        self._run = getattr(libgdft, 'GDFT_rks_subpanels', None) if self._release is not None else None
+
+    def close(self):
+        self._run = None
+        if self._token.value:
+            self._release(self._slot)
+        self._owners = ()
+
+    def _bind(self, opt, grids, rows, buffers, gradient):
+        mol = opt._sorted_mol
+        n, occ = map(int, buffers[2].shape)
+        size = int(grids.size)
+        shells = int(mol.nbas)
+        if (num_devices != 1 or grids.level != 3 or AO_THRESHOLD != 1.e-10
+                or getattr(grids, '_centered_block', None) != 16384
+                or not 768 <= n <= 1600 or not 0 < occ <= 160
+                or not 16384 < size <= 2**22 or size % 256
+                or len(rows) != (size + 16383) // 16384
+                or any(x is not None for x in buffers[12:])
+                or buffers[8].ndim != 1 or buffers[8].size != n * 16384
+                or buffers[8].data.ptr % 64 or buffers[10].size != 7 * shells
+                or (gradient is not None and gradient[0] is not buffers[11])):
+            return None
+        fields = (*buffers[:12], *((None, None) if gradient is None else gradient[1:]))
+        if (len(fields) != 14 or any(a is None for a in fields[:12])
+                or any(a is not None and (a.dtype != np.float64 or not (
+                    a.flags.c_contiguous or i == 0 and a.flags.f_contiguous))
+                       for i, a in enumerate(fields))
+                or (gradient is not None and fields[13].shape != (n, 3))):
+            return None
+        device = cupy.cuda.Device().id
+        stream = cupy.cuda.get_current_stream().ptr
+        env = opt.envs_cache
+        cache = opt._envs_cache[device]
+        names = ('bas_atom', 'bas_exp', 'bas_coeff', 'atom_coordx', 'env')
+        sizes = (shells, shells, shells, 3 * mol.natm, mol._env.size)
+        if (len(cache) != 6 or cache[0] is not env or any(
+                a.size != length or a.data.ptr != getattr(env, name)
+                or a.dtype != (np.int32 if i < 3 else np.float64)
+                or not (a.flags.f_contiguous if i == 3 else a.flags.c_contiguous)
+                for i, (name, length, a) in enumerate(zip(names, sizes, cache[1:])))):
+            return None
+        # The original AO indices can be views of one owner. All spans
+        # must be distinct from the scratch, output and environment arrays.
+        indices = [a for _, idx, sh, _, loc in rows for a in (idx, sh, loc)]
+        spans = sorted((int(a.data.ptr), int(a.data.ptr) + int(a.nbytes))
+                       for a in (*fields, *indices, *cache[1:]) if a is not None)
+        if (any(lo <= 0 or hi <= lo or hi >= 2**64 for lo, hi in spans)
+                or any(x[1] > y[0] for x, y in zip(spans, spans[1:]))):
+            return None
+        frame = np.array([[a.data.ptr if a is not None else 0 for a in fields],
+                          [a.size if a is not None else 0 for a in fields]], dtype=np.uintp)
+        key = (device, stream, size, n, occ, grids.coords.strides)
+        owners = (opt, mol, env, *cache[1:], grids.coords, grids.weights, rows,
+                  grids._non0ao_idx, mol._bas, mol._env, opt.l_ctr_offsets)
+        config = host = None
+        if self._token.value:
+            if self._key != key or any(a is not b for a, b in zip(self._owners, owners)):
+                return None
+        else:
+            _, (sh, split), _, _ = grids._non0ao_idx
+            cuts = np.r_[0, split, len(sh)].astype(np.int64)
+            if (len(cuts) != len(rows) + 1 or len(sh) >= 2**31
+                    or not np.array_equal(np.diff(cuts), [len(row[2]) for row in rows])):
+                return None
+            host = tuple(np.ascontiguousarray(x) for x in (
+                mol._bas, mol._atm, opt.l_ctr_offsets, mol.ao_loc_nr(),
+                cuts.astype(np.int32), sh, mol._env, mol.atom_coords()))
+            if any(a.dtype != (np.int32 if i < 6 else np.float64) for i, a in enumerate(host)):
+                return None
+            step, axis = (int(x) // 8 for x in grids.coords.strides)
+            config = _SubpanelGrid((size, n, occ, shells, mol.natm, len(host[2]) - 1, step, axis),
+                                   tuple(a.ctypes.data for a in host),
+                                   tuple(a.size for a in host), np.log(AO_THRESHOLD))
+            self._key, self._owners = key, owners
+        return stream, env, frame, config, host
+
+    def submit(self, opt, grids, rows, buffers, gradient):
+        if self._run is None or not self.centered:
+            return False
+        try:
+            bound = self._bind(opt, grids, rows, buffers, gradient)
+        except cupy.cuda.memory.OutOfMemoryError:
+            bound = None
+        if bound is None:
+            self.close()
+            return False
+        stream, env, frame, config, host = bound
+        rc = self._run(ctypes.c_void_p(stream), ctypes.byref(env),
+                       None if config is None else ctypes.byref(config),
+                       ctypes.c_void_p(frame.ctypes.data), self._slot)
+        if rc == 1:
+            self.close()
+            return False
+        if rc or not self._token.value:
+            raise RuntimeError(f'SYCL occupied subpanel integration failed ({rc})')
+        return True
+
+
 def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
                  coeff_work, orbital_work, xc_work, action, matrix, gradient=None,
                  atomic_work=None):
@@ -937,6 +1053,10 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
             extra += (ctypes.c_size_t(ao.size), ctypes.c_size_t(rho.size))
         elif directional is not None:
             extra += (ctypes.c_size_t(ao.size),)
+    if action is not None and shells is not None and block_size == 16384:
+        plan = getattr(grids, '_rks_subpanels', None)
+        if plan is not None and plan.submit(opt, grids, rows, buffers, gradient):
+            return True
     err = kernel(ptr(cupy.cuda.get_current_stream().ptr), ctypes.byref(opt.envs_cache),
                  ptr(mol._bas.ctypes.data), ptr(opt.l_ctr_offsets.ctypes.data),
                  runs, n, nocc, len(rows), ptr(desc.ctypes.data), ptr(pointers.ctypes.data),

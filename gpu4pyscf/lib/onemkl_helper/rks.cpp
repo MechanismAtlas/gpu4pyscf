@@ -1,5 +1,7 @@
 // Licensed under the Apache License, Version 2.0.
 #include "sycl/sycl_device.hpp"
+#include <oneapi/mkl/blas.hpp>
+#include <vector>
 #include <cstdio>
 #include <cstdint>
 
@@ -169,5 +171,27 @@ extern "C" int onemkl_eigenpair_norms(void *stream, int n,
         try { q->wait(); } catch (...) {}
         std::fprintf(stderr, "SYCL eigenpair check failed: %s\n", ex.what());
         return 3;
+    }
+}
+
+// Column-major, contiguous FP64 batches for the restricted grid. All three
+// orientations share one explicit queue and have no implicit padding.
+extern "C" int onemkl_rks_batch(void *queue, int ta, int tb, long m, long n, long k,
+                                const double *a, const double *b, double *c, long count)
+{
+    namespace mk = oneapi::mkl;
+    auto q = static_cast<sycl::queue *>(queue);
+    if (!q || !a || !b || !c || m <= 0 || n <= 0 || k <= 0 ||
+        m > 1600 || n > 1600 || k > 1600 || count < 2 || count > 64)
+        return 1;
+    try {
+        auto op = [](int t) { return t ? mk::transpose::trans : mk::transpose::nontrans; };
+        mk::blas::column_major::gemm_batch(*q, op(ta), op(tb), m, n, k, 1.,
+            a, ta ? k : m, m * k, b, tb ? n : k, n * k, 0., c, m, m * n,
+            count, std::vector<sycl::event>{});
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "SYCL grid batch failed (%s)\n", e.what());
+        return 2;
     }
 }

@@ -84,13 +84,15 @@ static inline Node sum(const double *base, int occ, int first, size_t row, size_
     }
 }
 
-template<int lanes>
-static void submit(sycl::queue &q, const Work &w, int ng, int occ, int offset, bool packed)
+template<int lanes, bool indexed = false>
+static void submit(sycl::queue &q, const Work &w, int ng, int occ, int offset, bool packed,
+                   const int *order = nullptr, int count = 1)
 {
     constexpr int width = 32;
     static_assert(lanes == 2 || lanes == 4 || lanes == 8);
     constexpr int block = width * lanes;
-    sycl::nd_range<1> range{sycl::range<1>((ng + width - 1) / width * block),
+    const int groups = (ng + width - 1) / width;
+    sycl::nd_range<1> range{sycl::range<1>(groups * block * count),
                             sycl::range<1>(block)};
     const size_t row = packed ? size_t(4) * ng : ng;
     const size_t step = packed ? ng : size_t(occ) * ng;
@@ -98,11 +100,14 @@ static void submit(sycl::queue &q, const Work &w, int ng, int occ, int offset, b
         sycl::local_accessor<double, 1> buf(sycl::range<1>(5 * block), cgh);
         cgh.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
             const int tid = item.get_local_linear_id();
-            const int g = int(item.get_group_linear_id()) * width + tid % width;
+            const int id = item.get_group_linear_id();
+            const int batch = indexed ? id / groups : 0;
+            const int g = (id - batch * groups) * width + tid % width;
+            auto wv = w.wv + 5 * ng * batch;
             const int lane = tid / width;
             Node x{};
             if (g < ng)
-                x = sum<lanes>(w.orbitals + g, occ, lane, row, step);
+                x = sum<lanes>(w.orbitals + size_t(batch) * occ * (4 * ng) + g, occ, lane, row, step);
             // Each lane deposits at most once in a private, disjoint slot.
             // All lanes reach each barrier, including those outside the grid.
 #pragma unroll
@@ -121,14 +126,15 @@ static void submit(sycl::queue &q, const Work &w, int ng, int occ, int offset, b
             }
             if (lane || g >= ng) return;
             auto f = wb_rks::wb97mv(x.v[0], x.v[1], x.v[2], x.v[3], x.v[4]);
-            const double wt = w.weights[offset + g];
-            w.density[offset + g] = x.v[0] * wt;
-            w.energy[offset + g] = x.v[0] * wt * f.e;
-            w.wv[g] = (.5 * wt) * f.n;
+            const int pos = indexed ? order[batch * ng + g] : offset + g;
+            const double wt = w.weights[pos];
+            w.density[pos] = x.v[0] * wt;
+            w.energy[pos] = x.v[0] * wt * f.e;
+            wv[g] = (.5 * wt) * f.n;
 #pragma unroll
             for (int k = 1; k <= 3; ++k)
-                w.wv[k * ng + g] = wt * f.g * x.v[k];
-            w.wv[4 * ng + g] = (.5 * wt) * f.t;
+                wv[k * ng + g] = wt * f.g * x.v[k];
+            wv[4 * ng + g] = (.5 * wt) * f.t;
         });
     });
 }
@@ -221,21 +227,24 @@ static void density(sycl::queue &q, const Work &w, int ng, int nocc, int offset,
 }
 #endif
 
-template<bool packed>
-static void occupied_weights(sycl::queue &q, const Work &w, int ng, int nocc, double *out)
+template<bool packed, bool indexed = false>
+static void occupied_weights(sycl::queue &q, const Work &w, int ng, int nocc, double *out,
+                             int count = 1)
 {
-    q.parallel_for(sycl::range<1>(size_t(ng) * nocc), [=](sycl::id<1> id) {
+    q.parallel_for(sycl::range<1>(size_t(ng) * nocc * count), [=](sycl::id<1> id) {
         int i = id[0], g = i % ng;
         int base = packed ? (i / ng) * (4 * ng) + g : i;
         int step = packed ? ng : nocc * ng;
+        const int batch = indexed ? i / (ng * nocc) : 0;
+        auto wv = w.wv + 5 * ng * batch;
         double value = w.orbitals[base];
-        double sum = 2. * value * w.wv[g];
+        double sum = 2. * value * wv[g];
 #pragma unroll
         for (int k = 1; k < 4; ++k) {
-            double v = w.wv[k * ng + g];
+            double v = wv[k * ng + g];
             double d = w.orbitals[base + k * step];
             sum += v * d;
-            out[base + k * step] = value * v + d * w.wv[4 * ng + g];
+            out[base + k * step] = value * v + d * wv[4 * ng + g];
         }
         out[base] = sum;
     });
@@ -663,7 +672,7 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
 #endif
         if (f.gradient) {
             auto weight = packed ? occupied_weights<true> : occupied_weights<false>;
-            weight(queue, w, g, occ, f.weighted);
+            weight(queue, w, g, occ, f.weighted, 1);
             for (int k = 0; k < (packed ? 1 : 4); ++k) {
                 onemkl_dgemm(0, 0, ld, n, occ, 1., f.weighted + size_t(k) * g * occ, ld,
                              w.coeff_block, occ, 0., f.projected + size_t(k) * g * n, ld);

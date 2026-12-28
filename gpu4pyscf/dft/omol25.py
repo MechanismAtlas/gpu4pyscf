@@ -542,6 +542,7 @@ def evaluate_omol25(
     # With a compact basis, submit fewer batches to each PVC tile.
     # The mask, integration buffers and gradient must use the same
     # partition. Only change private grids before building their masks.
+    subpanels = None
     wide_grid = False
     if small and mol.nao <= 512 and not grid_response and _workspace is None:
         from gpu4pyscf.dft import numint
@@ -566,6 +567,12 @@ def evaluate_omol25(
                 # Only permute the private fine grid. Keep the default AO
                 # width and atomic grouping if centered ordering declines.
                 grids_fine._centered_block = numint.MIN_BLK_SIZE
+                if dm0 is None and compute_forces and fused_polish:
+                    try:
+                        subpanels = numint._Subpanels()
+                        grids_fine._rks_subpanels = subpanels
+                    except MemoryError:
+                        subpanels = None
         _prepare(grids_fine.build)
 
     fit_response = False
@@ -1348,6 +1355,9 @@ def evaluate_omol25(
             e_scf = float(mf.kernel(dm0=dm_mid))
             cycles += int(mf.cycles)
     finally:
+        if subpanels is not None:
+            subpanels.close()
+            grids_fine._rks_subpanels = None
         if pending is not None:
             pending.finish()
             pending = None

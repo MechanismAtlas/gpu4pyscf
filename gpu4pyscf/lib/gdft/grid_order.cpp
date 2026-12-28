@@ -23,6 +23,31 @@ inline Range range_for(I id, I groups, I pages, I step, I n) {
 inline I bucket(I pos, I groups, I pages, I step) {
     return ((pos / step + 1) * groups - 1) / pages;
 }
+// Repeat the same stable split inside each 16384-point panel. A full
+// panel has 64 children. The final panel may have fewer, including one.
+// Pass the subdivision as a type distinct from the whole-grid step.
+struct Subdivision {
+    I level;
+};
+inline Range range_for(I id, I groups, I pages, Subdivision split, I) {
+    I full = pages / 64, first = full * split.level;
+    if (id < first) {
+        I size = 16384 / split.level;
+        return {id * size, id * size + size / 2, (id + 1) * size};
+    }
+    I left = pages % 64, p = id - first, count = groups - first;
+    I lo = p * left / count, hi = (p + 1) * left / count;
+    I mid = hi == lo + 1 ? lo : (2 * p + 1) * left / (2 * count);
+    I base = full * 16384;
+    return {base + lo * W, base + mid * W, base + hi * W};
+}
+inline I bucket(I pos, I groups, I pages, Subdivision split) {
+    I full = pages / 64, first = full * split.level;
+    if (pos < full * 16384)
+        return pos / (16384 / split.level);
+    return first + ((pos / W - full * 64 + 1) * (groups - first) - 1) / (pages % 64);
+}
+
 struct Plane {
     double x, y, z, bias;
     I cut, remaining;
@@ -30,7 +55,8 @@ struct Plane {
 // Estimate spatial spread from an evenly spaced sample. The plane
 // only affects the grouping. All points, including repeated coordinates,
 // take part in the exact count and the stable partition below.
-void planes(queue &q, I groups, I pages, I step, I n, const double *x, const I *idx, Plane *plan) {
+template<class Step>
+void planes(queue &q, I groups, I pages, Step step, I n, const double *x, const I *idx, Plane *plan) {
     q.parallel_for(
         nd_range<1>(size_t(groups) * W, W), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             auto team = it.get_group();
@@ -96,7 +122,8 @@ void planes(queue &q, I groups, I pages, I step, I n, const double *x, const I *
         });
 }
 // Bin projections locally, then accumulate one histogram per range.
-void counts(queue &q, I groups, I pages, I step, I n, const double *x, const I *idx,
+template<class Step>
+void counts(queue &q, I groups, I pages, Step step, I n, const double *x, const I *idx,
             const Plane *plan, uint8_t *codes, I *hist, I *totals) {
     const I blocks = (n + W - 1) / W;
     q.memset(totals, 0, size_t(groups) * H * sizeof(I));
@@ -134,7 +161,8 @@ void counts(queue &q, I groups, I pages, I step, I n, const double *x, const I *
 }
 // Locate the bin that contains the exact split. A prefix over groups
 // counts the points below the bin and the ties taken by earlier groups.
-void cut(queue &q, I groups, I pages, I step, I n, Plane *plan, const I *totals, const I *hist,
+template<class Step>
+void cut(queue &q, I groups, I pages, Step step, I n, Plane *plan, const I *totals, const I *hist,
          I *starts, I *ties) {
     q.parallel_for(
         nd_range<1>(size_t(groups) * H, H), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -181,7 +209,8 @@ void cut(queue &q, I groups, I pages, I step, I n, Plane *plan, const I *totals,
 }
 // Break ties by the incoming rank, then scatter the two subsequences
 // in their original order. No atomic cursor can perturb that order.
-void distribute(queue &q, I groups, I pages, I step, I n, const Plane *plan, const uint8_t *codes,
+template<class Step>
+void distribute(queue &q, I groups, I pages, Step step, I n, const Plane *plan, const uint8_t *codes,
                 const I *starts, const I *ties, const I *idx, I *out) {
     I blocks = (n + W - 1) / W;
     q.parallel_for(nd_range<1>(size_t(blocks) * W, W),
@@ -202,18 +231,26 @@ void distribute(queue &q, I groups, I pages, I step, I n, const Plane *plan, con
 // Scratch contains per-range planes and totals, the bin of each point,
 // local histograms, two prefix arrays and an alternate permutation.
 // Bounded dimensions keep all index and byte counts within signed int.
-extern "C" int GDFT_grid_order_bytes(int n, int step) {
+static int grid_scratch(int n, int step) {
     using namespace grid_order;
-    if (n <= 0 || n > (1 << 23) || step < 2048 || step > 65536 || step % W)
-        return 0;
     int pages = (n + step - 1) / step, blocks = (n + W - 1) / W;
     return int(pages * sizeof(Plane) + blocks * W + sizeof(I) * (blocks * (H + 2) + pages * H + n));
 }
 
-extern "C" int GDFT_grid_order(int n, int step, const double *x, int *out, int *work, int bytes,
-                               void *queue_ptr) {
+extern "C" int GDFT_grid_order_bytes(int n, int step) {
+    if (n <= 0 || n > (1 << 23) || step < 2048 || step > 65536 || step % grid_order::W)
+        return 0;
+    return grid_scratch(n, step);
+}
+
+int subpanel_scratch(int n) {
+    return n > 16384 && n <= (1 << 22) && n % 256 == 0 ? grid_scratch(n, 256) : 0;
+}
+
+static int order_grid(int n, int step, const double *x, int *out, int *work, int bytes,
+                      void *queue_ptr, bool nested) {
     using namespace grid_order;
-    int required = GDFT_grid_order_bytes(n, step);
+    int required = nested ? subpanel_scratch(n) : GDFT_grid_order_bytes(n, step);
     if (!required || bytes < required || !x || !out || !work ||
         reinterpret_cast<uintptr_t>(work) % alignof(Plane))
         return 1;
@@ -229,23 +266,39 @@ extern "C" int GDFT_grid_order(int n, int step, const double *x, int *out, int *
         auto starts = totals + pages * H;
         auto ties = starts + blocks;
         auto next = ties + blocks;
-        int levels = 0;
-        for (int g = 1; g < pages; g *= 2)
+        int levels = nested ? 6 : 0;
+        for (int g = 1; !nested && g < pages; g *= 2)
             ++levels;
         int *a = levels % 2 ? next : out, *b = levels % 2 ? out : next;
         q->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { a[i[0]] = i[0]; });
-        for (int g = 1; g < pages; g *= 2) {
-            planes(*q, g, pages, step, n, x, a, plan);
-            counts(*q, g, pages, step, n, x, a, plan, key, hist, totals);
-            cut(*q, g, pages, step, n, plan, totals, hist, starts, ties);
-            distribute(*q, g, pages, step, n, plan, key, starts, ties, a, b);
+        auto partition = [&](int g, auto depth) {
+            planes(*q, g, pages, depth, n, x, a, plan);
+            counts(*q, g, pages, depth, n, x, a, plan, key, hist, totals);
+            cut(*q, g, pages, depth, n, plan, totals, hist, starts, ties);
+            distribute(*q, g, pages, depth, n, plan, key, starts, ties, a, b);
             std::swap(a, b);
+        };
+        if (nested) {
+            for (int d = 1; d < 64; d *= 2)
+                partition(pages / 64 * d + std::min(pages % 64, d), Subdivision{d});
+        } else {
+            for (int g = 1; g < pages; g *= 2)
+                partition(g, step);
         }
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "Sorting the quadrature grid failed: %s\n", e.what());
         return 3;
     }
+}
+
+extern "C" int GDFT_grid_order(int n, int step, const double *x, int *out, int *work, int bytes,
+                               void *queue_ptr) {
+    return order_grid(n, step, x, out, work, bytes, queue_ptr, false);
+}
+
+int order_subpanels(int n, const double *x, int *out, int *work, int bytes, void *queue_ptr) {
+    return order_grid(n, 256, x, out, work, bytes, queue_ptr, true);
 }
 
 // Temporary coordinates for the existing balanced split. Pull the low-density

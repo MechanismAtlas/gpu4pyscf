@@ -2654,3 +2654,7 @@ int GDFTscreen_index_legacy(int *non0shl_idx, double cutoff,
 }
 
 } // end extern "C"
+
+#if defined(USE_SYCL) && defined(GPU4PYSCF_PVC_RKS)
+#include "rks_subpanels.cuh"
+#endif

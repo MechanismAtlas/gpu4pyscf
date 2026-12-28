@@ -467,6 +467,9 @@ def _spatial_order(grid, mol):
     target = getattr(grid, '_centered_block', None)
     fallback = getattr(grid, '_spatial_block', None)
     idx = _centered_order(mol, grid.coords, target)
+    plan = getattr(grid, '_rks_subpanels', None)
+    if plan is not None:
+        plan.centered = idx is not None
     if target is not None and fallback is not None and target != fallback:
         # Keep the original width for a low-memory or legacy-library rebuild.
         grid._rks_block_size = target if idx is not None else fallback

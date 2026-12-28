@@ -12,32 +12,32 @@ as numerical benchmarks. They do not certify a direct dataset extension.
 
 ## Latest verified performance
 
-The [twenty-ninth checkpoint](#twenty-ninth-pvc-checkpoint) used the default
+The [thirtieth checkpoint](#thirtieth-pvc-checkpoint) used the default
 evaluator on all twelve tiles of one Aurora node. The
-[component table](#component-times-for-the-twenty-ninth-build) compares
+[component table](#component-times-for-the-thirtieth-build) compares
 its synchronized profiles with the original implementation.
 
-| 136-atom QM/MM | Certified `2f7156f7` | Fern904 | Speedup |
+| 136-atom QM/MM | Certified `2f7156f7` | Bud916 | Speedup |
 |---|---:|---:|---:|
-| One cold evaluation | 159.40 s | 22.64 s | 7.04× |
-| Wall time for twelve cold evaluations | 198.22 s | 32.125 s | 6.17× |
-| Mean evaluation in that run | 173.91 s | 24.953 s | 6.97× |
+| One cold evaluation | 159.40 s | 22.79 s | 6.99× |
+| Wall time for twelve cold evaluations | 198.22 s | 32.136 s | 6.17× |
+| Mean evaluation in that run | 173.91 s | 24.961 s | 6.97× |
 
-The cold wall time gives 1,344.75 frames per node-hour.
-The sustained test completed 48 frames in 95.223 s including
-startup, or 1,814.70 frames per node-hour. At fixed geometry,
-the 60 additional charge environments took 13.555 s on average
-and at most 18.598 s for SCF and both gradients.
+The cold wall time gives 1,344.29 frames per node-hour.
+The sustained test completed 48 frames in 93.787 s including
+startup, or 1,842.47 frames per node-hour. At fixed geometry,
+the 60 additional charge environments took 13.471 s on average
+and at most 18.312 s for SCF and both gradients.
 
-| QM atoms | Original frames per tile-hour | Fern904 frames per tile-hour | Fern904 frames per node-hour | Speedup |
+| QM atoms | Original frames per tile-hour | Bud916 frames per tile-hour | Bud916 frames per node-hour | Speedup |
 |---|---:|---:|---:|---:|
-| 21 | 900.6 | 6,602.10 | 79,225.21 | 7.33× |
-| 42 | 401.1 | 2,238.32 | 26,859.78 | 5.58× |
-| 63 | 167.2 | 685.17 | 8,222.05 | 4.10× |
+| 21 | 900.6 | 6,680.36 | 80,164.31 | 7.42× |
+| 42 | 401.1 | 2,276.85 | 27,322.14 | 5.68× |
+| 63 | 167.2 | 698.87 | 8,386.40 | 4.18× |
 
 The packed rates use the common wall interval after warmup. All 792
 evaluations passed verification, including 144 warmups. For estimates
-on diverse geometries, see the [2,366-frame training panel](#coulomb-table-on-the-mixed-training-workload).
+on diverse geometries, see the [2,366-frame training panel](#subpanels-on-the-mixed-training-workload).
 The [benchmark guide](README.md) explains how to measure a new workload.
 
 ## Starting point
@@ -5117,3 +5117,171 @@ The 74-file source manifest has SHA-256
 The archive has SHA-256
 `c1f3776483ec17564d49fb1b398bd46824c13110cf705c8d023c48fb61483c7a`.
 The suite log suffixes start with `ji648y`.
+
+## Thirtieth PVC checkpoint
+
+### Finer screening for occupied-orbital actions
+
+A group of 16,384 quadrature points needs every basis function that
+contributes anywhere in the group. A smaller region usually needs
+fewer. Bud916 subdivides a group into sets of 256 points for the
+occupied-orbital action and its gradient. It groups sets of similar
+width for batched multiplication. The plan belongs to one evaluation
+and reuses the existing orbital workspace. The initial construction
+of the full potential still uses the original groups.
+
+This keeps the physical grid, signed quadrature weights and shell
+screening threshold. The ordering of points within each group, the
+per-point support and the order of floating-point reductions can
+change. The solver checks that the union of the smaller shell sets
+matches the original set. A missing API, incompatible layout or
+insufficient workspace can send a call to the existing implementation.
+Errors after device submission propagate. The automatic path targets
+fresh compact restricted force calculations on centered level-three
+grids with 768–1,600 atomic orbitals and up to 160 occupied orbitals.
+
+### Subpanels on the mixed training workload
+
+Four launches on the same Aurora node evaluated the same 2,366
+structures each, with the original worker limits. Times run from
+input through worker exit. The assignment to particular tiles and
+processes can vary. Each output was matched to its own FP64 result.
+
+| Launch | Build | Wall, s | Frames per node-hour | SCF iterations |
+|---|---|---:|---:|---:|
+| 935 | Fern904 | 461.169 | 18,469.58 | 24,082 |
+| 936 | Bud916 | 453.652 | 18,775.61 | 24,089 |
+| 937 | Bud916 | 453.515 | 18,781.29 | 24,077 |
+| 938 | Fern904 | 460.894 | 18,480.62 | 24,084 |
+
+Throughput rose from 18,475.10 to 18,778.45 frames per node-hour,
+**1.64%** over both orders (+1.66% and +1.63%).
+Each build took 48,166 SCF iterations across its two runs. All 9,464
+results passed, with maximum errors of 0.009473 meV/atom and
+4.427236 meV/Å. Each run retained all 252 within-composition energy
+orderings against FP64. The largest absolute error in a pair energy
+difference was 0.029296 meV.
+These comparisons use the project's fixed-grid FP64 controls.
+The [published-label differences](COMPATIBILITY.md) still apply.
+
+Of the 1,146 structures in the nominal size and mode
+range, 842 were faster after averaging the two
+times for each build. The median saving across all 1,146 was
+115 ms. Eligibility comes from the input shapes and method.
+The four runs did not log individual kernel calls. Structures with
+one worker per tile saved a median 135 ms. Those with two saved
+95 ms, and those with four took 61 ms longer.
+Only 24 of the 60 four-worker structures ran faster.
+
+### Direct check of the installed grid path
+
+The 96-structure development panel ran in both orders on Bud916. One
+arm deliberately requested the original parent-grid fallback. Both
+arms measured molecular setup through the final device wait, with
+verification outside the timed interval. The faster path handled
+all 873 eligible visits in its 192 evaluations, including 290 gradient
+visits. All 384 evaluations passed against FP64. The largest errors
+were 0.001062 meV/atom and 2.23437 meV/Å. The 24 structures using the
+Coulomb table on the same tile also exercised the smaller groups.
+
+For each concurrent group we measured the interval from its first
+start to its last finish. Comparing summed intervals, throughput
+rose 1.00% at one worker per tile and 1.63% at two,
+including first use. The first group on each tile took longer with
+the new path. After those first groups the gains were 1.91%
+and 2.37%, with 38 of 40 and 19 of 20 shorter intervals
+respectively after balancing both orders.
+
+### Packed 42-atom comparison
+
+A second comparison targeted the four-worker setting where the
+mixed workload had shown a slowdown. All 960 evaluations passed
+including the first on each worker. During the 768 warmed evaluations
+throughput went from 27,215.9 to 27,393.4 frames per node-hour
+(+0.65%). The two run orders gave +0.98% and
++0.32%. Across the two comparisons, 24 of 24 tile
+intervals were shorter with Bud916. Including the first evaluation
+on every worker, the change in throughput from first start to last
+finish was +0.11%. The mixed workload above includes many
+different geometries and all worker startup and shutdown costs.
+
+### One interrupted launch
+
+A previous run on another node timed out after one worker went 120 s
+without a reply. The two workers sharing its tile both stopped
+returning results, while other tiles continued. The logs do not
+identify a failing operation. The original run saved 1,129 complete
+records. Running the remaining 1,237 inputs separately recovered all
+2,366 results in input order and all passed the FP64 checks. The
+interrupted run and recovery contribute no throughput measurements.
+
+In the recovery the two inputs we inferred to be outstanding ran
+on the same tile, starting 0.131 ms apart and overlapping for
+11.883 s. Both converged. A separate replay put the two input
+sequences together on each tile. Both
+builds completed all 192 requests each with identical cycle counts
+for corresponding inputs. The replays overlapped the last two
+calculations but did not reproduce the exact start times or the
+timeout. Its cause remains open. The four complete launches above
+are a fresh comparison.
+
+### Independent default suite
+
+All 69 core tests, 191 additional SYCL tests, ten parity cases and
+twelve cold worker checks passed. The enzyme took 22.79 s in isolation
+and 32.136 s wall time for twelve workers, averaging 24.961 s per
+worker. The sustained run completed 48 frames in 93.787 s. All
+72 fixed-geometry counterfactuals passed. The 60 incremental SCF and
+gradient times averaged 13.471 s and reached 18.312 s. The enzyme
+is outside the subpanel range.
+
+| Reference comparison | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1811 | — |
+| Iodomethane | 0.057115 | 0.7722 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2246 | — |
+| Zinc complex | 0.017076 | 0.3593 | — |
+| Iron quintet | 0.001793 | 0.0687 | — |
+| Enzyme, one cold evaluation | 0.007465 | 1.1882 | — |
+| Enzyme, twelve cold workers | 0.007841 | 1.2461 | — |
+| Enzyme, sustained | 0.007847 | 1.2377 | 0.1689 |
+| Enzyme, 24 displaced geometries | 0.011049 | 1.4328 | 0.4011 |
+| Native and changed charges | 0.008660 | 3.8596 | 0.4888 |
+| Small systems, 60 evaluations | 0.057115 | 0.8572 | — |
+
+### Component times for the thirtieth build
+
+Each cell compares mean exclusive seconds from the original build
+and Bud916, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 56 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.194 | 0.823 → 0.320 | 1.662 → 0.956 | 40.020 → 5.768 |
+| Coulomb builds and solves | 0.560 → 0.219 | 0.943 → 0.532 | 2.631 → 1.156 | 23.321 → 2.755 |
+| Density-fitting construction | 0.799 → 0.466 | 0.975 → 0.524 | 1.489 → 0.865 | 18.822 → 4.275 |
+| Integral setup | 1.131 → 0.099 | 1.157 → 0.120 | 1.252 → 0.139 | 8.013 → 0.509 |
+| Semilocal potential and grid setup | 2.532 → 0.318 | 2.391 → 1.258 | 5.038 → 1.518 | 17.793 → 3.966 |
+| VV10 potential and gradient | 0.216 → 0.079 | 0.579 → 0.325 | 0.919 → 0.634 | 5.157 → 2.004 |
+| Overlap and orbital solves | 0.718 → 0.161 | 1.166 → 0.272 | 1.930 → 0.469 | 14.915 → 0.968 |
+| SCF updates and initial density | 0.285 → 0.389 | 0.307 → 0.550 | 0.439 → 1.409 | 1.013 → 1.182 |
+| Core Hamiltonian and embedding | 0.177 → 0.044 | 0.172 → 0.049 | 0.236 → 0.070 | 1.759 → 0.246 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.003 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.055 | 0.147 → 0.014 | 0.513 → 0.041 | 8.429 → 0.590 |
+| Rys derivatives including embedding | 0.162 → 0.007 | 0.451 → 0.009 | 1.057 → 0.016 | 13.723 → 0.090 |
+| Other Coulomb and exchange forces | 0.473 → 0.186 | 0.630 → 0.289 | 0.985 → 0.448 | 9.859 → 2.231 |
+| Other gradient and evaluation | 0.385 → 0.426 | 0.465 → 0.018 | 0.390 → 0.435 | 0.590 → 0.525 |
+| Total | 8.619 → 2.646 | 10.752 → 4.283 | 19.454 → 8.158 | 167.818 → 25.111 |
+| Mean cycles | 10.500 → 8.000 | 8.000 → 9.000 | 12.500 → 13.000 | 14.500 → 10.000 |
+
+The 75-file source manifest has SHA-256
+`55ebe773910c82a82a144d503d3c2d330b4365278eaed91e42857da639e5b14a`.
+The archive has SHA-256
+`ef35aa5933ee6167effdd6bc7fe89b70a9899b79a5782342fac55d9811572bdf`.
+The suite log suffixes start with `ji649g`.

@@ -1337,6 +1337,100 @@ class DeviceKernels(unittest.TestCase):
             self._check_rks_panels(39, False, tail=259, atomic=True)
         self.assertEqual(len(accepted), 4)
 
+    def test_occupied_subpanels(self):
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid
+
+        # Only a subset of the sorted s through f shells contributes. The
+        # last parent has one or three children. Include negative and zero weights.
+        centers = [(9. * i, 1.3 * (i % 2), 0.) for i in range(48)]
+        basis = [[0, [1.38, .71], [.4, -.3]], [1, [.76, .43]],
+                 [2, [.86, .73]], [3, [1.012, 1.3], [.49, .2]]]
+        mol = gto.M(atom=[('He', z) for z in centers], basis={'He': basis}, unit='Bohr', verbose=0)
+        block = 16384
+        for occ, tail, layout in ((17, 256, 'F'), (81, 768, 'C')):
+            rng = np.random.default_rng(23097 + occ)
+            size = block + tail
+            xyz = np.array(centers)[rng.integers(0, 3, size)] + rng.normal(size=(size, 3))
+            xyz[-100:] = 0.
+            weights = .001 * rng.normal(size=size)
+            weights[-101:] = 0.
+            grid = gen_grid.Grids(mol)
+            grid._rks_block_size = grid._centered_block = block
+            grid.level = 3
+            grid.coords = cp.asarray(xyz, order=layout)
+            plan = grid._rks_subpanels = numint._Subpanels()
+            index = gen_grid._spatial_order(grid, mol)
+            self.assertTrue(plan.centered)
+            index = cp.asnumpy(index)
+            grid.coords = cp.asarray(xyz[index], order=layout)
+            grid.weights = cp.asarray(weights[index])
+            ni = numint.NumInt()
+            ni.build(mol, grid.coords)
+            opt = ni.gdftopt
+            n = opt._sorted_mol.nao
+            width = max(len(r[1]) for r in grid.get_non0ao_idx(opt))
+            coeff = cp.asarray(rng.normal(size=(n, occ)) * .05)
+            orbital = cp.empty(n * block)
+            action = cp.empty((4, (occ + 15) // 16 * 16, block))
+            dx = cp.empty((4, width, block))
+
+            def evaluate(c, derivative):
+                potential = cp.zeros_like(c)
+                density, energy = cp.empty(size), cp.empty(size)
+                force = (action, dx, cp.zeros((n, 3))) if derivative else None
+                self.assertTrue(numint._mgga_panels(
+                    opt, grid, block, c, potential, density, energy, cp.empty_like(c),
+                    orbital, cp.empty(5 * block), action, (None,) * 5, force))
+                values = [potential, density, energy] + ([force[2]] if derivative else [])
+                return [a.get() for a in values]
+
+            try:
+                token = None
+                for j in range(2):
+                    c = coeff if j == 0 else coeff * .94
+                    grid._rks_subpanels = None
+                    reference = evaluate(c, j == 1)
+                    grid._rks_subpanels = plan
+                    got = evaluate(c, j == 1)
+                    self.assertTrue(plan._token.value)
+                    if token is not None:
+                        self.assertEqual(token, plan._token.value)
+                    token = plan._token.value
+                    for result, expected in zip(got, reference):
+                        self.assertTrue(np.isfinite(result).all())
+                        np.testing.assert_allclose(result, expected, rtol=1e-8, atol=1e-9)
+
+                # Host allocation failures must retire the plan and use the
+                # ordinary route for this and subsequent calls on this grid.
+                with patch.object(plan, '_bind', side_effect=MemoryError):
+                    fallback = evaluate(c, True)
+                    self.assertFalse(plan._token.value)
+                    self.assertIsNone(plan._run)
+                for result, expected in zip(fallback, reference):
+                    np.testing.assert_allclose(result, expected, rtol=1e-8, atol=1e-9)
+            finally:
+                plan.close()
+                self.assertFalse(plan._token.value)
+
+    def test_subpanel_fallback(self):
+        from unittest.mock import patch
+        from gpu4pyscf.dft import gen_grid
+        for name in ('GDFT_rks_subpanels', 'GDFT_release_subpanels'):
+            with patch.object(numint.libgdft, name, None):
+                plan = numint._Subpanels()
+                plan.centered = True
+                self.assertFalse(plan.submit(None, None, None, None, None))
+                plan.close()
+        plan = numint._Subpanels()
+        grid = SimpleNamespace(_rks_subpanels=plan, _centered_block=16384, coords=None)
+        with patch.object(gen_grid, '_centered_order', return_value=None):
+            self.assertIsNone(gen_grid._spatial_order(grid, None))
+        self.assertFalse(plan.centered)
+        self.assertFalse(plan.submit(None, None, None, None, None))
+        plan.close()
+
     def _check_atomic_buffers(self, opt, grid, block, device, matrix, rho, energy):
         from unittest.mock import patch
         n, occ = device.shape
