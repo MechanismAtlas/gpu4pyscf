@@ -378,6 +378,19 @@ class ExchangeGradientMap:
         if rc:
             raise RuntimeError(f'Symmetric pair conversion failed ({rc})')
 
+    def _triangle_storage(self, occ):
+        """Return the second offset and live byte budget, or None if unsuitable."""
+        m, n = self.shape
+        if not (0 < n <= 7168 and n <= m <= 12288 and 200 <= occ <= 361):
+            return None
+        k = occ * (occ + 1) // 2
+        offset = (n*k + 63) // 64 * 64
+        if k > 65536 or offset + n*k > m*occ**2 or m*occ**2 >= 2**31:
+            return None
+        # One full result, packed Cartesian rows, and the auxiliary Gram.
+        # Leave 64 MiB for sparse row tables and a further 8 GiB free.
+        return offset, 8*m*(occ*occ + k + m) + (64 << 20) + (8 << 30)
+
     def symmetric(self, fit, order):
         """Apply U first, then C T. Return full pairs and the weighted triangle."""
         m, n = self.shape
@@ -387,9 +400,24 @@ class ExchangeGradientMap:
             return None
         occ = fit.shape[1]
         k = occ * (occ+1) // 2
-        pairs = cp.empty((n, k), dtype=np.float64)
+        layout = self._triangle_storage(occ)
+        full = None
+        if layout is None:
+            pairs = cp.empty((n, k), dtype=np.float64)
+            z = cp.empty_like(pairs)
+        else:
+            # Two disjoint triangles in the as yet unwritten result. The
+            # in-order queue finishes reading z into a separate packed
+            # array before _pairs expands that array back over both views.
+            offset, _ = layout
+            full = cp.empty((m, occ, occ), dtype=np.float64)
+            slab = full.reshape(-1)
+            pairs = slab[:n*k].reshape(n, k)
+            z = slab[offset:offset+n*k].reshape(n, k)
+            if (pairs.data.ptr != full.data.ptr or
+                    z.data.ptr != full.data.ptr + 8*offset):
+                raise RuntimeError('Invalid exchange triangle storage')
         self._pairs(fit, pairs, True)
-        z = cp.empty_like(pairs)
         # Column-major DGEMM sees (U @ pairs).T. In a strip starting
         # at i, the first i columns of every participating row are zero.
         mkl = cp.cuda.cublas._onemkl()
@@ -402,9 +430,8 @@ class ExchangeGradientMap:
         del pairs
         packed = self._expand(z, order)
         del z
-        # The full matrix and the weighted packed rows have the same
-        # lifetimes as in the ordinary Cartesian Gram calculation.
-        full = cp.empty((m, occ, occ), dtype=np.float64)
+        if full is None:
+            full = cp.empty((m, occ, occ), dtype=np.float64)
         self._pairs(full, packed, False)
         return full, packed
 

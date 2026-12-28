@@ -12,28 +12,28 @@ as numerical benchmarks. They do not certify a direct dataset extension.
 
 ## Latest verified performance
 
-The [thirty-first checkpoint](#thirty-first-pvc-checkpoint) used the default
+The [thirty-second checkpoint](#thirty-second-pvc-checkpoint) used the default
 evaluator on all twelve tiles of one Aurora node. The
-[component table](#component-times-for-the-thirty-first-build) compares
+[component table](#component-times-for-the-thirty-second-build) compares
 its synchronized profiles with the original implementation.
 
-| 136-atom QM/MM | Certified `2f7156f7` | Cedar945 | Speedup |
+| 136-atom QM/MM | Certified `2f7156f7` | Pine1002 | Speedup |
 |---|---:|---:|---:|
-| One cold evaluation | 159.40 s | 22.62 s | 7.05× |
-| Wall time for twelve cold evaluations | 198.22 s | 32.003 s | 6.19× |
-| Mean evaluation in that run | 173.91 s | 24.749 s | 7.03× |
+| One cold evaluation | 159.40 s | 22.55 s | 7.07× |
+| Wall time for twelve cold evaluations | 198.22 s | 32.091 s | 6.18× |
+| Mean evaluation in that run | 173.91 s | 24.801 s | 7.01× |
 
-The cold wall time gives 1,349.86 frames per node-hour.
-The sustained test completed 48 frames in 93.474 s including
-startup, or 1,848.64 frames per node-hour. At fixed geometry,
-the 60 additional charge environments took 13.475 s on average
-and at most 18.323 s for SCF and both gradients.
+The cold wall time gives 1,346.16 frames per node-hour.
+The sustained test completed 48 frames in 93.514 s including
+startup, or 1,847.86 frames per node-hour. At fixed geometry,
+the 60 additional charge environments took 12.503 s on average
+and at most 17.408 s for SCF and both gradients.
 
-| QM atoms | Original frames per tile-hour | Cedar945 frames per tile-hour | Cedar945 frames per node-hour | Speedup |
+| QM atoms | Original frames per tile-hour | Pine1002 frames per tile-hour | Pine1002 frames per node-hour | Speedup |
 |---|---:|---:|---:|---:|
-| 21 | 900.6 | 6,688.38 | 80,260.52 | 7.43× |
-| 42 | 401.1 | 2,275.73 | 27,308.76 | 5.67× |
-| 63 | 167.2 | 693.82 | 8,325.82 | 4.15× |
+| 21 | 900.6 | 6,695.53 | 80,346.34 | 7.43× |
+| 42 | 401.1 | 2,276.28 | 27,315.32 | 5.68× |
+| 63 | 167.2 | 686.63 | 8,239.61 | 4.11× |
 
 The packed rates use the common wall interval after warmup. All 792
 evaluations passed verification, including 144 warmups. For estimates
@@ -5387,3 +5387,163 @@ The 75-file source manifest has SHA-256
 The archive has SHA-256
 `c2a285fe4fbf2e34ec8648334eee601410a68b7b0be8073d5e24578e697c5990`.
 The suite log suffixes start with `ji651a`.
+
+## Thirty-second PVC checkpoint
+
+### Repeated charges at one geometry
+
+Pine1002 reuses the exchange factorization within a fixed-geometry
+batch. For eligible large restricted calculations, each new density
+still supplies its own occupied orbitals. Contracting the fitted
+integrals with those orbitals gives the exchange action needed for
+the occupied space. A symmetric update keeps the virtual block of
+a reference from this geometry. The first environment supplies the
+reference for subsequent fields. The call discards this state on exit.
+
+The split FP16 calculation accumulates sixteen pieces of the leading
+product in FP32, adds the two cross terms and reduces the partial sums
+in FP64. A missing native operation, unsupported layout or insufficient
+storage leaves the full exchange route available. A nonfinite action or
+completed matrix triggers a fresh full calculation. A rejected final
+exchange build in the first field disables fitted exchange for the
+remaining fields. Native execution errors propagate.
+
+Two changes free space during force evaluation. The gradient transform
+uses two disjoint triangular views inside its unwritten output. The
+Coulomb and exchange derivatives consume the occupied fit before VV10
+starts, while the four force terms are added in the original order.
+The first VV10 derivative and reference potential can then share the
+same fresh density and signed weights. On the enzyme this halves the
+orbital cache from 4.985 to 2.493 GB. The guard still budgets for the
+larger cache. Later fields keep computing their own derivatives.
+
+The orbital solver can also certify the virtual spectral bound with
+up to three successive Gram products. An inconclusive bound goes to
+the existing fallback. The grids, convergence tolerances and checks
+against FP64 are unchanged.
+
+### Matched six-field comparison
+
+Twelve workers per run evaluated native, half, vacuum, randomly
+perturbed, local and quadrupole fields in that order. Four launches
+used Cedar945, Pine1002, Pine1002 and Cedar945. Each rate uses the
+time from the first process start through the last exit, including
+imports, setup and all six solves. The per-worker column times the
+public call. Follow-up times count SCF and both gradients separately
+from setup. All 288 evaluations passed.
+
+| Run | Mean six-field call, s | First SCF and gradients, s | Mean follow-up, s | Full node wall, s |
+|---|---:|---:|---:|---:|
+| 1. Cedar945 | 102.434 | 33.948 | 13.483 | 105.030 |
+| 2. Pine1002 | 90.084 | 26.533 | 12.496 | 92.615 |
+| 3. Pine1002 | 90.107 | 26.510 | 12.504 | 92.578 |
+| 4. Cedar945 | 102.259 | 33.879 | 13.462 | 104.728 |
+
+The mean call fell from 102.347 to 90.095 s, with 24 of 24 matched calls faster.
+The node delivered 2,471.42 and 2,799.24 fields per hour, respectively, a
+13.26% increase (13.40% and 13.12% in the two orders). Mean follow-up
+time fell from 13.472 to 12.500 s. The first field used one fewer
+SCF cycle in all 24 comparisons. All 120 matched follow-ups ran faster
+with unchanged cycle counts. The largest Pine1002 errors were
+0.012538 meV/atom for energy, 3.3482 meV/Å for QM forces and
+0.4136 meV/Å for MM forces. This comparison measures the combined changes. Each call used one geometry throughout.
+Source and library hashes were read during the fourth launch. The
+first pair also measured an improvement without that background read.
+
+### Field order, failure recovery and displaced geometries
+
+A separate instrumented run checked 72 evaluations. All twelve first
+fields published a complete VV10 matrix. The remaining sixty used the
+gradient path. All 326 fitted exchange actions finished their 108
+blocks. In another 24 solves, the tests simulated a missing operation,
+allocation failure, incomplete block order, and invalid results early
+or late in the first or a later field. All passed. Reordering the fields
+on twelve tiles covered all 30 directions from one starting environment
+to another twice. All 72 uninstrumented solves passed, with maxima
+0.012404 meV/atom, 4.2717 meV/Å on QM forces and 0.5500 meV/Å
+on MM forces. The average follow-up in these varied orders took
+13.482 s. Two series evaluating the same perturbed field could
+still differ by 6.7025 meV/Å on a QM force component. For that
+component the half-charge and vacuum starts gave errors of opposite
+signs against FP64. Individual reference checks do not bound the
+difference between two histories to 5 meV/Å.
+
+A further check used twelve displaced geometries. For each, both field
+orders used the same two independent FP64 controls. Cedar945 passed 47
+of 48 solves. At displacement 11, vacuum followed by native charges
+gave a peak QM force error of 5.03345 meV/Å. Eleven of twelve additional
+repeats of that switch exceeded 5 meV/Å on the same Cartesian component.
+The reverse direction passed all twelve times.
+
+Pine1002 passed all 48 solves and all 48 evaluations in the repeats.
+Its worst repeat was 4.91153 meV/Å. This leaves a margin of just
+0.08847 meV/Å on this check. The public command also passed a separate
+24-evaluation run. The [benchmark guide](README.md#fixed-geometry)
+gives commands for both directions. A pass measures agreement with
+the specified PySCF reference. The
+[published-label discrepancy](COMPATIBILITY.md) remains open.
+
+### Independent default suite
+
+All 69 core tests, 198 additional SYCL tests, ten parity cases and
+twelve cold worker checks passed. The enzyme took 22.55 s on
+one tile and 32.091 s wall time on twelve tiles, averaging 24.801 s
+per worker. The sustained run completed 48 frames in 93.514 s.
+All 792 packed evaluations passed. The 60 additional fields in
+the independent suite took 12.503 s on average and at most 17.408 s
+for SCF and both gradients. Rates outside the matched six-field
+comparison are separate measurements on the default suite. The
+63-atom rate was about 1% lower than in the previous checkpoint.
+The sustained 136-atom rate changed by less than 0.05%.
+
+| Reference comparison | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1899 | — |
+| Iodomethane | 0.057115 | 0.7652 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2588 | — |
+| Zinc complex | 0.017076 | 0.3644 | — |
+| Iron quintet | 0.001793 | 0.0683 | — |
+| Enzyme, one cold evaluation | 0.007515 | 1.1572 | — |
+| Enzyme, twelve cold workers | 0.007954 | 1.2250 | — |
+| Enzyme, sustained | 0.007808 | 1.2435 | 0.1684 |
+| Enzyme, 24 displaced geometries | 0.011376 | 1.4879 | 0.4042 |
+| Native and changed charges | 0.012455 | 3.2730 | 0.4110 |
+| Small systems, 60 evaluations | 0.057115 | 0.8369 | — |
+
+### Component times for the thirty-second build
+
+Each cell compares mean exclusive seconds from the original build
+and Pine1002, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 56 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.190 | 0.823 → 0.316 | 1.662 → 0.991 | 40.020 → 5.836 |
+| Coulomb builds and solves | 0.560 → 0.218 | 0.943 → 0.532 | 2.631 → 1.201 | 23.321 → 2.746 |
+| Density-fitting construction | 0.799 → 0.466 | 0.975 → 0.522 | 1.489 → 0.856 | 18.822 → 4.218 |
+| Integral setup | 1.131 → 0.101 | 1.157 → 0.121 | 1.252 → 0.139 | 8.013 → 0.509 |
+| Semilocal potential and grid setup | 2.532 → 0.318 | 2.391 → 1.213 | 5.038 → 1.637 | 17.793 → 3.973 |
+| VV10 potential and gradient | 0.216 → 0.079 | 0.579 → 0.272 | 0.919 → 0.625 | 5.157 → 2.008 |
+| Overlap and orbital solves | 0.718 → 0.166 | 1.166 → 0.275 | 1.930 → 0.476 | 14.915 → 0.962 |
+| SCF updates and initial density | 0.285 → 0.385 | 0.307 → 0.546 | 0.439 → 1.425 | 1.013 → 1.263 |
+| Core Hamiltonian and embedding | 0.177 → 0.045 | 0.172 → 0.049 | 0.236 → 0.072 | 1.759 → 0.247 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.159 | 0.913 → 0.002 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.055 | 0.147 → 0.029 | 0.513 → 0.039 | 8.429 → 0.605 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.009 | 1.057 → 0.016 | 13.723 → 0.088 |
+| Other Coulomb and exchange forces | 0.473 → 0.191 | 0.630 → 0.292 | 0.985 → 0.448 | 9.859 → 2.230 |
+| Other gradient and evaluation | 0.385 → 0.421 | 0.465 → 0.019 | 0.390 → 0.437 | 0.590 → 0.543 |
+| Total | 8.619 → 2.643 | 10.752 → 4.354 | 19.454 → 8.364 | 167.818 → 25.230 |
+| Mean cycles | 10.500 → 8.000 | 8.000 → 9.000 | 12.500 → 13.500 | 14.500 → 10.000 |
+
+The 76-file source manifest has SHA-256
+`be74b67b90b2351bd47f63a24bf20d276116efdc46661696c91c3caf9f09c038`.
+The archive has SHA-256
+`9640e03af921b97f8077aa1a380a67a0ef1db076bbb65caf26ecad2657ee66a1`.
+The default suite used the `ji655a` log prefix. The matched field
+runs used `ji655l`. The field order check used `ji655m`.

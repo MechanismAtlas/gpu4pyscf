@@ -575,15 +575,26 @@ def evaluate_omol25(
                         subpanels = None
         _prepare(grids_fine.build)
 
-    fit_response = False
+    fit_response = series = False
     if use_coarse:
         grids_coarse = gen_grid.Grids(mol)
+        # A retained first field builds the same exchange metric once.
+        # The field changes between solves, the orbital and fitting bases
+        # do not. Later calls use the existing factor and transform.
+        series = (retain and not warm and spatial and compute_forces and fused_polish
+                  and switch_cycle == 7 and coarse_grid_level == 0 and fine_grid_level == 3
+                  and nlc_grid_level == 1 and conv_tol is None and conv_tol_grad is None
+                  and 200 <= mol.nelectron // 2 <= 352 and mol.nelectron % 64 == 0)
         if (large and automatic_cutoff and cderi_dtype == 'auto' and not heavy
-                and 3072 <= mol.nao <= 4096 and _workspace is None and not grid_response
+                and 3072 <= mol.nao <= 4096 and not grid_response
+                and (_workspace is None or series)
                 and isinstance(auxbasis, str) and auxbasis == 'def2-universal-jkfit'
                 and coarse_j_auxbasis is None and level_shift is None
                 and mf.range_separated_mode == 'mix_inside_kernel'):
             mf.with_df._local_exchange_metric = True
+            if series:
+                from gpu4pyscf.df._sparse_exchange import FittedExchange
+                _workspace.fitted_exchange = FittedExchange.available()
             fit_response = (sycl and has_mm and compute_forces and switch_cycle == 7
                             and conv_tol is None and conv_tol_grad is None
                             and mf.verbose < logger.INFO)
@@ -984,6 +995,27 @@ def evaluate_omol25(
                     st.pop('exchange', None)
                 for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                     obj._exchange_prediction = st.get('exchange')
+        # Reuse a virtual block only within a fixed geometry. The first
+        # field supplies its last complete coarse K. Later fields start
+        # from the reference stored by FixedGeometry.set_response.
+        if getattr(_workspace, 'fitted_exchange', False):
+            from gpu4pyscf.dft._omol25_scf import OccupiedPotential
+            request = None
+            if warm and hasattr(_workspace, 'k'):
+                request = OccupiedPotential(_workspace.s)
+                request.reference = _workspace.k
+                request.enabled = True
+            elif not warm and st['cyc'] == 5 and not st['fine']:
+                request = st['field_k'] = OccupiedPotential(_workspace.s)
+            elif not warm and st['fine_steps'] >= (3 if short_transition else 4):
+                request = st.get('field_k')
+                if request is not None:
+                    request.enabled = True
+            if request is not None:
+                request.used = False
+            for obj in mf.with_df._rsh_df.values():
+                if getattr(obj, '_rotated_metric', False):
+                    obj._field_exchange = request
         # Keep the last full K as a reference. Later FP64 contractions
         # need only its action on the current occupied subspace.
         if ((transfer or (precise and mol.nao >= 768 and st['cyc'] >= 9))
@@ -1390,7 +1422,13 @@ def evaluate_omol25(
             vars(obj).pop('_centered_gram', None)
             vars(obj).pop('_response_j', None)
             vars(obj).pop('_exchange_prediction', None)
+            vars(obj).pop('_field_exchange', None)
             vars(obj).pop('_occupied_k', None)
+        field_k = st.pop('field_k', None)
+        if getattr(_workspace, 'fitted_exchange', False) and not warm:
+            # A declined first field must not opt in on a later field.
+            _workspace.fitted_exchange = getattr(field_k, 'used', False)
+        field_k = None
         st.pop('occupied_k', None)
         st.pop('shell_input', None)
         st.pop('exchange', None)
@@ -1586,6 +1624,9 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
     the first converged density, integration grids, overlap factorization
     and density-fitting tensors. Large systems can also use the linearized
     exchange and grid changes to predict the first few potential builds.
+    Eligible series also contract exchange on the current occupied
+    orbitals and complete the virtual block from a full reference.
+    Later fields use the reference stored for this geometry only.
     On a single tile, eligible fixed grids use the same spatial grouping
     as an independent evaluation. This keeps every point and signed weight.
     Two full builds are required after prediction before convergence.

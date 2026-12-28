@@ -2922,6 +2922,20 @@ class _NLCCompact:
     __slots__ = ('values', 'pair_budget')
 
     @staticmethod
+    def can_retain(grids, n, o, length, step, free):
+        # Fixed-geometry reference only. Require enough space for the old
+        # four planes and reserve additional room for the full AO matrix,
+        # its temporary permutations and the grid fields.
+        if not (2048 <= n and n*n < 2**31 and 108 < o <= n
+                and step == 4096 and step < length < 2**31
+                and getattr(grids, '_centered_block', None) == step
+                and getattr(grids, 'level', None) == 1):
+            return False
+        amount = 32 * o * length
+        extra = max(1_500_000_000, 24*n*n + 192*length)
+        return amount < 5_000_000_000 and free > 20_000_000_000 + amount + extra
+
+    @staticmethod
     def budget(n, o, m, length, step, free):
         # All current multi-worker RKS packs have <= 108 occupied orbitals.
         # The ordinary four-plane path gets first choice outside this helper.
@@ -2996,7 +3010,8 @@ def _nlc_projection(ni, mol, grids, coeff, occ, max_memory, keep=False, *, compa
         amount = 32 * o * length
         free = get_avail_mem(exclude_memory_pool=True)
         eligible = (compact and hasattr(libgdft, 'GDFTnlc_panel') and not mol.cart
-                    and not getattr(ni, '_return_nlc_matrix', False)
+                    and (not getattr(ni, '_return_nlc_matrix', False) or
+                         _NLCCompact.can_retain(grids, n, o, length, step, free))
                     and mol._bas[:, 1].max(initial=0) <= 3
                     and len(blocks) == (length + step - 1) // step
                     and all(not b[0] for b in blocks))
@@ -3079,6 +3094,30 @@ def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma
     evaluate this density. Reuse only samples retained by _nlc_projection
     during this same gradient. Return None for the ordinary integration.
     """
+    if ready is None or not getattr(ni, '_return_nlc_matrix', False):
+        return _nlc_panel_pass(ni, grids, vv, ready, saved, compact=compact, vsigma=vsigma)
+    if not isinstance(compact, _NLCCompact) or saved is not None:
+        return None
+
+    # Use the same density and signed weights for both passes. Release
+    # the gradient scratch before forming V and publish only a complete
+    # matrix. On decline the ordinary gradient builds both from scratch.
+    ni._native_nlc_matrix = None
+    try:
+        grad = _nlc_panel_pass(ni, grids, vv, ready, compact=compact, vsigma=vsigma)
+        if grad is None:
+            return None
+        matrix = _nlc_panel_pass(ni, grids, vv)
+        if matrix is None:
+            return None
+        transpose_sum(matrix)
+        ni._native_nlc_matrix = ni.gdftopt.unsort_orbitals(matrix, axis=[0, 1])
+        return grad
+    except cupy.cuda.memory.OutOfMemoryError:
+        return None
+
+
+def _nlc_panel_pass(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma=None):
     if (num_devices != 1 or not getattr(ni, '_device_wb97mv', False)
             or not getattr(cupy, '__gpu4pyscf_cupy_facade__', False)):
         return None
@@ -3119,8 +3158,7 @@ def _nlc_assembly(ni, grids, vv, ready=None, saved=None, *, compact=None, vsigma
 
     if grad:
         if (ready.ndim != 2 or ready.shape[0] != nao or ready.dtype != np.float64
-                or not ready.flags.c_contiguous or not 0 < 4 * ready.shape[1] * step < 2**31
-                or getattr(ni, '_return_nlc_matrix', False)):
+                or not ready.flags.c_contiguous or not 0 < 4 * ready.shape[1] * step < 2**31):
             return None
         nocc = ready.shape[1]
         if compact is not None and (vsigma is None or vsigma.shape != (length,)

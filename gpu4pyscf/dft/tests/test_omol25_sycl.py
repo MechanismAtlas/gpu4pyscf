@@ -799,6 +799,127 @@ class DeviceKernels(unittest.TestCase):
         a[0, 1] = a[1, 0] = np.nan
         self.assertFalse(_positive_shift(cp.asarray(a), .01))
 
+    def test_virtual_block_powers(self):
+        """Several independent pairs can defeat the first norm bound."""
+        from gpu4pyscf.dft._omol25_scf import _positive_shift
+        from gpu4pyscf.lib.onemkl_lapack import libonemkl
+
+        if not hasattr(libonemkl, 'onemkl_positive_shift'):
+            self.skipTest('Requires the native virtual block test')
+        n, shift = 256, -.15
+        d = np.geomspace(1.e-3, 1.e2, n)
+        i = np.arange(0, n, 2)
+        for b, passes in ((.33, 2), (.6, 3)):
+            # C is a sum of 2 by 2 blocks with eigenvalues +b and -b.
+            a = np.diag(d + shift)
+            a[i, i+1] = a[i+1, i] = b * np.sqrt(d[i] * d[i+1])
+            self.assertGreater(n * b ** (2**passes), .98)
+            self.assertLess(n * b ** (2**(passes+1)), .98)
+            np.linalg.cholesky(a - shift * np.eye(n))
+            x = cp.asarray(a)
+            self.assertTrue(_positive_shift(x, shift))
+            np.testing.assert_array_equal(x.get(), a)
+        # A single negative direction among positive ones must still fail.
+        a[i, i+1] = a[i+1, i] = .15 * np.sqrt(d[i] * d[i+1])
+        a[0, 1] = a[1, 0] = 1.001 * np.sqrt(d[0] * d[1])
+        with self.assertRaises(np.linalg.LinAlgError):
+            np.linalg.cholesky(a - shift * np.eye(n))
+        self.assertFalse(_positive_shift(cp.asarray(a), shift))
+        a[0, 1] = a[1, 0] = 0.
+        a[0, 0] = shift
+        self.assertFalse(_positive_shift(cp.asarray(a), shift))
+
+    def test_fitted_exchange_fallback(self):
+        """A missing optional ABI or invalid panel order must not allocate a fit."""
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        from gpu4pyscf.df import _sparse_exchange as sparse
+        plan = sparse.FittedExchange.plan
+        n, occ = 3072, 224
+        x = NS(ndim=2, shape=(n, occ), size=n*occ, dtype=np.float64)
+        a = NS(shape=(n, n), dtype=np.float64)
+        ref = NS(reference=a, overlap=a)
+        lib = NS()
+        calls = []
+
+        def allocate(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise MemoryError()
+
+        # Only replace this module's private view of the backend.
+        backend = NS(empty=allocate, cuda=NS(cublas=NS(_onemkl=lambda: lib),
+                                            memory=NS(OutOfMemoryError=MemoryError)))
+        with patch.object(sparse, 'cp', backend), patch.object(sparse, '_supported', return_value=True):
+            self.assertIsNone(plan(ref, x, 65, occ, [0, 64]))
+            lib.onemkl_fitted_exchange = object()
+            for order in ([], [0], [64, 0], [0, 0], [0, 1], [0, 64, 128]):
+                self.assertIsNone(plan(ref, x, 65, occ, order))
+            self.assertIsNone(plan(ref, x, 65, occ+1, [0, 64]))
+            self.assertEqual(calls, [])
+            self.assertIsNone(plan(ref, x, 65, occ, [0, 64]))
+            self.assertEqual(len(calls), 1)
+
+        fitted = sparse.FittedExchange()
+        fitted.index, fitted.offsets, fitted.n = 1, (0,), 2
+        fitted.x = None
+        fitted.terms = cp.zeros((2, 8, 2, 1), dtype=np.float32)
+        fitted.invalid = cp.zeros(1, dtype=np.uint32)
+        fitted.reference = NS(half_matrix=lambda x, z: cp.asarray(np.full((2, 2), np.nan)))
+        self.assertIsNone(fitted.symmetric())
+
+
+    def test_fitted_exchange(self):
+        """Check occupied actions, signed residuals, the last block and ABI bounds."""
+        from gpu4pyscf.df._sparse_exchange import _supported
+        if not _supported():
+            self.skipTest('PVC only')
+        from ctypes import c_float, c_size_t, c_void_p
+        run = cp.cuda.cublas._onemkl().onemkl_fitted_exchange
+        rng = np.random.default_rng(38715)
+        for n, occ, valid in ((17, 32, 1), (48, 64, 63), (11, 32, 64)):
+            k = 64*occ
+            a = rng.normal(size=(n, k)).astype(np.float32)
+            b = rng.normal(size=(valid, occ, occ)).astype(np.float32)
+            b[0, 0, 0] = 0.
+            rh = a.astype(np.float16)
+            rl = ((a - rh.astype(np.float32))*1024).astype(np.float16)
+            y = np.zeros((occ, 64, occ), dtype=np.float32)
+            y[:, :valid] = b.transpose(1, 0, 2)
+            y = y.reshape(k, occ)*2048
+            yh = y.astype(np.float16)
+            yl = ((y - yh.astype(np.float32))*1024).astype(np.float16)
+            packed = cp.empty((2, k, occ), dtype=np.uint16)
+            high = cp.zeros((n, occ), dtype=np.float32)
+            cross = cp.zeros_like(high)
+            flag = cp.zeros(1, dtype=np.uint32)
+            fit = cp.asarray(b)
+            arrays = [cp.asarray(rh.view(np.uint16)), cp.asarray(rl.view(np.uint16)),
+                      fit, packed, high, cross, flag]
+            args = [c_void_p(v.data.ptr) for v in arrays]
+            params = [n, occ, valid, c_float(1./2048.)]
+            lengths = [arrays[i].size for i in (0, 2, 3, 4)]
+            for i in range(len(lengths)):
+                short = lengths.copy()
+                short[i] -= 1
+                self.assertEqual(run(*args, *params, *map(c_size_t, short)), 1)
+            sizes = list(map(c_size_t, lengths))
+            self.assertEqual(run(args[1], *args[1:], *params, *sizes), 1)
+            self.assertEqual(run(*args, *params, *sizes), 0)
+            self.assertEqual(flag.get()[0], 0)
+            actual = packed.get()
+            np.testing.assert_array_equal(actual[0], yh.view(np.uint16))
+            np.testing.assert_array_equal(actual[1], yl.view(np.uint16))
+            v = high.get().astype(np.float64) + cross.get()
+            ref = rh.astype(np.float64) @ (yh.astype(np.float64) + yl.astype(np.float64)/1024)
+            ref += (rl.astype(np.float64)/1024) @ yh.astype(np.float64)
+            np.testing.assert_allclose(v, ref/2048, atol=2.e-4, rtol=1.e-5)
+            # A finite FP32 operand may still overflow the scaled half.
+            b[0, 0, 0] = -32.
+            bad = cp.asarray(b)
+            args[2] = c_void_p(bad.data.ptr)
+            self.assertEqual(run(*args, *params, *sizes), 0)
+            self.assertEqual(flag.get()[0], 1)
+
     def test_occupied_ritz(self):
         from gpu4pyscf.dft._omol25_scf import _host_ritz
         from gpu4pyscf.lib.onemkl_lapack import libonemkl
@@ -1862,6 +1983,138 @@ class DeviceKernels(unittest.TestCase):
                                                     vsigma=cp.asarray(sigma[:-1])))
             self.assertIsNone(numint._nlc_assembly(ni, grid, vv, coeff, saved, compact=cache,
                                                     vsigma=cp.asarray(sigma)))
+
+            # For the first fixed-geometry field the caller also needs
+            # the unsorted symmetric potential at this very same density.
+            matrix = numint._nlc_assembly(ni, grid, vv)
+            numint.transpose_sum(matrix)
+            matrix = ni.gdftopt.unsort_orbitals(matrix, axis=[0, 1])
+            ni._return_nlc_matrix = True
+            with patch.object(numint._NLCCompact, 'can_retain', return_value=True), \
+                    patch.object(numint, 'get_avail_mem', return_value=40.e9):
+                density, c0, two = numint._nlc_projection(*args, keep=True, compact=True)
+            self.assertIsInstance(two, numint._NLCCompact)
+            np.testing.assert_allclose(density.get(), ref.get(), rtol=1.e-12, atol=1.e-12)
+            got = numint._nlc_assembly(ni, grid, vv, c0, compact=two, vsigma=cp.asarray(sigma))
+            np.testing.assert_allclose(got.get(), expected.get(), rtol=2.e-11, atol=1.e-13)
+            np.testing.assert_allclose(ni._native_nlc_matrix.get(), matrix.get(), rtol=2.e-11, atol=1.e-13)
+            ni._native_nlc_matrix = None
+            ni._return_nlc_matrix = False
+
+    def test_retained_fit_order(self):
+        from unittest.mock import patch
+        from gpu4pyscf.df.grad import rks
+
+        mol = SimpleNamespace(nao=3200, spin=0, omega=0.)
+        dm = SimpleNamespace(shape=(3200, 3200), dtype=np.float64)
+        grid = SimpleNamespace(level=1, _centered_block=4096)
+        xc = SimpleNamespace(_device_wb97mv=True, _return_nlc_matrix=True,
+                             rsh_and_hybrid_coeff=lambda *a, **k: (.3, 1., .15),
+                             libxc=SimpleNamespace(is_hybrid_xc=lambda code: True))
+        key = 'omega_-0.300000_lr_factor_1.000000_sr_factor_0.150000'
+        fit = SimpleNamespace(_rotated_metric=True, _retain_cderi=True, _cderi=object(),
+                              _aux_coef_device=object(), _occupied_fit=object(),
+                              _sparse_exchange=object())
+        df = SimpleNamespace(mol=mol, _fixed_geometry=True, _rsh_df={key: fit})
+        mf = SimpleNamespace(xc='wb97m-v', _numint=xc, with_df=df, nlcgrids=grid,
+                             grids=SimpleNamespace(coords=object()), do_nlc=lambda: True,
+                             range_separated_mode='mix_inside_kernel')
+        g = SimpleNamespace(base=mf, grid_response=False, auxbasis_response=True,
+                            grids=None, nlcgrids=None)
+        calls = []
+
+        def jk(obj, state, *, j_factor, k_factor, hermi, verbose, **kwargs):
+            self.assertIs(obj, g)
+            self.assertIs(state, dm)
+            self.assertEqual((hermi, j_factor), (1, 1 - k_factor))
+            if j_factor:
+                self.assertEqual(kwargs, {})
+                calls.append('J')
+                return np.array([[1., 2.**58, 42.]])
+            self.assertEqual(kwargs, dict(omega=.3, lr_factor=1., sr_factor=.15))
+            calls.append('K')
+            fit._occupied_fit = fit._sparse_exchange = None
+            return np.array([[2., -2.**58, 0.]])
+
+        def nlc(obj, molecule, state):
+            self.assertIs(state, dm)
+            self.assertIs(molecule, mol)
+            self.assertIs(obj, g)
+            calls.append('N')
+            return np.array([[-2.**57, 1., 4.]]), None
+
+        def check():
+            return rks._exchange_before_nlc(g, mol, dm, .3, 1., .15)
+
+        g.jk_energy_per_atom = jk.__get__(g)
+        log = SimpleNamespace(init_timer=lambda: (), timer=lambda *a: ())
+        semilocal = lambda *a, **k: (None, np.array([[2.**57, 1., -8.]]))
+        with patch.object(rks.df_rhf_grad.Gradients, 'jk_energy_per_atom', jk), \
+                patch.object(rks.rks_grad, 'num_devices', 1), \
+                patch.object(rks.logger, 'new_logger', return_value=log), \
+                patch.object(rks.rks_grad, 'get_exc', semilocal), \
+                patch.object(rks.rks_grad, '_get_denlc', nlc):
+            self.assertTrue(check())
+            for obj, name, value in (
+                    (g, 'grid_response', True), (g, 'auxbasis_response', False),
+                    (g, 'nlcgrids', object()), (grid, 'level', 2), (grid, '_centered_block', 8192),
+                    (g, 'jk_energy_per_atom', lambda: None), (df, '_fixed_geometry', False),
+                    (mf, 'range_separated_mode', 'mix_outside_kernel'), (mol, 'nao', 2000),
+                    (rks.rks_grad, 'num_devices', 2), (xc, '_device_wb97mv', False),
+                    (df, '_rsh_df', {}), (dm, 'dtype', np.float32), (dm, 'shape', (2, 3200, 3200)),
+                    (fit, '_occupied_fit', None), (fit, '_aux_coef_device', None),
+                    (fit, '_sparse_exchange', None), (fit, '_rotated_metric', False),
+                    (fit, '_cderi', None), (fit, '_retain_cderi', None)):
+                with self.subTest(name=name), patch.object(obj, name, value):
+                    self.assertFalse(check())
+            with patch.object(dm, 'symmetrize', 1, create=True):
+                self.assertFalse(check())
+            # These cancel only in the original XC + NLC + J + K order.
+            for first, retain, order in ((True, True, 'JKN'), (False, True, 'JKN'),
+                                         (False, False, 'JKN'), (None, True, 'NJK')):
+                fit._occupied_fit = fit._sparse_exchange = object()
+                fit._retain_cderi = retain
+                xc._return_nlc_matrix = first
+                calls.clear()
+                out = rks.energy_ee(g, mol, dm)
+                self.assertEqual(''.join(calls), order)
+                np.testing.assert_array_equal(out, [[3., 0., 34.]])
+
+    def test_nlc_retained_limits(self):
+        from types import SimpleNamespace
+        grid = SimpleNamespace(_centered_block=4096, level=1)
+        allow = numint._NLCCompact.can_retain
+        n, o, size = 3384, 288, 540928
+        need = 21_500_000_000 + 32 * o * size
+        self.assertTrue(allow(grid, n, o, size, 4096, need+1))
+        self.assertFalse(allow(grid, n, o, size, 4096, need))
+        self.assertFalse(allow(grid, n, o, size, 16384, 60.e9))
+        self.assertFalse(allow(grid, n, o, size+4096, 4096, 60.e9))
+        self.assertFalse(allow(grid, n, 108, size, 4096, 60.e9))
+        self.assertFalse(allow(grid, 1600, o, size, 4096, 60.e9))
+        self.assertFalse(allow(grid, 10000, o, size, 4096, need+1))
+        grid.level = 3
+        self.assertFalse(allow(grid, n, o, size, 4096, 60.e9))
+        grid.level = 1
+        grid._centered_block = None
+        self.assertFalse(allow(grid, n, o, size, 4096, 60.e9))
+
+    def test_nlc_retained_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        ni = SimpleNamespace(_return_nlc_matrix=True)
+        cache = object.__new__(numint._NLCCompact)
+        args = (ni, object(), object(), object())
+        for failure in ([None], [object(), None], [MemoryError()], [object(), MemoryError()]):
+            ni._native_nlc_matrix = object()
+            with patch.object(numint, '_nlc_panel_pass', side_effect=failure) as run:
+                self.assertIsNone(numint._nlc_assembly(*args, compact=cache))
+                self.assertEqual(run.call_count, len(failure))
+            self.assertIsNone(ni._native_nlc_matrix)
+        with patch.object(numint, '_nlc_panel_pass', side_effect=[object(), RuntimeError('kernel')]):
+            with self.assertRaisesRegex(RuntimeError, 'kernel'):
+                numint._nlc_assembly(*args, compact=cache)
+        self.assertIsNone(ni._native_nlc_matrix)
 
     def test_vv10_fixed_fields(self):
         """Stable filter boundaries, signed sources, strided inputs and pointwise responses."""
@@ -2986,6 +3239,40 @@ class DeviceKernels(unittest.TestCase):
             expected[order] += data[order]
             np.testing.assert_array_equal(full.get(), expected)
 
+    def test_retained_exchange_storage(self):
+        from types import SimpleNamespace
+        from gpu4pyscf.df import _exchange_metric as em
+        from gpu4pyscf.df.grad.rhf import _retained_exchange_room
+        from gpu4pyscf.df._sparse_exchange import _supported
+        if not _supported():
+            self.skipTest('PVC only')
+        # Test disjoint views and both sides of the admission threshold
+        # without allocating the corresponding multi-gigabyte arrays.
+        n, m, o = 6883, 8135, 288
+        model = em.ExchangeGradientMap(None, SimpleNamespace(shape=(m, n)))
+        k = o*(o+1)//2
+        offset, need = model._triangle_storage(o)
+        self.assertEqual(offset % 64, 0)
+        self.assertGreaterEqual(offset, n*k)
+        self.assertLessEqual(offset+n*k, m*o*o)
+        self.assertEqual(need, 8*m*(o*o+k+m)+(64 << 20)+(8 << 30))
+        df = SimpleNamespace(_retain_cderi=True, _aux_coef_device=model)
+        fit = SimpleNamespace(shape=(n, o, o), flags=SimpleNamespace(c_contiguous=True))
+        check = lambda: _retained_exchange_room(df, fit, m, o, need+1)
+        self.assertTrue(check())
+        self.assertFalse(_retained_exchange_room(df, fit, m, o, need))
+        self.assertIsNone(model._triangle_storage(199))
+        self.assertIsNone(model._triangle_storage(362))
+        df._retain_cderi = False
+        self.assertFalse(check())
+        df._retain_cderi = True
+        fit.flags.c_contiguous = False
+        self.assertFalse(check())
+        fit.flags.c_contiguous = True
+        model.shape = (n, n)
+        self.assertIsNone(model._triangle_storage(o))
+        self.assertFalse(check())
+
     def test_exchange_gradient_map(self):
         """Check full pairs, weighted Gram, row ordering and the general fallback."""
         from types import SimpleNamespace
@@ -2998,7 +3285,7 @@ class DeviceKernels(unittest.TestCase):
             self.skipTest('PVC only')
         lib = em._library()
         rng = np.random.default_rng(6731)
-        for n, occ in ((17, 1), (33, 16), (49, 19), (521, 17)):
+        for n, occ in ((17, 1), (33, 16), (49, 19), (521, 17), (19, 224)):
             m = n + n//2 + 7
             rows = np.arange(m)
             cart = sparse.csr_matrix((rng.normal(size=m), (rows, rows % n)), shape=(m, n))

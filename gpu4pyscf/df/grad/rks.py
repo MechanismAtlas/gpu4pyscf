@@ -21,6 +21,44 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.grad import rks as rks_grad
 from gpu4pyscf.df.grad import rhf as df_rhf_grad
 
+
+def _exchange_before_nlc(ks_grad, mol, dm, omega, alpha, hyb):
+    """Finish the captured exchange fit before allocating the VV10 panels."""
+    mf = ks_grad.base
+    ni = mf._numint
+    # evaluate_omol25 sets both flags only for a fixed-geometry series.
+    # On the last environment both are False, but the fit is still live.
+    if (type(getattr(ni, '_return_nlc_matrix', None)) is not bool
+            or not getattr(ni, '_device_wb97mv', False)
+            or not getattr(cupy, '__gpu4pyscf_cupy_facade__', False)
+            or rks_grad.num_devices != 1 or ks_grad.grid_response
+            or not ks_grad.auxbasis_response or getattr(mf, 'only_dfj', False)
+            or getattr(mf, 'range_separated_mode', None) != 'mix_inside_kernel'
+            or not (omega and alpha and hyb and ni.libxc.is_hybrid_xc(mf.xc))):
+        return False
+    grid = getattr(mf, 'nlcgrids', None)
+    if ((ks_grad.nlcgrids is not None and ks_grad.nlcgrids is not grid)
+            or getattr(grid, 'level', None) != 1 or getattr(grid, '_centered_block', None) != 4096
+            or not 3072 <= mol.nao <= 4096 or dm.shape != (mol.nao, mol.nao)
+            or dm.dtype != np.float64 or hasattr(dm, 'symmetrize')):
+        return False
+    df = getattr(mf, 'with_df', None)
+    if (not getattr(df, '_fixed_geometry', False)
+            or getattr(ks_grad.jk_energy_per_atom, '__func__', None)
+            is not df_rhf_grad.Gradients.jk_energy_per_atom):
+        return False
+    # Match exactly the range-separated cache used by jk_energy_per_atom.
+    om, lr, sr = df_rhf_grad._check_rsh_factors(df.mol, omega, alpha, hyb)
+    key = 'omega_%.6f_lr_factor_%.6f_sr_factor_%.6f' % (om, lr, sr)
+    k = df._rsh_df.get(key)
+    return (getattr(k, '_rotated_metric', False)
+            and type(getattr(k, '_retain_cderi', None)) is bool
+            and getattr(k, '_cderi', None) is not None
+            and getattr(k, '_aux_coef_device', None) is not None
+            and getattr(k, '_sparse_exchange', None) is not None
+            and getattr(k, '_occupied_fit', None) is not None)
+
+
 def energy_ee(ks_grad, mol=None, dm=None, verbose=None):
     if mol is None: mol = ks_grad.mol
     log = logger.new_logger(mol, verbose)
@@ -53,10 +91,24 @@ def energy_ee(ks_grad, mol=None, dm=None, verbose=None):
     t0 = log.timer('vxc total', *t0)
 
     if mf.do_nlc():
+        early = _exchange_before_nlc(ks_grad, mol, dm, omega, alpha, hyb)
+        if early:
+            # The DF gradient consumes the occupied fit and releases SCF
+            # scratch. Keep only its two small host arrays across VV10.
+            ej = ks_grad.jk_energy_per_atom(
+                dm, j_factor=1, k_factor=0, hermi=1, verbose=log)
+            ek = ks_grad.jk_energy_per_atom(
+                dm, j_factor=0, k_factor=1, hermi=1, omega=omega, lr_factor=alpha,
+                sr_factor=hyb, verbose=log)
         enlc1_per_atom, enlc1_grid = rks_grad._get_denlc(ks_grad, mol, dm)
         exc1 += enlc1_per_atom * 2
         if ks_grad.grid_response:
             exc1 += enlc1_grid
+        if early:
+            # Preserve the original order of the four force contributions.
+            exc1 += ej
+            exc1 += ek
+            return exc1
 
     if ni.libxc.is_hybrid_xc(mf.xc) and omega != 0:  # For range separated Coulomb operator
         range_separated_mode = getattr(mf, 'range_separated_mode', 'mix_outside_kernel')

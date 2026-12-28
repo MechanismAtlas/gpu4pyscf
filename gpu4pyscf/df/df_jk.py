@@ -816,8 +816,18 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         # A near-converged RKS exchange build already forms B_L C_occ.
         # Contract its small occupied projection before forming the Gram matrix.
         # The gradient consumes it only for *identical* occupied factors.
-        occupied_fit = fit_work = split_fit = None
-        if (with_k and getattr(dfobj, '_capture_occupied_fit', False) and
+        occupied_fit = fit_work = split_fit = fitted = None
+        capture = getattr(dfobj, '_capture_occupied_fit', False)
+        field = getattr(dfobj, '_field_exchange', None)
+        use_field = (field is not None and field.enabled and field.reference is not None
+                     and sparse is not None and sparse.can_split and not sparse.direct
+                     and blksize == sparse.block == 64 and cderi_dt == numpy.float32
+                     and update is None and _use_split_fp16 and not _use_occ_ri_k
+                     and getattr(dfobj, '_gram_overlap', None) is None
+                     and getattr(dfobj, '_exchange_prediction', None) is None
+                     and not getattr(dfobj, '_coarse_exchange', False)
+                     and os.environ.get('GPU4PYSCF_K_SFP16_SYNC_EACH', '0') != '1')
+        if (with_k and (capture or use_field) and
                 multi_gpu.num_devices == 1 and dm_factor_mode == 0 and
                 (_use_split_fp16 or cderi_dt == numpy.float64) and
                 not with_j and hermi == 1 and n_dm == nspin == 1 and
@@ -835,11 +845,18 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
             cache = None
             if (capacity + credit > 16*naux*nocc**2 + 2.e9 and
                     (not credit or capacity > 4*naux*nocc**2 + 5.e9)):
-                try:
-                    occupied_fit = cp.empty((naux, nocc, nocc), dtype=cderi_dt)
-                except cp.cuda.memory.OutOfMemoryError:
-                    # The force code can rebuild from the original integrals.
-                    occupied_fit = None
+                if use_field:
+                    from gpu4pyscf.df._sparse_exchange import FittedExchange
+                    fitted = FittedExchange.plan(
+                        field, dm_factor_l, naux, nocc, sparse.block_order(naux))
+                if fitted is not None:
+                    occupied_fit = fitted.fit
+                elif capture:
+                    try:
+                        occupied_fit = cp.empty((naux, nocc, nocc), dtype=cderi_dt)
+                    except cp.cuda.memory.OutOfMemoryError:
+                        # The force code can rebuild from the original integrals.
+                        occupied_fit = None
                 occ_start = 0
         _used_syrk = False
         vk_cross = None
@@ -970,7 +987,7 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 # The leading block can dominate many of the subsequent
                 # FP32 row products. Accumulate the smaller contributions
                 # separately and add the eight partial Gram matrices in FP64.
-                if (center is None and not sparse.direct and not coarse and
+                if (center is None and fitted is None and not sparse.direct and not coarse and
                         32 * nao**2 < get_avail_mem(exclude_memory_pool=True) // 8):
                     partial_gram = cp.zeros((8, nao, nao), dtype=numpy.float32)
             panel_rows = selected
@@ -1115,6 +1132,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                         _fp16_sc_r[(s, i0)] = _sr
                                 _split_u16(rhok, r_hi, r_lo, pre_scale=_sr)
                                 a2 = 1.0 / (_sr * _sr)
+                            if fitted is not None:
+                                fitted.add(r_hi, r_lo, start, stop, _fp16_sc_r[s, i0])
+                                continue
                             vk_p = int(vk[s, i0].data.ptr)
                             vkc_p = int(vk_cross[s, i0].data.ptr)
                             # Bound the FP32 reduction length as in a 32-auxiliary
@@ -1301,7 +1321,15 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                                 contract('nikL,jkL->nij', rhok, rhok1, beta=1, out=vk[s,i0:i1])
                     rhok1 = rhok = None
         if with_k:
-            if vk_cross is not None:
+            if fitted is not None:
+                vk = fitted.symmetric()
+                if vk is None:
+                    # Reject a nonfinite or unrepresentable split action.
+                    # Rebuild the whole matrix, never a mixture of panels.
+                    dfobj._field_exchange = None
+                    return None
+                field.used = True
+            elif vk_cross is not None:
                 if partial_gram is None:
                     vk = vk.astype(numpy.float64)
                 else:
@@ -1335,8 +1363,15 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         if reference is not None and reference.count == len(reference.source):
             action.projection = reference
         if selected is not None:
+            if (field is not None and not field.enabled and _used_syrk
+                    and not coarse and prediction.state['fine_steps'] == 0
+                    and selected.size == len(dfobj._cderi[dev_id])):
+                try:
+                    field.reference = vk.reshape(nao, nao).copy()
+                except cp.cuda.memory.OutOfMemoryError:
+                    field.reference = None
             prediction.complete(vk)
-        if occupied_fit is not None and occ_start == naux:
+        if capture and occupied_fit is not None and occ_start == naux:
             dfobj._occupied_fit = (occupied_fit, dm_factor_l.reshape(nao, nocc).copy())
             if centered_pair is not None:
                 # Both occupied indices now use C U. Supply U to the force
@@ -1345,8 +1380,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         return vj, vk
 
     def proc():
-        # Only the centered Gram update can request a retry. It disables
-        # itself first. Unwind its buffers before retrying and avoid a
+        # Both optional contractions disable themselves before requesting
+        # a retry. Unwind their buffers before retrying and avoid a
         # self-referencing closure retaining every fit until cyclic GC.
         result = contract_once()
         return contract_once() if result is None else result

@@ -266,6 +266,21 @@ def _b_mo_from_cderi(dfobj, dm, hermi, verbose=None, *, rotations=None):
     return b_mo_full
 
 
+def _retained_exchange_room(dfobj, fit, naux, nocc, free):
+    """A retained fit can also use the compact symmetric transform."""
+    if (not getattr(cp, '__gpu4pyscf_cupy_facade__', False)
+            or not getattr(dfobj, '_retain_cderi', False)):
+        return False
+    from gpu4pyscf.df._exchange_metric import ExchangeGradientMap
+    transform = dfobj._aux_coef_device
+    if (not isinstance(transform, ExchangeGradientMap)
+            or naux != transform.shape[0] or not fit.flags.c_contiguous
+            or fit.shape != (transform.shape[1], nocc, nocc)):
+        return False
+    layout = transform._triangle_storage(nocc)
+    return layout is not None and free > layout[1]
+
+
 def _gradient_transform(dfobj):
     device = getattr(dfobj, '_aux_coef_device', None)
     return device if device is not None else getattr(dfobj, '_aux_coef_host', None)
@@ -560,7 +575,9 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                 and getattr(dfobj_cache, '_aux_coef_device', None) is not None
                 and multi_gpu.num_devices == 1 and isinstance(b_mo_full, cp.ndarray)
                 and b_mo_full.dtype == np.float64 and nocc >= 200
-                and naux * nocc**2 < 2**31 and mem_free > naux * nocc**2 * 32 + 5.e9):
+                and naux * nocc**2 < 2**31
+                and (mem_free > naux * nocc**2 * 32 + 5.e9
+                     or _retained_exchange_room(dfobj_cache, b_mo_full, naux, nocc, mem_free))):
             dm_oo, exchange_gram = _dm_oo_from_b_mo(
                 dfobj_cache, b_mo_full, aux_sorting, verbose=log, gram_alpha=-.5 * k_factor)
         else:

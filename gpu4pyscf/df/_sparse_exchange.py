@@ -151,6 +151,85 @@ class SplitOccupiedFit:
         self.first = False
 
 
+class FittedExchange:
+    """Apply K to the occupied orbitals instead of forming its entire Gram.
+
+    The projection used by the analytic gradient is Y[L] = C.T B[L] C.
+    Accumulate K C = sum_L (B[L] C) Y[L] in auxiliary blocks. Keep the
+    virtual block of the same-geometry reference, with the usual symmetric
+    completion. The current energy and force use the current occupied fit.
+    """
+
+    @staticmethod
+    def available():
+        return (_supported() and
+                hasattr(cp.cuda.cublas._onemkl(), 'onemkl_fitted_exchange'))
+
+    @classmethod
+    def plan(cls, reference, coeff, total, occ, offsets):
+        # Having the panel operation and a usable input layout are
+        # prerequisites for allocating an additional occupied fit.
+        if reference is None or not cls.available() or coeff.ndim < 2:
+            return None
+        n = coeff.shape[-2]
+        if (not 3072 <= n <= 4096 or not 200 <= occ <= 352 or occ % 32
+                or coeff.size != n*occ or coeff.dtype != np.float64
+                or coeff.shape[-1] != occ or not 0 < total <= 7168
+                or not offsets or offsets[0] != 0
+                or sorted(offsets) != list(range(0, total, 64))):
+            return None
+        for a in (reference.reference, reference.overlap):
+            if a is None or a.shape != (n, n) or a.dtype != np.float64:
+                return None
+        obj = cls()
+        obj.submit = cp.cuda.cublas._onemkl().onemkl_fitted_exchange
+        obj.reference, obj.n, obj.occ = reference, n, occ
+        obj.offsets, obj.index = tuple(offsets), 0
+        try:
+            obj.fit = cp.empty((total, occ, occ), dtype=np.float32)
+            obj.x = cp.ascontiguousarray(coeff.reshape(n, occ))
+            obj.packed = cp.empty((2, occ * 64, occ), dtype=np.uint16)
+            obj.terms = cp.zeros((2, 8, n, occ), dtype=np.float32)
+            obj.invalid = cp.zeros(1, dtype=np.uint32)
+        except cp.cuda.memory.OutOfMemoryError:
+            return None
+        return obj
+
+    def add(self, rh, rl, start, stop, scale):
+        n, occ, i = self.n, self.occ, self.index
+        if (i >= len(self.offsets) or start != self.offsets[i]
+                or stop != min(len(self.fit), start+64)
+                or not 0 < scale < np.inf):
+            raise ValueError('Invalid occupied exchange panel')
+        for a in (rh, rl):
+            if a.shape != (n, occ, 64) or a.dtype != np.uint16 or not a.flags.c_contiguous:
+                raise ValueError('Invalid split exchange operands')
+        # As for the Gram, the leading auxiliary block has a separate sum.
+        part = 0 if i == 0 else 1 + (i-1) % 7
+        fit = self.fit[start:stop]
+        high, cross = self.terms[0, part], self.terms[1, part]
+        args = (rh, rl, fit, self.packed, high, cross, self.invalid)
+        sizes = (rh.size, fit.size, self.packed.size, high.size)
+        rc = self.submit(*map(_ptr, args), n, occ, stop-start,
+                         ctypes.c_float(1. / (scale * 2048.)), *map(ctypes.c_size_t, sizes))
+        if rc:
+            raise RuntimeError(f'Occupied exchange update failed ({rc})')
+        self.index += 1
+
+    def symmetric(self):
+        if self.index != len(self.offsets):
+            raise RuntimeError('Incomplete occupied exchange contraction')
+        z = (cp.sum(self.terms[0], axis=0, dtype=np.float64) +
+             cp.sum(self.terms[1], axis=0, dtype=np.float64))
+        if self.invalid.get()[0] or not bool(cp.all(cp.isfinite(z))):
+            return None
+        h = self.reference.half_matrix(self.x, z)
+        full = h + h.T
+        if not bool(cp.all(cp.isfinite(full))):
+            return None
+        return full.reshape(1, 1, self.n, self.n)
+
+
 class CenteredGram:
     """Keep one rounded projection H and its leading Gram matrix during SCF.
 
