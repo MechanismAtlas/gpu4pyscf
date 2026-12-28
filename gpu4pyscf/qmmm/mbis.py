@@ -1556,28 +1556,53 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
     del rho0, rho0_nonzero_mask, atom_rho
 
     partitioned_w_rho = atom_partition * grid_w_rho[None, :]
+    del atom_partition
 
-    atom_grid_vecrij = grid_coords[None, :, :] - atom_coords[:, None, :]
-
-    return properties_from_partition(mol, log, partitioned_w_rho, atom_grid_vecrij, "MBIS")
+    return properties_from_partition(mol, log, partitioned_w_rho, (grid_coords, atom_coords), "MBIS")
 
 def properties_from_partition(mol, log, partitioned_w_rho, atom_grid_vecrij, partition_name):
     partitioned_nelec = cp.sum(partitioned_w_rho, axis = 1)
     atom_charges = cp.asarray(mol.atom_charges(), dtype = cp.float64) # ECP atom will get the effective core charge
     charges = atom_charges - partitioned_nelec
 
+    natm, ngrid = partitioned_w_rho.shape
+    dipoles = cp.zeros((natm, 3), dtype=cp.float64)
+    quadrupoles = cp.zeros((natm, 3, 3), dtype=cp.float64)
+    octupoles = cp.zeros((natm, 3, 3, 3), dtype=cp.float64)
+    r2_moment = cp.zeros(natm, dtype=cp.float64)
+    r3_moment = cp.zeros(natm, dtype=cp.float64)
+    r4_moment = cp.zeros(natm, dtype=cp.float64)
+
+    # Chunk over grid points so large enzymes (e.g. 136a x 1.6M grid) never
+    # materialize multi-GB (natm, ngrid, 3, 3) intermediates in HBM.
+    is_pair = isinstance(atom_grid_vecrij, tuple)
+    blk = max(1024, min(ngrid, int(32_000_000 // max(natm * 24, 1))))
+    for g0 in range(0, ngrid, blk):
+        g1 = min(g0 + blk, ngrid)
+        w = partitioned_w_rho[:, g0:g1]
+        if is_pair:
+            grid_coords, atom_coords = atom_grid_vecrij
+            vec = grid_coords[None, g0:g1, :] - atom_coords[:, None, :]
+        else:
+            vec = atom_grid_vecrij[:, g0:g1, :]
+        wvec = w[:, :, None] * vec
+        dipoles -= cp.sum(wvec, axis=1)
+        quadrupoles -= cp.einsum("Agx,Agy->Axy", wvec, vec)
+        for z_idx in range(3):
+            octupoles[:, :, :, z_idx] -= cp.einsum("Agx,Agy->Axy", wvec * vec[:, :, z_idx:z_idx + 1], vec)
+        r2 = cp.sum(vec * vec, axis=2)
+        r = cp.sqrt(r2)
+        r2_moment += cp.sum(w * r2, axis=1)
+        r3_moment += cp.sum(w * r2 * r, axis=1)
+        r4_moment += cp.sum(w * r2 * r2, axis=1)
+
     log.info(f"{partition_name} Charge (a.u.)")
     for i_atom in range(mol.natm):
         log.info(f"{mol.elements[i_atom]:2s}  {charges[i_atom]:13.8f}")
 
-    dipoles = -cp.einsum("Ag,Agx->Ax", partitioned_w_rho, atom_grid_vecrij)
-
     log.info(f"{partition_name} Dipole x y z (a.u.)")
     for i_atom in range(mol.natm):
         log.info(f"{mol.elements[i_atom]:2s}  {dipoles[i_atom, 0]:13.8f}  {dipoles[i_atom, 1]:13.8f}  {dipoles[i_atom, 2]:13.8f}")
-
-    # ORCA did not remove trace, and we follow them
-    quadrupoles = -cp.einsum("Ag,Agx,Agy->Axy", partitioned_w_rho, atom_grid_vecrij, atom_grid_vecrij)
 
     log.info(f"{partition_name} Quadrupole xx yy zz xy xz yz (a.u.)")
     for i_atom in range(mol.natm):
@@ -1586,13 +1611,10 @@ def properties_from_partition(mol, log, partitioned_w_rho, atom_grid_vecrij, par
                  f"{0.5 * (quadrupoles[i_atom, 0, 2] + quadrupoles[i_atom, 2, 0]):13.8f}  "
                  f"{0.5 * (quadrupoles[i_atom, 1, 2] + quadrupoles[i_atom, 2, 1]):13.8f}")
 
-    # ORCA did not remove trace, and we follow them
-    octupoles = -cp.einsum("Ag,Agx,Agy,Agz->Axyz", partitioned_w_rho, atom_grid_vecrij, atom_grid_vecrij, atom_grid_vecrij)
-
     log.info(f"{partition_name} Octupole xxx yyy zzz xxy xxz xyy xyz xzz yyz yzz (a.u.)")
-    octupole_xyz_term = octupoles[i_atom, 0, 1, 2] + octupoles[i_atom, 0, 2, 1] + octupoles[i_atom, 1, 0, 2] \
-                        + octupoles[i_atom, 1, 2, 0] + octupoles[i_atom, 2, 0, 1] + octupoles[i_atom, 2, 1, 0] # Just to make linter happy
     for i_atom in range(mol.natm):
+        octupole_xyz_term = (octupoles[i_atom, 0, 1, 2] + octupoles[i_atom, 0, 2, 1] + octupoles[i_atom, 1, 0, 2]
+                             + octupoles[i_atom, 1, 2, 0] + octupoles[i_atom, 2, 0, 1] + octupoles[i_atom, 2, 1, 0])
         log.info(f"{mol.elements[i_atom]:2s}  {octupoles[i_atom, 0, 0, 0]:13.8f}  {octupoles[i_atom, 1, 1, 1]:13.8f}  {octupoles[i_atom, 2, 2, 2]:13.8f}  "
                  f"{1.0/3.0 * (octupoles[i_atom, 0, 0, 1] + octupoles[i_atom, 0, 1, 0] + octupoles[i_atom, 1, 0, 0]):13.8f}  "
                  f"{1.0/3.0 * (octupoles[i_atom, 0, 0, 2] + octupoles[i_atom, 0, 2, 0] + octupoles[i_atom, 2, 0, 0]):13.8f}  "
@@ -1602,13 +1624,6 @@ def properties_from_partition(mol, log, partitioned_w_rho, atom_grid_vecrij, par
                  f"{1.0/3.0 * (octupoles[i_atom, 1, 1, 2] + octupoles[i_atom, 1, 2, 1] + octupoles[i_atom, 2, 1, 1]):13.8f}  "
                  f"{1.0/3.0 * (octupoles[i_atom, 1, 2, 2] + octupoles[i_atom, 2, 1, 2] + octupoles[i_atom, 2, 2, 1]):13.8f}  "
                  f"")
-
-    atom_grid_rij = cp.linalg.norm(atom_grid_vecrij, axis=2)
-    del atom_grid_vecrij
-
-    r2_moment = cp.einsum("Ag,Ag->A", partitioned_w_rho, atom_grid_rij**2)
-    r3_moment = cp.einsum("Ag,Ag->A", partitioned_w_rho, atom_grid_rij**3)
-    r4_moment = cp.einsum("Ag,Ag->A", partitioned_w_rho, atom_grid_rij**4)
 
     log.info(f"{partition_name} radial moments <r^2> <r^3> <r^4> (a.u.)")
     for i_atom in range(mol.natm):

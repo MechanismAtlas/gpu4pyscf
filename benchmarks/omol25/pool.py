@@ -119,6 +119,7 @@ def perform(pipe, tile, limit, grid_response=False):
     if multi_gpu.num_devices != 1:
         raise RuntimeError('Each process must see exactly one tile')
     pipe.send('ready')
+    done = 0
     while True:
         g = pipe.recv()
         if g is None:
@@ -132,6 +133,9 @@ def perform(pipe, tile, limit, grid_response=False):
         begin = time.perf_counter()
         result = prediction(g, grid_response=grid_response)
         result.update(start=begin, end=time.perf_counter())
+        done += 1
+        if limit > 1 and (done & 15) == 0:
+            gc.collect()
         pipe.send(result)
 
 

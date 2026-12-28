@@ -262,6 +262,7 @@ def _occupied_gradient(ni, mol, grids, xc_code, dms, *, moving=False):
     nao = sorted_mol.nao
     occ = cupy.asarray(dms.mo_occ)
     coeff = opt.sort_orbitals(cupy.asarray(dms.mo_coeff), axis=[1])
+    block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     channels = []
     from gpu4pyscf.lib.dpnp_helper import _occupied_factors
     for s in (0, 1):
@@ -269,13 +270,13 @@ def _occupied_gradient(ni, mol, grids, xc_code, dms, *, moving=False):
         k = c.shape[1]
         if not k or c.dtype != cupy.float64:
             return
-        channels.append((c, cupy.empty_like(c), cupy.empty(4*k*MIN_BLK_SIZE)))
+        channels.append((c, cupy.empty_like(c), cupy.empty(4*k*block_size)))
     mkl = cupy.cuda.cublas._onemkl()
     kmax = max(a.shape[1] for a, _, _ in channels)
-    weights = cupy.empty(4*kmax*MIN_BLK_SIZE)
-    buf = cupy.empty(4*nao*MIN_BLK_SIZE)
+    weights = cupy.empty(4*kmax*block_size)
+    buf = cupy.empty(4*nao*block_size)
     out = cupy.empty(nao*3)
-    rho_buf = cupy.empty(10*MIN_BLK_SIZE)
+    rho_buf = cupy.empty(10*block_size)
     ao_grad = cupy.zeros((nao, 3))
     first = 0
     for ao, idx, w, _ in ni.block_loop(sorted_mol, grids, nao, 2, None):

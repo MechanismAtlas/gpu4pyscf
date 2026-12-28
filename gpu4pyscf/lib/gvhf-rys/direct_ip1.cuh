@@ -165,7 +165,8 @@ __device__ inline void Work::apply(const RysIntEnvVars &envs, const RysDesc &rys
     const int stop = segment ? min(nksh, shift + segment) : nksh;
     const int ao0 = envs.ao_loc[start] - envs.ao_loc[nbas] - offset;
     for (int p = lo + threadIdx_x / lanes; p < hi; p += step) {
-        int ij = indices[p], ish = ij / nbas, jsh = ij - nbas * ish;
+        uint32_t ij = indices[p];
+        int ish = int(ij / uint32_t(nbas)), jsh = int(ij - uint32_t(nbas) * uint32_t(ish));
         if (ish < jsh) {
             continue;
         }

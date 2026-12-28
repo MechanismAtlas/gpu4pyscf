@@ -19,17 +19,22 @@ inline bool coefficients(const double *gram, int size, double *weights) {
         return true;
     }
     double a[width][width + 1];
-    double scale = 1.;
-    a[0][0] = 0.;
-    for (int i = 1; i <= size; ++i) {
-        a[i][0] = a[0][i] = 1.;
-        for (int j = 1; j <= size; ++j) {
-            double g = gram[(i - 1) * max_history + j - 1];
-            a[i][j] = g;
+    double scale = 0.;
+    for (int i = 0; i < size; ++i) {
+        for (int j = 0; j < size; ++j) {
+            double g = gram[i * max_history + j];
             double mag = g < 0 ? -g : g;
             if (!(mag < 1.e100)) return false;
             if (mag > scale) scale = mag;
         }
+    }
+    if (!(scale > 1.e-300)) return false;
+    double inv_scale = 1. / scale;
+    a[0][0] = 0.;
+    for (int i = 1; i <= size; ++i) {
+        a[i][0] = a[0][i] = 1.;
+        for (int j = 1; j <= size; ++j)
+            a[i][j] = gram[(i - 1) * max_history + j - 1] * inv_scale;
     }
     for (int i = 0; i <= size; ++i)
         a[i][size + 1] = i == 0 ? 1. : 0.;
@@ -70,7 +75,7 @@ inline bool coefficients(const double *gram, int size, double *weights) {
         double c = x[i + 1];
         if (!(c > -1.e5 && c < 1.e5)) return false;
         sum += c;
-        double r = x[0];
+        double r = x[0] * scale;
         for (int j = 0; j < size; ++j)
             r += gram[i * max_history + j] * x[j + 1];
         if (!(r < 1.e-10 * scale && r > -1.e-10 * scale)) return false;

@@ -220,7 +220,7 @@ static bool ritz(const double *gram, const double *projected, double *result, in
 // and the sorted occupied energies in 3*n*n+n doubles of device storage.
 extern "C" int onemkl_occupied_ritz(const double *u, const double *top, const double *bottom,
                                     double *out, int v, int n) {
-    if (!u || !top || !bottom || !out || v < 1 || v > 16384 || n < 1 || n > 384) return 0;
+    if (!u || !top || !bottom || !out || v < 1 || v > 16384 || n < 1 || n > 768) return 0;
     try {
         auto &queue = *sycl_get_queue();
         if (!queue.is_in_order()) return 0;
@@ -380,7 +380,7 @@ int solve(sycl::queue &q, int rows, int n, int o, const double *h, bool transpos
 extern "C" int onemkl_occupied_frame(int rows, int n, int o, int transpose, const double *h,
                                      const double *ref, double *energy, double *coeff,
                                      double *work, long capacity, int maxiter, double tol) {
-    if (rows < n || rows > 4608 || n <= o || n > 4096 || o < 1 || o > 384 || !h || !ref ||
+    if (rows < n || rows > 8192 || n <= o || n > 6144 || o < 1 || o > 768 || !h || !ref ||
         !energy || !coeff || !work || maxiter < 1 || !std::isfinite(tol) || tol <= 0.)
         return 0;
     try {

@@ -474,19 +474,24 @@ class QMMMSCF(QMMM):
             all_coords = lib.direct_sum('ix+Lx->Lix',
                 self.mm_mol.atom_coords(), Ls).reshape(-1,3)
             all_charges = np.hstack([self.mm_mol.atom_charges()] * len(Ls))
-            all_expnts = np.hstack([np.sqrt(self.mm_mol.get_zetas())] * len(Ls))
             dist2 = all_coords - qm_center
             dist2 = lib.einsum('ix,ix->i', dist2, dist2)
             mask = dist2 <= self.mm_mol.rcut_hcore**2
             charges = all_charges[mask]
             coords = all_coords[mask]
-            expnts = all_expnts[mask]
 
             # qm_nuc - mm_pc
+            is_gauss = (self.mm_mol.charge_model == 'gaussian')
+            if is_gauss:
+                all_expnts = np.hstack([np.sqrt(self.mm_mol.get_zetas())] * len(Ls))
+                expnts = all_expnts[mask]
             for j in range(self.mol.natm):
                 q2, r2 = self.mol.atom_charge(j), self.mol.atom_coord(j)
                 r = lib.norm(r2-coords, axis=1)
-                nuc += q2*(charges * erf(expnts*r) /r).sum()
+                if is_gauss:
+                    nuc += q2*(charges * erf(expnts*r) /r).sum()
+                else:
+                    nuc += q2*(charges / r).sum()
             logger.timer(self, 'energy_nuc', *cput0)
             self.e_nuc = nuc
             return nuc
@@ -577,14 +582,7 @@ def get_hcore_mm(scf_grad, mol=None):
         expnts = cp.hstack([mm_mol.get_zetas()] * len(Ls))[mask]
         g_qm += int1e_grids_ip1(mol, coords, charges = charges, charge_exponents = expnts)
     elif mm_mol.charge_model == 'point' and len(coords) != 0:
-        raise RuntimeError("Not tested yet")
-        max_memory = scf_grad.max_memory - lib.current_memory()[0]
-        blksize = int(min(max_memory*1e6/8/nao**2/3, 200))
-        blksize = max(blksize, 1)
-        coords = coords.get()
-        for i0, i1 in lib.prange(0, len(coords), blksize):
-            j3c = cp.asarray(mol.intor('int1e_grids_ip', grids=coords[i0:i1]))
-            g_qm += contract('ikpq,k->ipq', j3c, charges[i0:i1])
+        g_qm += int1e_grids_ip1(mol, coords, charges = charges, charge_exponents = None)
     else: # len(coords) == 0
         pass
     return g_qm
@@ -604,12 +602,13 @@ def qmmm_grad_for_scf(scf_grad):
            isinstance(scf_grad.base, QMMM))
 
     scf_grad.de_ewald_mm = None
+    scf_grad.de_ewald_qm_img = None
     scf_grad.de_nuc_mm = None
     return scf_grad.view(lib.make_class((QMMMGrad, scf_grad.__class__)))
 
 class QMMMGrad:
     __name_mixin__ = 'QMMM'
-    _keys = {'de_ewald_mm', 'de_nuc_mm'}
+    _keys = {'de_ewald_mm', 'de_ewald_qm_img', 'de_nuc_mm'}
 
     to_cpu = NotImplemented
 
@@ -620,6 +619,7 @@ class QMMMGrad:
         # The inherited reset updates the molecule but does not clear MM forces.
         self.de_nuc_mm = None
         self.de_ewald_mm = None
+        self.de_ewald_qm_img = None
         return super().reset(mol)
 
     def dump_flags(self, verbose=None):
@@ -671,47 +671,51 @@ class QMMMGrad:
             mm_ewald_pot[2] + qm_ewald_pot[2]
 
         M, R_ao = self.base._get_ao_atom_map()
-        v0_ao = cp.asarray(ewald_pot[0], dtype=np.float64) @ M
-        v1_ao = cp.asarray(ewald_pot[1], dtype=np.float64).T @ M
-        v2_raw = cp.asarray(ewald_pot[2], dtype=np.float64)
-        v2_tr = v2_raw[:, 0, 0] + v2_raw[:, 1, 1] + v2_raw[:, 2, 2]
-        v2_tl = 1.5 * v2_raw
-        for k in range(3):
-            v2_tl[:, k, k] -= 0.5 * v2_tr
-        v2_ao = (v2_tl.reshape(mol.natm, 9).T @ M).reshape(3, 3, mol.nao)
-
         s1 = cp.asarray(self.get_ovlp(mol)) # = -mol.intor('int1e_ipovlp')
-        dEds = -v0_ao[:, None] * dm
-        pc_u = cp.sum(dEds[None, :, :] * s1, axis=2)
-        pc_v = cp.sum(dEds[None, :, :] * s1, axis=1)
-        qm_multipole_grad += M @ (pc_u - pc_v).T
-
-        # One origin-0 integral evaluation each + exact GPU origin shift (r - R_I)
-        # collapses O(natm) CPU libcint calls and O(natm^2) concat loops into O(1).
         nao = mol.nao
         with mol.with_common_orig((0., 0., 0.)):
             irp0 = cp.asarray(-mol.intor('int1e_irp').reshape(3, 3, nao, nao))
             irrp0 = cp.asarray(-mol.intor('int1e_irrp').reshape(3, 3, 3, nao, nao))
         s1_ket = s1.transpose(0, 2, 1)
         neg_dm = -dm
-        for x in range(3):
-            s1k_x = s1_ket[x]
-            W = cp.zeros((nao, nao), dtype=np.float64)
-            for a in range(3):
-                Ra = R_ao[:, a:a+1]
-                W += v1_ao[a, :, None] * (irp0[a, x] - Ra * s1k_x)
-                for b in range(3):
-                    Rb = R_ao[:, b:b+1]
-                    s_abx = (irrp0[a, b, x]
-                             - Ra * irp0[b, x]
-                             - Rb * irp0[a, x]
-                             + (Ra * Rb) * s1k_x)
-                    W += v2_ao[a, b, :, None] * s_abx
-            M_uv = neg_dm * W
-            qm_multipole_grad[:, x] += M @ (cp.sum(M_uv, axis=0) - cp.sum(M_uv, axis=1))
+
+        def _pulay_for_pot(pot):
+            out = cp.zeros_like(qm_coords)
+            v0_ao = cp.asarray(pot[0], dtype=np.float64) @ M
+            v1_ao = cp.asarray(pot[1], dtype=np.float64).T @ M
+            v2_raw = cp.asarray(pot[2], dtype=np.float64)
+            v2_tr = v2_raw[:, 0, 0] + v2_raw[:, 1, 1] + v2_raw[:, 2, 2]
+            v2_tl = 1.5 * v2_raw
+            for k in range(3):
+                v2_tl[:, k, k] -= 0.5 * v2_tr
+            v2_ao = (v2_tl.reshape(mol.natm, 9).T @ M).reshape(3, 3, nao)
+            dEds = -v0_ao[:, None] * dm
+            pc_u = cp.sum(dEds[None, :, :] * s1, axis=2)
+            pc_v = cp.sum(dEds[None, :, :] * s1, axis=1)
+            out += M @ (pc_u - pc_v).T
+            for x in range(3):
+                s1k_x = s1_ket[x]
+                W = cp.zeros((nao, nao), dtype=np.float64)
+                for a in range(3):
+                    Ra = R_ao[:, a:a+1]
+                    W += v1_ao[a, :, None] * (irp0[a, x] - Ra * s1k_x)
+                    for b in range(3):
+                        Rb = R_ao[:, b:b+1]
+                        s_abx = (irrp0[a, b, x]
+                                 - Ra * irp0[b, x]
+                                 - Rb * irp0[a, x]
+                                 + (Ra * Rb) * s1k_x)
+                        W += v2_ao[a, b, :, None] * s_abx
+                M_uv = neg_dm * W
+                out[:, x] += M @ (cp.sum(M_uv, axis=0) - cp.sum(M_uv, axis=1))
+            return out
+
+        qm_multipole_grad_mm = _pulay_for_pot(mm_ewald_pot)
+        qm_multipole_grad_img = _pulay_for_pot(qm_ewald_pot)
+        qm_multipole_grad = qm_multipole_grad_mm + qm_multipole_grad_img
 
         cput1 = logger.timer(self, 'grad_ewald pulay', *cput0)
-        s1 = s1_ket = irp0 = irrp0 = dEds = W = M_uv = None
+        s1 = s1_ket = irp0 = irrp0 = None
 
         ew_eta, ew_cut = cell.get_ewald_params()
 
@@ -773,20 +777,21 @@ class QMMMGrad:
                         qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
 
             # difference between MM gaussain charges and MM point charges
-            mask = dist2 > cell.rcut_hcore**2
-            zetas = cp.asarray(cell.get_zetas())
-            min_expnt = cp.min(zetas)
-            max_ewrcut = pbc.gto.cell._estimate_rcut(min_expnt, 0, 1., cell.precision)
-            cut2 = (max_ewrcut + rmax_qm)**2
-            mask = mask & (dist2 <= cut2)
-            expnts = cp.hstack([cp.sqrt(zetas)] * len(Lall))[mask]
-            if expnts.size != 0:
-                Tija, Tijab, Tijabc = grad_kTij(R[:,mask], r[:,mask], expnts)
-                qm_ewovrl_grad[i0:i1] -= grad_qm_multipole(Tija, Tijab, Tijabc,
-                        qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
-                if with_mm:
-                    mm_ewovrl_grad[mask] += grad_mm_multipole(Tija, Tijab, Tijabc,
+            if cell.charge_model == 'gaussian':
+                mask = dist2 > cell.rcut_hcore**2
+                zetas = cp.asarray(cell.get_zetas())
+                min_expnt = cp.min(zetas)
+                max_ewrcut = pbc.gto.cell._estimate_rcut(min_expnt, 0, 1., cell.precision)
+                cut2 = (max_ewrcut + rmax_qm)**2
+                mask = mask & (dist2 <= cut2)
+                expnts = cp.hstack([cp.sqrt(zetas)] * len(Lall))[mask]
+                if expnts.size != 0:
+                    Tija, Tijab, Tijabc = grad_kTij(R[:,mask], r[:,mask], expnts)
+                    qm_ewovrl_grad[i0:i1] -= grad_qm_multipole(Tija, Tijab, Tijabc,
                             qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
+                    if with_mm:
+                        mm_ewovrl_grad[mask] += grad_mm_multipole(Tija, Tijab, Tijabc,
+                                qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
 
             # ewald real-space sum
             cut2 = (ew_cut + rmax_qm)**2
@@ -804,6 +809,7 @@ class QMMMGrad:
         all_mm_coords = all_mm_charges = None
 
         #------ qm - qm clasiical ewald energy gradient ------#
+        qm_ewovrl_grad_mm = qm_ewovrl_grad.copy()
         R = qm_coords[:,None,:] - qm_coords[None,:,:]
         r = np.sqrt(contract('ijx,ijx->ij', R, R))
         r[r<1e-16] = 1e100
@@ -984,6 +990,7 @@ class QMMMGrad:
             mm_ewg_grad -= contract('gj,gx->jx', temp, temp2) / 3
 
         # qm pc - qm pc
+        qm_ewg_grad_mm = qm_ewg_grad.copy()
         #p = ['einsum_path', (3, 4), (1, 3), (1, 2), (0, 1)]
         #qm_ewg_grad -= cp.einsum('i,gx,ig,g,g->ix', qm_charges, Gv, sinGvRqm, zcosGvRqm, Gpref, optimize=p)
         #qm_ewg_grad += cp.einsum('i,gx,ig,g,g->ix', qm_charges, Gv, cosGvRqm, zsinGvRqm, Gpref, optimize=p)
@@ -1063,6 +1070,9 @@ class QMMMGrad:
 
         logger.timer(self, 'grad_ewald k-space', *cput2)
         logger.timer(self, 'grad_ewald', *cput0)
+        qm_ewovrl_grad_img = qm_ewovrl_grad - qm_ewovrl_grad_mm
+        qm_ewg_grad_img = qm_ewg_grad - qm_ewg_grad_mm
+        self.de_ewald_qm_img = (qm_multipole_grad_img + qm_ewovrl_grad_img + qm_ewg_grad_img).get()
         if not with_mm:
             return (qm_multipole_grad + qm_ewovrl_grad + qm_ewg_grad).get()
         else:
@@ -1073,15 +1083,10 @@ class QMMMGrad:
         if mol is None:
             mol = self.mol
         cput0 = (logger.process_clock(), logger.perf_counter())
-        def calculate_h1e(self, h1_gpu):
-            h1 = super().get_hcore(mol, exclude_ecp=exclude_ecp)
-            h1_gpu[:] = cp.asarray(h1)
-            return
-
-        g_qm_orig = cp.empty([3, mol.nao, mol.nao])
-        with lib.call_in_background(calculate_h1e) as calculate_hs:
-            calculate_hs(self, g_qm_orig)
-            g_qm = get_hcore_mm(self, mol)
+        # Keep GPU transfers on the main thread so SYCL scheduler invariants
+        # are never violated by background threads.
+        g_qm_orig = cp.asarray(super().get_hcore(mol, exclude_ecp=exclude_ecp))
+        g_qm = get_hcore_mm(self, mol)
 
         logger.timer(self, 'get_hcore', *cput0)
         return g_qm_orig + g_qm
@@ -1110,14 +1115,13 @@ class QMMMGrad:
 
         coords = cp.asarray(mm_mol.atom_coords())
         charges = cp.asarray(mm_mol.atom_charges())
-        expnts = cp.asarray(mm_mol.get_zetas())
+        is_gauss = (mm_mol.charge_model == 'gaussian')
 
         Ls = cp.asarray(mm_mol.get_lattice_Ls())
 
         qm_center = cp.mean(cp.asarray(mol.atom_coords()), axis=0)
         all_coords = (coords[None,:,:] + Ls[:,None,:]).reshape(-1,3)
         all_charges = cp.hstack([charges] * len(Ls))
-        all_expnts = cp.hstack([expnts] * len(Ls))
         dist2 = all_coords - qm_center
         dist2 = contract('ix,ix->i', dist2, dist2)
 
@@ -1125,11 +1129,10 @@ class QMMMGrad:
         mask = dist2 <= rcut_hcore**2
         charges = all_charges[mask]
         coords = all_coords[mask]
-        expnts = all_expnts[mask]
 
         g = cp.zeros_like(all_coords)
         if len(coords) != 0:
-            expnts = cp.hstack([mm_mol.get_zetas()] * len(Ls))[mask]
+            expnts = cp.hstack([mm_mol.get_zetas()] * len(Ls))[mask] if is_gauss else None
             g[mask] = int1e_grids_ip2(mol, coords, dm = dm, charges = charges, charge_exponents = expnts).T
         g = g.reshape(len(Ls), -1, 3)
         g = np.sum(g, axis=0)
@@ -1144,19 +1147,19 @@ class QMMMGrad:
         if mol is None: mol = self.mol
         assert atmlst is None or len(atmlst) == mol.natm
         mm_mol = self.base.mm_mol
+        is_gauss = (mm_mol.charge_model == 'gaussian')
         coords = cp.asarray(mm_mol.atom_coords())
         charges = cp.asarray(mm_mol.atom_charges())
         Ls = cp.asarray(mm_mol.get_lattice_Ls())
         qm_center = cp.mean(cp.asarray(mol.atom_coords()), axis=0)
         all_coords = (coords[None,:,:] + Ls[:,None,:]).reshape(-1,3)
         all_charges = cp.hstack([charges] * len(Ls))
-        all_expnts = cp.hstack([cp.sqrt(cp.asarray(mm_mol.get_zetas()))] * len(Ls))
         dist2 = all_coords - qm_center
         dist2 = contract('ix,ix->i', dist2, dist2)
         mask = dist2 <= mm_mol.rcut_hcore**2
         charges = all_charges[mask]
         coords = all_coords[mask]
-        expnts = all_expnts[mask]
+        expnts = cp.hstack([cp.sqrt(cp.asarray(mm_mol.get_zetas()))] * len(Ls))[mask] if is_gauss else None
 
         g_qm = cp.asarray(super().grad_nuc(atmlst))
         g_mm = cp.zeros_like(all_coords)
@@ -1164,9 +1167,12 @@ class QMMMGrad:
             q1 = mol.atom_charge(i)
             r1 = cp.asarray(mol.atom_coord(i))
             r = cp.linalg.norm(r1-coords, axis=1)
-            g_mm_  =  q1 * contract('ix,i->ix', r1-coords, charges * erf(expnts*r)/r**3)
-            g_mm_ -=  q1 * contract('ix,i->ix', r1-coords, charges * expnts * 2 / np.sqrt(np.pi)
-                              * cp.exp(-expnts**2 * r**2)/r**2)
+            if is_gauss:
+                g_mm_  =  q1 * contract('ix,i->ix', r1-coords, charges * erf(expnts*r)/r**3)
+                g_mm_ -=  q1 * contract('ix,i->ix', r1-coords, charges * expnts * 2 / np.sqrt(np.pi)
+                                  * cp.exp(-expnts**2 * r**2)/r**2)
+            else:
+                g_mm_  =  q1 * contract('ix,i->ix', r1-coords, charges / r**3)
             g_mm[mask] += g_mm_
             g_qm[i]    -= cp.sum(g_mm_, axis=0)
         g_mm = g_mm.reshape(len(Ls), -1, 3)
@@ -1183,6 +1189,7 @@ class QMMMGrad:
         if mol is None:
             mol = self.mol
         mm_mol = self.base.mm_mol
+        is_gauss = (mm_mol.charge_model == 'gaussian')
         coords = mm_mol.atom_coords()
         charges = mm_mol.atom_charges()
         Ls = mm_mol.get_lattice_Ls()
@@ -1190,22 +1197,24 @@ class QMMMGrad:
         all_coords = lib.direct_sum('ix+Lx->Lix',
                 mm_mol.atom_coords(), Ls).reshape(-1,3)
         all_charges = np.hstack([mm_mol.atom_charges()] * len(Ls))
-        all_expnts = np.hstack([np.sqrt(mm_mol.get_zetas())] * len(Ls))
         dist2 = all_coords - qm_center
         dist2 = lib.einsum('ix,ix->i', dist2, dist2)
         mask = dist2 <= mm_mol.rcut_hcore**2
         charges = all_charges[mask]
         coords = all_coords[mask]
-        expnts = all_expnts[mask]
+        expnts = np.hstack([np.sqrt(mm_mol.get_zetas())] * len(Ls))[mask] if is_gauss else None
 
         g_mm = np.zeros_like(all_coords)
         for i in range(mol.natm):
             q1 = mol.atom_charge(i)
             r1 = mol.atom_coord(i)
             r = lib.norm(r1-coords, axis=1)
-            g_mm[mask] += q1 * lib.einsum('i,ix,i->ix', charges, r1-coords, erf(expnts*r)/r**3)
-            g_mm[mask] -= q1 * lib.einsum('i,ix,i->ix', charges * expnts * 2 / np.sqrt(np.pi),
-                                          r1-coords, np.exp(-expnts**2 * r**2)/r**2)
+            if is_gauss:
+                g_mm[mask] += q1 * lib.einsum('i,ix,i->ix', charges, r1-coords, erf(expnts*r)/r**3)
+                g_mm[mask] -= q1 * lib.einsum('i,ix,i->ix', charges * expnts * 2 / np.sqrt(np.pi),
+                                              r1-coords, np.exp(-expnts**2 * r**2)/r**2)
+            else:
+                g_mm[mask] += q1 * lib.einsum('i,ix,i->ix', charges, r1-coords, 1.0/r**3)
         g_mm = g_mm.reshape(len(Ls), -1, 3)
         g_mm = np.sum(g_mm, axis=0)
         logger.timer(self, 'grad_nuc_mm', *cput0)

@@ -115,9 +115,15 @@ class QMMMSCF(QMMM):
             if self.mm_mol.charge_model == 'gaussian':
                 from scipy.special import erf
                 expnts = np.sqrt(self.mm_mol.get_zetas())[:, None]
+                safe_r = np.where(r_nuc_ext > 1e-12, r_nuc_ext, 1.0)
+                kernel = np.where(
+                    r_nuc_ext > 1e-12,
+                    erf(expnts * safe_r) / safe_r,
+                    (2.0 / np.sqrt(np.pi)) * expnts,
+                )
                 e_nuc_ext = np.einsum(
                     "qA->",
-                    (nuclear_charges[None, :] * charges[:, None]) * erf(expnts * r_nuc_ext) / r_nuc_ext,
+                    (nuclear_charges[None, :] * charges[:, None]) * kernel,
                 )
             elif self.mm_mol.charge_model == 'point':
                 e_nuc_ext = np.einsum("qA->", (nuclear_charges[None, :] * charges[:, None]) / r_nuc_ext)
@@ -412,11 +418,12 @@ class QMMMGrad:
             _, gmm = self._get_mm_grad_pair(dm, mol)
             return gmm
 
+        dm2 = dm[0] + dm[1] if getattr(dm, 'ndim', 2) == 3 else dm
         coords = mm_mol.atom_coords()
         charges = mm_mol.atom_charges()
         expnts = mm_mol.get_zetas()
 
-        return int1e_grids_ip2(mol, coords, dm = dm, charge_exponents = expnts).T.get() * charges[:, None]
+        return int1e_grids_ip2(mol, coords, dm = dm2, charge_exponents = expnts).T.get() * charges[:, None]
 
     contract_hcore_mm = grad_hcore_mm
 
@@ -434,9 +441,12 @@ class QMMMGrad:
         if self.base.mm_mol.charge_model == 'gaussian':
             from scipy.special import erf
             expnts = np.sqrt(self.base.mm_mol.get_zetas())[:, None]
-            factor = (
-                erf(expnts * r_nuc_ext) / r_nuc_ext**3
-                - (2.0 * expnts / np.sqrt(np.pi)) * np.exp(-(expnts * r_nuc_ext)**2) / r_nuc_ext**2
+            safe_r = np.where(r_nuc_ext > 1e-12, r_nuc_ext, 1.0)
+            factor = np.where(
+                r_nuc_ext > 1e-12,
+                erf(expnts * safe_r) / safe_r**3
+                - (2.0 * expnts / np.sqrt(np.pi)) * np.exp(-(expnts * safe_r)**2) / safe_r**2,
+                0.0,
             )
         elif self.base.mm_mol.charge_model == 'point':
             factor = 1.0 / r_nuc_ext**3
@@ -465,9 +475,12 @@ class QMMMGrad:
         if mm_mol.charge_model == 'gaussian':
             from scipy.special import erf
             expnts = np.sqrt(mm_mol.get_zetas())[:, None]
-            factor = (
-                erf(expnts * r_nuc_ext) / r_nuc_ext**3
-                - (2.0 * expnts / np.sqrt(np.pi)) * np.exp(-(expnts * r_nuc_ext)**2) / r_nuc_ext**2
+            safe_r = np.where(r_nuc_ext > 1e-12, r_nuc_ext, 1.0)
+            factor = np.where(
+                r_nuc_ext > 1e-12,
+                erf(expnts * safe_r) / safe_r**3
+                - (2.0 * expnts / np.sqrt(np.pi)) * np.exp(-(expnts * safe_r)**2) / safe_r**2,
+                0.0,
             )
         elif mm_mol.charge_model == 'point':
             factor = 1.0 / r_nuc_ext**3

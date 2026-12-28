@@ -583,6 +583,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         else:
             dm_oo = _dm_oo_from_b_mo(dfobj_cache, b_mo_full, aux_sorting, verbose=log)
         b_mo_full = None
+        if not getattr(dfobj_cache, '_retain_cderi', False) and get_avail_mem(exclude_memory_pool=True) < 16e9:
+            dfobj_cache._aux_coef_device = None
         blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
         if shared:
             blksize = min(blksize, 64)
@@ -712,7 +714,12 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         getattr(dfobj_cache, 'cderi_dtype', None) in (np.float32, np.int16) and
         os.environ.get('GPU4PYSCF_KGRAD_FP32', '1') == '1'
     )
-    _use_kgrad_sbf16 = bool(_use_kgrad_f32 and os.environ.get('GPU4PYSCF_KGRAD_SPLIT_BF16', '1') == '1')
+    _use_kgrad_sbf16 = bool(
+        _use_kgrad_f32 and
+        os.environ.get('GPU4PYSCF_KGRAD_SPLIT_BF16', '1') == '1' and
+        float(cp.max(cp.abs(dm_factor_l))) < 20.0 and
+        (dm_factor_r is dm_factor_l or float(cp.max(cp.abs(dm_factor_r))) < 20.0)
+    )
     _use_kgrad_sfp16 = bool(_use_kgrad_sbf16 or (_use_kgrad_f32 and os.environ.get('GPU4PYSCF_KGRAD_SPLIT_FP16', '0') == '1'))
     _use_kgrad_stf32 = bool(not _use_kgrad_sfp16 and _use_kgrad_f32 and os.environ.get('GPU4PYSCF_KGRAD_SPLIT_TF32', '1') == '1')
     _kgrad_smode = int(os.environ.get('GPU4PYSCF_KGRAD_SGEMM_MODE', '0'))
@@ -1578,6 +1585,13 @@ class Gradients(rhf_grad.Gradients):
                     dm, j_factor, 0, hermi=hermi, verbose=verbose)
             return ejk
         mol = mf.with_df.mol
+        if j_factor != 0 and k_factor != 0 and getattr(mf.with_df, 'j_auxbasis', None) is not None:
+            # Separate J and K gradients when a distinct j_auxbasis is configured.
+            ej = self.jk_energy_per_atom(dm, j_factor, 0, hermi=hermi, verbose=verbose)
+            ek = self.jk_energy_per_atom(
+                dm, 0, k_factor, omega=omega, lr_factor=lr_factor,
+                sr_factor=sr_factor, hermi=hermi, verbose=verbose)
+            return ej + ek
         if k_factor == 0 and getattr(mf.with_df, 'j_auxbasis', None) is not None:
             auxmol = getattr(mf.with_df, '_j_auxmol', None)
             if auxmol is None:

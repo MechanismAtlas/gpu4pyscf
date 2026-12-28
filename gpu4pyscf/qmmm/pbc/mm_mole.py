@@ -83,8 +83,8 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
             rcut_ewald = min_height * 0.5
             logger.warn(self, "Setting rcut_ewald to be half minimum cell height")
         if rcut_hcore is None:
-            rcut_hcore = float(numpy.linalg.norm(numpy.sum(a, axis=0))) / 2.0
-            logger.warn(self, "Setting rcut_hcore to be half box diagonal")
+            rcut_hcore = min_height * 0.5
+            logger.warn(self, "Setting rcut_hcore to be half minimum cell height")
         # rcut_ewald has to be < min cell height cuz my get_lattice_Ls only considers nearest cell
         assert rcut_ewald < min_height, "Only rcut_ewald < min cell height implemented"
         self.rcut_ewald = rcut_ewald
@@ -118,11 +118,11 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
 
         eta, _ = self.get_ewald_params()
         e = self.precision
-        Q = numpy.sum(self.atom_charges()**2)
+        Q = max(float(numpy.sum(self.atom_charges()**2)), 1.0)
         L = self.vol**(1/3)
         kmax = numpy.sqrt(3)*eta/2/numpy.pi * numpy.sqrt(lambertw( 4*Q**(2/3)/3/numpy.pi**(2/3)/L**2/eta**(2/3) / e**(4/3) ).real)
         a_norms = numpy.linalg.norm(self.lattice_vectors(), axis=1)
-        self.mesh = numpy.ceil(a_norms * kmax).astype(int) * 2 + 1
+        self.mesh = numpy.maximum(numpy.ceil(a_norms * kmax).astype(int) * 2 + 1, 3)
 
         self._built = True
 
@@ -141,14 +141,15 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         if precision is None:
             precision = self.precision
         e = precision
-        Q = numpy.sum(self.atom_charges()**2)
+        Q = max(float(numpy.sum(self.atom_charges()**2)), 1.0)
         ew_eta = 1 / ew_cut * numpy.sqrt(lambertw(1/e*numpy.sqrt(Q/2/self.vol)).real)
         return ew_eta, ew_cut
 
     def get_ewald_pot(self, coords1, coords2=None, charges2=None, zetas2=None):
         assert self.dimension == 3
         assert (coords2 is None and charges2 is None) or \
-            (coords2 is not None and charges2 is not None and zetas2 is not None)
+            (coords2 is not None and charges2 is not None and
+             (self.charge_model != 'gaussian' or zetas2 is not None))
         coords1 = cp.asarray(coords1)
         if coords2 is not None:
             coords2 = cp.asarray(coords2)
@@ -201,10 +202,10 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
             r[r<1e-16] = 1e100
             rmax_qm = max(cp.linalg.norm(coords1 - cp.mean(coords1, axis=0), axis=-1))
 
-            # substract the real-space Coulomb within rcut_hcore
-            mask = dist2 <= self.rcut_hcore**2
-            Tij, Tija, Tijab = get_multipole_tensors_pp(R[:,mask], [0,1,2], r[:,mask])
+            # subtract the real-space Coulomb already included in hcore/QM-QM
             if all_charges2 is not None:
+                mask = dist2 <= self.rcut_hcore**2
+                Tij, Tija, Tijab = get_multipole_tensors_pp(R[:,mask], [0,1,2], r[:,mask])
                 charges = all_charges2[mask]
                 # ew0 = -d^2 E / dQi dqj qj
                 # ew1 = -d^2 E / dDia dqj qj
@@ -216,10 +217,13 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
                 # qm quad - mm pc
                 ewovrl2[i0:i1] += -contract('j,ijab->iab', charges, Tijab) / 3
             else:
-                # NOTE a too small rcut_hcore truncates QM atoms, while this correction
-                # should be applied to all QM pairs regardless of rcut_hcore
-                # NOTE this is now checked in get_hcore
-                #assert r[:,mask].shape[0] == r[:,mask].shape[1]   # real-space should not see qm images
+                # Subtract exactly the central-cell (L=0) QM-QM interactions,
+                # consistent with grad_ewald in qmmm/pbc/itrf.py and independent
+                # of rcut_hcore (so QM images never leak in and no QM atom is truncated).
+                R0 = coords1[i0:i1, None, :] - coords1[None, :, :]
+                r0 = cp.linalg.norm(R0, axis=-1)
+                r0[r0 < 1e-16] = 1e100
+                Tij, Tija, Tijab = get_multipole_tensors_pp(R0, [0,1,2], r0)
                 # ew00 = -d^2 E / dQi dQj
                 # ew01 = -d^2 E / dQi dDja
                 # ew11 = -d^2 E / dDia dDjb
@@ -228,6 +232,7 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
                 ewovrl01[i0:i1] +=  Tija
                 ewovrl11[i0:i1] +=  Tijab
                 ewovrl02[i0:i1] += -Tijab / 3
+                R0 = r0 = None
 
             # difference between MM gaussain charges and MM point charges
             if all_charges2 is not None and self.charge_model == 'gaussian':

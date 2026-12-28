@@ -159,7 +159,7 @@ extern "C" int GDFT_becke_response(double *out, const double *q_xyz, const doubl
                                    const double *weights, const int *owner, const double *atom,
                                    const double *parameters, int ng, int n, cudaStream_t stream) {
     using namespace moving_weights;
-    if (n < 1 || n > 256 || ng < 1)
+    if (n < 1 || n > 512 || ng < 1)
         return 1;
     int pitch = (n + 15) / 16 * 16;
     int count = sycl::max(1, 128 / pitch);
@@ -173,7 +173,7 @@ extern "C" int GDFT_becke_response(double *out, const double *q_xyz, const doubl
         stream.submit([&](sycl::handler &h) {
             sycl::local_accessor<double, 1> numbers(2 * block + (block / 16) * 3, h);
             h.parallel_for(
-                sycl::nd_range<1>(ngroup * block, block),
+                sycl::nd_range<1>(size_t(ngroup) * size_t(block), size_t(block)),
                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                     auto sg = it.get_sub_group();
                     int local = it.get_local_linear_id();
@@ -181,7 +181,7 @@ extern "C" int GDFT_becke_response(double *out, const double *q_xyz, const doubl
                     int i = local - k * pitch;
                     int g = it.get_group_linear_id() * count + k;
                     int own = g < ng ? owner[g] : -1;
-                    bool active = own >= 0 && own < n;
+                    bool active = own >= 0 && own < n && weights[g] != 0. && rhs[g] != 0.;
                     auto buf = numbers.template get_multi_ptr<sycl::access::decorated::no>().get();
                     double *r = buf + k * pitch;
                     double *w = r + block;
@@ -192,7 +192,7 @@ extern "C" int GDFT_becke_response(double *out, const double *q_xyz, const doubl
                     it.barrier(sycl::access::fence_space::local_space);
                     double prod = 0.;
                     if (i < n && active) {
-                        prod = 1.;
+                        prod = 2.;
                         for (int j = 0; j < n; ++j)
                             prod *= p[j * n + i].switch_ij(ri - r[j]);
                     }
@@ -228,7 +228,7 @@ extern "C" int GDFT_becke_response(double *out, const double *q_xyz, const doubl
                         }
                     }
                     if (i < n && g < ng)
-                        force[g * n + i] = v;
+                        force[size_t(g) * size_t(n) + size_t(i)] = v;
                 });
         });
         return 0;

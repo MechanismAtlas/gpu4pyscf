@@ -801,6 +801,12 @@ class _Subpanels:
             self._release(self._slot)
         self._owners = ()
 
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def _bind(self, opt, grids, rows, buffers, gradient):
         mol = opt._sorted_mol
         n, occ = map(int, buffers[2].shape)

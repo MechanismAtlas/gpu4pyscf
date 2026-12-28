@@ -68,7 +68,16 @@ extern "C" void onemkl_dgemm(int transa, int transb, long m, long n, long k,
                              double alpha, const double* a, long lda,
                              const double* b, long ldb,
                              double beta, double* c, long ldc) {
+  if (m <= 0 || n <= 0) return;
   auto queue = *sycl_get_queue();
+  if (k <= 0) {
+    if (beta == 1.0) return;
+    queue.parallel_for(sycl::range<2>(size_t(n), size_t(m)), [=](sycl::id<2> idx) {
+      size_t off = idx[0] * size_t(ldc) + idx[1];
+      c[off] = (beta == 0.0) ? 0.0 : beta * c[off];
+    });
+    return;
+  }
   oneapi::mkl::blas::column_major::gemm(queue, _mkl_op(transa), _mkl_op(transb),
                                         m, n, k, alpha, a, lda, b, ldb,
                                         beta, c, ldc);
@@ -483,9 +492,10 @@ extern "C" int onemkl_zpotrf(int n,
   return 0;
 }
 
-// Each in-flight solve owns an independent in-order queue in the original
-// USM context. The caller retains all three buffers until finish returns.
-#include <future>
+// Submit syevd directly onto the single master in-order queue and return its
+// SYCL event so the main thread overlaps host setup with GPU execution without
+// spawning a second sycl::queue or waiting off-thread (avoids the libsycl
+// scheduler pthread_rwlock deadlock documented in cupy/cuda.py).
 #include <memory>
 
 extern "C" int64_t onemkl_dsyevd_workspace(int n) {
@@ -500,30 +510,21 @@ extern "C" int64_t onemkl_dsyevd_workspace(int n) {
 extern "C" void *onemkl_dsyevd_start(int n, double *a, double *w, double *tmp,
                                        int64_t size) {
     try {
-        auto parent = *sycl_get_queue();
-        auto ready = parent.ext_oneapi_submit_barrier();
-        return new std::future<void>(std::async(std::launch::async, [=]() mutable {
-            sycl::queue q(parent.get_context(), parent.get_device(),
-                          sycl::property::queue::in_order{});
-            ready.wait_and_throw();
-            try {
-                oneapi::mkl::lapack::syevd(
-                    q, oneapi::mkl::job::vec, oneapi::mkl::uplo::lower,
-                    n, a, n, w, tmp, size).wait_and_throw();
-            } catch (...) {
-                q.wait();
-                throw;
-            }
-        }));
+        auto *q = sycl_get_queue();
+        if (!q) return nullptr;
+        sycl::event ev = oneapi::mkl::lapack::syevd(
+            *q, oneapi::mkl::job::vec, oneapi::mkl::uplo::lower,
+            n, a, n, w, tmp, size);
+        return new sycl::event(std::move(ev));
     } catch (const std::exception &) {
         return nullptr;
     }
 }
 
 extern "C" int onemkl_dsyevd_finish(void *handle) {
-    std::unique_ptr<std::future<void>> result(static_cast<std::future<void> *>(handle));
+    std::unique_ptr<sycl::event> ev(static_cast<sycl::event *>(handle));
     try {
-        result->get();
+        if (ev) ev->wait_and_throw();
         return 0;
     } catch (...) {
         return 1;

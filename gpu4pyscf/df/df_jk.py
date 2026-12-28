@@ -819,7 +819,8 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         occupied_fit = fit_work = split_fit = fitted = None
         capture = getattr(dfobj, '_capture_occupied_fit', False)
         field = getattr(dfobj, '_field_exchange', None)
-        use_field = (field is not None and field.enabled and field.reference is not None
+        use_field = (field is not None and field.enabled and not getattr(field, 'disabled', False)
+                     and field.reference is not None
                      and sparse is not None and sparse.can_split and not sparse.direct
                      and blksize == sparse.block == 64 and cderi_dt == numpy.float32
                      and update is None and _use_split_fp16 and not _use_occ_ri_k
@@ -867,7 +868,10 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
         _fp16_sc_c = 1.0
         _fp16_sc_fl = {}
         _fp16_sc_r = {}
-        _fp16_sync_each = (os.environ.get('GPU4PYSCF_K_SFP16_SYNC_EACH', '0') == '1')
+        _fp16_sync_each = (
+            os.environ.get('GPU4PYSCF_K_SFP16_SYNC_EACH', '0') == '1' or
+            getattr(dfobj, '_fp16_sync_each_fallback', False)
+        )
         # Only complete, single-density, restricted K builds can share a
         # reference. Coarse and row-selected predictors have their own order.
         save_gram = center = aligned = rotation = None
@@ -1325,7 +1329,9 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 vk = fitted.symmetric()
                 if vk is None:
                     # Reject a nonfinite or unrepresentable split action.
-                    # Rebuild the whole matrix, never a mixture of panels.
+                    # Disable fitted exchange for the rest of this solve so
+                    # subsequent cycles do not thrash on the same overflow.
+                    field.disabled = True
                     dfobj._field_exchange = None
                     return None
                 field.used = True
@@ -1353,6 +1359,11 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                 vkc64 = vk_cross.astype(numpy.float64)
                 vk += vkc64 + vkc64.transpose(0, 1, 3, 2)
                 vk_cross = vkc64 = None
+                # Block-0 FP16 pre-scaling can overflow on a later heteronuclear
+                # or heavy-element block. Verify finiteness and signal retry.
+                if _use_split_fp16 and not _fp16_sync_each and not bool(cp.all(cp.isfinite(vk))):
+                    dfobj._fp16_sync_each_fallback = True
+                    return None
             elif cderi_dt != numpy.float64:
                 vk = vk.astype(numpy.float64)
             if _used_syrk:
@@ -1628,6 +1639,10 @@ def get_j(dfobj, dm, hermi=1):
             setattr(dfobj, cd_attr, (v[:, keep] / cp.sqrt(w[keep]), 'eig'))
 
     dm_shape = dm.shape
+    if j_auxbasis is not None and dm.ndim == 3 and len(dm) > 1:
+        # Handle multi-DM inputs with a separate j_auxbasis cleanly via j_engine
+        # rather than falling back to k_auxbasis's dfobj.intopt.
+        return cp.stack([get_j(dfobj, dm[i], hermi=hermi) for i in range(len(dm))], axis=0)
     intopt = getattr(dfobj, j_eng_attr, None)
     use_j_engine = (dm.ndim == 2 or len(dm) == 1)
     if use_j_engine:

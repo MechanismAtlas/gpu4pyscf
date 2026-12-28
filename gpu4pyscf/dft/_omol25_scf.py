@@ -100,7 +100,7 @@ class _DevicePulay:
             return None
         n, m = x.shape
         nocc = getattr(source, '_closed_shell', 0)
-        if not 0 < nocc < m <= n <= 4096 or s.shape != (n, n):
+        if not 0 < nocc < m <= n <= 6144 or s.shape != (n, n):
             return None
         need = 8 * (owner.space * (n*(n+1) + m*(m+1))//2
                     + (n+2*m)*nocc + m*m + 4*n*n)
@@ -127,7 +127,7 @@ class _DevicePulay:
         if c is None or c.dtype != np.float64 or c.shape != (n, self.nocc):
             return None
         if (c.strides[1] != 8 or c.strides[0] % 8 or
-                not self.nocc*8 <= c.strides[0] <= 4096*8):
+                not self.nocc*8 <= c.strides[0] <= 6144*8):
             c = cp.ascontiguousarray(c)
         fock = cp.ascontiguousarray(f)
         out = cp.empty_like(fock)
@@ -618,7 +618,7 @@ def _eigenpair_check(kernel, a, w, v, overlap):
     import ctypes as ct
 
     n = len(w)
-    if (not 1 <= n <= 4096 or w.dtype != np.float64 or w.shape != (n,)
+    if (not 1 <= n <= 6144 or w.dtype != np.float64 or w.shape != (n,)
             or w.strides != (8,) or not getattr(w.data, 'ptr', 0) or w.data.ptr % 8):
         return False
     am, vm = _eigenpair_layout(a, n), _eigenpair_layout(v, n)
@@ -681,7 +681,7 @@ def _async_eigh_size(n, *, exchange=False):
     # With the first exchange fit on a concurrent queue, PVC can return
     # nonorthogonal vectors even at the next multiple of 128. A 256-wide
     # alignment reduces retries. Check every physical eigenpair as usual.
-    if exchange and 3072 <= n <= 4096:
+    if exchange and 3072 <= n <= 6144:
         return (n + 255) // 256 * 256
     return n
 
@@ -935,7 +935,7 @@ def _positive_shift(vv, shift):
 
     n = len(vv)
     check = getattr(libonemkl, 'onemkl_positive_shift', None)
-    if (check is None or not 256 <= n <= 4096 or vv.shape != (n, n)
+    if (check is None or not 256 <= n <= 6144 or vv.shape != (n, n)
             or vv.dtype != np.float64 or not vv.flags.c_contiguous):
         return False
     # Normalized matrix, Gram matrix, diagonal and reduction scratch.
@@ -959,7 +959,7 @@ def _host_ritz(u, top, bottom):
 
     driver = getattr(libonemkl, 'onemkl_occupied_ritz', None)
     v, n = u.shape
-    if (driver is None or not 0 < n <= 384 or not 0 < v <= 16384
+    if (driver is None or not 0 < n <= 768 or not 0 < v <= 16384
             or bottom.shape != u.shape or top.shape != (n, n)
             or any(x.dtype != np.float64 or not x.flags.c_contiguous
                    for x in (u, top, bottom))):
@@ -986,7 +986,7 @@ def _native_occupied(h, ref, nocc, tol, maxiter):
         return NotImplemented
     m, n = map(int, ref.shape)
     o = int(nocc)
-    if (not (512 <= n <= 4096 and n <= m <= 4608 and 1 <= o <= 384 and o < n)
+    if (not (512 <= n <= 6144 and n <= m <= 8192 and 1 <= o <= 768 and o < n)
             or h.shape != (m, m) or ref.dtype != np.float64 or h.dtype != np.float64
             or not (h.flags.c_contiguous or h.flags.f_contiguous)
             or not ref.flags.c_contiguous):

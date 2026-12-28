@@ -179,7 +179,7 @@ extern "C" int exchange_fill_contracted(int bra, const int *bas, const double *e
             case 32: fill<32>(*q, a, counts); break;
             default: return 1;
         }
-        q->wait_and_throw();
+        // In-order SYCL queue preserves ordering without stalling the host pipeline.
     } catch (const std::exception &e) {
         std::fprintf(stderr, "Contracted exchange fill failed (%s)\n", e.what());
         return 2;

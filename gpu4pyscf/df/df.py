@@ -96,6 +96,18 @@ class DF(lib.StreamObject):
             self.auxmol = None
             self._auxbasis = x
 
+    @property
+    def j_auxbasis(self):
+        return getattr(self, '_j_auxbasis', None)
+    @j_auxbasis.setter
+    def j_auxbasis(self, x):
+        if getattr(self, '_j_auxbasis', None) != x:
+            self._j_auxbasis = x
+            self._j_auxmol = None
+            self._j_engine_j = None
+            self._cd_j2c_j = None
+            self._inc_j_cache = None
+
     to_gpu = utils.to_gpu
     device = utils.device
 
@@ -225,6 +237,16 @@ class DF(lib.StreamObject):
             Exchange matrices. The returned object has the same shape as the input
             density matrices. Returns ``None`` if ``with_k`` is ``False``.
         '''
+        if self.j_auxbasis is not None and with_j:
+            assert omega is None or omega == 0
+            vj = df_jk.get_j(self, dm, hermi)
+            if not with_k:
+                return vj, None
+            with self.range_coulomb(omega, lr_factor, sr_factor) as dfobj:
+                _, vk = df_jk.get_jk(dfobj, dm, hermi, False, True,
+                                     omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)
+            return vj, vk
+
         if not with_k and self._cderi is None:
             assert omega is None or omega == 0
             return df_jk.get_j(self, dm, hermi), None
@@ -560,6 +582,8 @@ class DF(lib.StreamObject):
         self._occupied_fit = None
         self._exchange_response = None
         self._aux_coef_device = None
+        self._aux_coef_host = None
+        self._centered_gram = None
 
     def reset(self, mol=None):
         '''Reset mol and clean up relevant attributes for scanner mode'''

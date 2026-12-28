@@ -92,15 +92,16 @@ static inline void check_bounds(sycl::queue &q, Grid grid, void *work) {
 // Scale the reciprocal estimate on [1, 2) by an exact power of two.
 // The unweighted path retains the original pair of Newton corrections.
 static inline double weighted_seed(double d) {
-    // PVC puts the high word of a double in element 1. The native
-    // reciprocal of a normalized input is a positive normal float.
+    // Extract the high 32 bits portably (independent of vector lane order).
+    // The native reciprocal of a normalized input is a positive normal float.
     // Combine the two exponents and retain its high 20 fraction bits.
     // 2 * binary64_bias - binary32_bias = 1919.
-    auto hi = sycl::bit_cast<sycl::uint2>(d)[1];
+    std::uint64_t u = sycl::bit_cast<std::uint64_t>(d);
+    std::uint32_t hi = static_cast<std::uint32_t>(u >> 32);
     float m = sycl::bit_cast<float>(((hi & 0xfffffu) << 3) | 0x3f800000u);
     auto bits = sycl::bit_cast<std::uint32_t>(sycl::native::recip(m));
     auto top = 0x77f00000u - (hi & 0x7ff00000u) + (bits >> 3);
-    return sycl::bit_cast<double>(sycl::uint2(0u, top));
+    return sycl::bit_cast<double>(std::uint64_t(top) << 32);
 }
 
 template <bool weighted>

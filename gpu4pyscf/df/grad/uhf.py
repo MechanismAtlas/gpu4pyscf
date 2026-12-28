@@ -51,8 +51,13 @@ def _dm_oo_from_cderi_uhf(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
         if hasattr(dfobj, _attr):
             setattr(dfobj, _attr, None)
     orig_comp_dt = getattr(dfobj, 'cderi_compute_dtype', None)
+    _full_prec = bool(
+        getattr(dfobj, '_full_precision_gradient', False) or
+        getattr(dfobj, '_fp64_exchange_fit', False) or
+        orig_comp_dt == np.float64
+    )
     _raw0 = dfobj._cderi[0].dtype
-    if _raw0 in (np.float32, np.int16):
+    if not _full_prec and _raw0 in (np.float32, np.int16):
         dfobj.cderi_compute_dtype = np.float32
 
     def proc():
@@ -62,17 +67,19 @@ def _dm_oo_from_cderi_uhf(dfobj, dm, hermi, aux_sorting_grad, verbose=None):
         if naux_slice == 0:
             return np.empty((2, 0, nocc, nocc), dtype=np.float64)
         _raw_dt = cderi_sparse.dtype
-        cderi_dt = np.dtype(np.float32 if _raw_dt in (np.float32, np.int16) else np.float64)
+        cderi_dt = np.dtype(np.float64 if _full_prec else (np.float32 if _raw_dt in (np.float32, np.int16) else np.float64))
         fl = cp.asarray(dm_l_h if dm_l_h is not None else dm_l, dtype=cderi_dt, order='C')
         fr = fl if dm_r is dm_l else cp.asarray(
             dm_r_h if dm_r_h is not None else dm_r, dtype=cderi_dt, order='C')
         _use_bmo_sfp16 = (
+            not _full_prec and
             _raw_dt in (np.float32, np.int16) and
             isinstance(cderi_sparse, cp.ndarray) and
             getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
             os.environ.get('GPU4PYSCF_K_SPLIT_FP16', '1') == '1'
         )
         _use_bmo_stf32 = (
+            not _full_prec and
             not _use_bmo_sfp16 and
             _raw_dt in (np.float32, np.int16) and
             isinstance(cderi_sparse, cp.ndarray) and
@@ -271,6 +278,7 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             auxvec = dm_oo.trace(axis1=2, axis2=3).sum(axis=0)
         if get_avail_mem(exclude_memory_pool=True) < 16e9:
             dfobj_cache._cderi = None
+            dfobj_cache._aux_coef_device = None
             cp.get_default_memory_pool().free_all_blocks()
     else:
         eval_j3c, aux_sorting, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
@@ -482,6 +490,12 @@ class Gradients(uhf_grad.Gradients):
                     dm, j_factor, 0, hermi=hermi, verbose=verbose)
             return ejk
         mol = mf.with_df.mol
+        if j_factor != 0 and k_factor != 0 and getattr(mf.with_df, 'j_auxbasis', None) is not None:
+            ej = self.jk_energy_per_atom(dm, j_factor, 0, hermi=hermi, verbose=verbose)
+            ek = self.jk_energy_per_atom(
+                dm, 0, k_factor, omega=omega, lr_factor=lr_factor,
+                sr_factor=sr_factor, hermi=hermi, verbose=verbose)
+            return ej + ek
         if k_factor == 0 and getattr(mf.with_df, 'j_auxbasis', None) is not None:
             auxmol = getattr(mf.with_df, '_j_auxmol', None)
             if auxmol is None:

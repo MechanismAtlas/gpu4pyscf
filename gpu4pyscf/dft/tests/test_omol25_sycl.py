@@ -5301,10 +5301,10 @@ class DeviceKernels(unittest.TestCase):
         from gpu4pyscf.dft import _omol25_scf as solver
         size = solver._async_eigh_size
         for n in (127, 128, 129, 2047, 2048, 3071, 3072, 3073, 3363, 3456,
-                  3584, 4095, 4096, 4097):
+                  3584, 4095, 4096, 4097, 6144, 6145):
             old = (n + 127) // 128 * 128 if 128 <= n < 2048 else n
             self.assertEqual(size(n), old)
-            target = (n + 255) // 256 * 256 if 3072 <= n <= 4096 else old
+            target = (n + 255) // 256 * 256 if 3072 <= n <= 6144 else old
             self.assertEqual(size(n, exchange=True), target)
         # Include a negative eigenvalue and an off-diagonal block that
         # puts the spectral radius above the largest diagonal entry.

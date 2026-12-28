@@ -636,8 +636,11 @@ def _deferred_release(mem):
                         dev_id, blocking=True,
                         target_bytes=0 if tbytes <= _DEFER_FREE_FLUSH_BYTES * 2 else min(tbytes // 2, _DEFER_FREE_REAP_HIGH_WATER // 2))
             elif len(batch) >= _DEFER_FREE_OFFTHREAD_CAP:
-                del batch[:-_DEFER_FREE_BATCH]
-                ds["bytes"] = sum(int(getattr(m, "nbytes", 0)) for m in batch)
+                # Never eagerly free USM buffers from an off-scheduler thread
+                # without a device barrier (use-after-free hazard on in-flight
+                # kernels). Leave them queued for the main scheduler-safe thread
+                # to flush and reap safely at the next allocation or sync.
+                pass
 
 
 def _register_deferred_free(arr):
@@ -874,13 +877,16 @@ def _wrap_with_master_queue(mod, names):
         wrapper.__wrapped__ = orig
         setattr(mod, name, wrapper)
 
-# dpnp copies to Fortran storage *inside* eigh, then attaches a Python
-# keep-alive task to that copy. oneMKL can wait for it from sytrd while
-# holding the GIL. Drain at the extension boundary, after the copy, and
-# only for these blocking drivers. BLAS submissions must stay asynchronous.
+# dpnp copies to Fortran storage *inside* LAPACK drivers, then attaches a
+# Python keep-alive host task to that copy. oneMKL can wait for the in-order
+# queue while holding the Python GIL (e.g. sytrd/potrf/getrf info checks).
+# Drain at the extension boundary for all blocking LAPACK drivers; keep BLAS
+# submissions asynchronous.
 _DPNP_NATIVE_BLOCKING = {
     "dpnp.backend.extensions.lapack._lapack_impl": (
-        "_heevd", "_heevd_batch", "_syevd", "_syevd_batch",
+        "_geqrf", "_gesv", "_gesvd", "_getrf", "_getri_batch", "_getrs",
+        "_heevd", "_heevd_batch", "_orgqr", "_potrf", "_syevd", "_syevd_batch",
+        "_ungqr",
     ),
 }
 

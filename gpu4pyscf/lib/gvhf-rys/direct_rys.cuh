@@ -105,7 +105,7 @@ __device__ __forceinline__ void low_order(double x, double a, double ratio, doub
         double inv = 1. / (m0 * m2 - m1 * m1);
         double s = (m0 * m3 - m1 * m2) * inv;
         double v = (m1 * m3 - m2 * m2) * inv;
-        double d = sqrt(s * s - 4 * v);
+        double d = sqrt(fmax(0., s * s - 4 * v));
         double r1 = .5 * (s + d);
         double w0 = (r1 * m0 - m1) / d;
         rw[0] = .5 * (s - d);
@@ -145,7 +145,7 @@ __device__ __forceinline__ void cubic(double x, double a, double ratio, double s
     double c = (s + A) / 3.;
     double coef = v + A * s - B;
     double w = c * c - coef / 3.;
-    double e = sqrt(w);
+    double e = sqrt(fmax(0., w));
     double r = (c * (c * c - .5 * coef) + .5 * (A * v - B * u)) / (e * w);
     // Reflect the cubic if necessary. For |r| <= 1 the largest
     // positive root lies in [sqrt(3), 2], away from the other two.
@@ -159,7 +159,7 @@ __device__ __forceinline__ void cubic(double x, double a, double ratio, double s
         z -= residual * slope / (slope * slope - 3. * z * residual);
     }
     double rr = e * z;
-    double delta = sqrt(12. * w - 3. * rr * rr);
+    double delta = sqrt(fmax(0., 12. * w - 3. * rr * rr));
     double r0 = c + (r < 0. ? -rr : -.5 * (rr + delta));
     double r1 = c + (r < 0. ? .5 : -.5) * (rr - delta);
     double r2 = c + (r < 0. ? .5 * (rr + delta) : rr);

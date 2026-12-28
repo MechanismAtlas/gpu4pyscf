@@ -21,7 +21,7 @@ def _stream():
 
 def supported(mol, grids):
     """Require the same atomic partition as the corresponding quadrature."""
-    return (0 < mol.natm <= 256 and hasattr(libgdft, 'GDFT_becke_response')
+    return (0 < mol.natm <= 512 and hasattr(libgdft, 'GDFT_becke_response')
             and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
             and getattr(grids, 'weights', None) is not None
             and len(grids.weights) > 0
@@ -59,8 +59,11 @@ class GridResponse:
             return 0
         libgdft.VXC_vv10_move_workspace.restype = ctypes.c_size_t
         size = libgdft.VXC_vv10_move_workspace(ctypes.c_int(n))
-        budget = min(2 << 30, get_avail_mem(exclude_memory_pool=True) // 16)
+        avail = get_avail_mem(exclude_memory_pool=True)
+        budget = min(2 << 30, avail // 16)
         stripe = min(96, (n + 63) // 64, int(budget) // size)
+        if stripe <= 0 and avail > 2 * size + 24 * n:
+            stripe = 1
         if stripe <= 0:
             raise MemoryError('Insufficient VV10 grid response workspace')
         xyz = cp.empty((n, 3))

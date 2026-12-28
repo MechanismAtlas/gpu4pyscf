@@ -128,7 +128,8 @@ __device__ inline void Work::apply(const RysIntEnvVars &envs, const RysDesc &rys
     int ao0 = envs.ao_loc[start] - envs.ao_loc[nbas] - offset;
     for (int t = threadIdx_x; t < (hi - lo) * width; t += blockDim_x) {
         int p = lo + t / width, k = t % width;
-        int ij = indices[p], ish = ij / nbas, jsh = ij - nbas * ish;
+        uint32_t ij = indices[p];
+        int ish = int(ij / uint32_t(nbas)), jsh = int(ij - uint32_t(nbas) * uint32_t(ish));
         const int *i = bas + ish * BAS_SLOTS, *j = bas + jsh * BAS_SLOTS;
         const double *ri = env + i[PTR_BAS_COORD], *rj = env + j[PTR_BAS_COORD];
         double dx = rj[0] - ri[0], dy = rj[1] - ri[1], dz = rj[2] - ri[2];

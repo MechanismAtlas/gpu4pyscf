@@ -1034,11 +1034,16 @@ def _tau_grad_dot_(ao, wv, accumulate=False, buf=None, out=None):
 def get_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
                           max_memory=2000, verbose=None):
     '''Full response including the response of the grids'''
-    if (num_devices == 1 and getattr(ni, '_device_wb97mv', False)
+    if (num_devices == 1 and hermi == 1 and getattr(ni, '_device_wb97mv', False)
             and isinstance(xc_code, str) and xc_code.lower() == 'wb97m-v'
-            and getattr(dms, 'ndim', None) == 2 and hasattr(dms, 'mo_occ')):
+            and getattr(dms, 'ndim', None) == 2
+            and getattr(dms, 'mo_coeff', None) is not None
+            and hasattr(dms, 'mo_occ')):
         from gpu4pyscf.grad._grid_response import GridResponse, supported
-        if supported(mol, grids):
+        from gpu4pyscf.lib.dpnp_helper import libdpnp_helper
+        if (supported(mol, grids)
+                and hasattr(libdpnp_helper, 'mgga_occupied_weights')
+                and hasattr(libdpnp_helper, 'sycl_projected_xc_gradient')):
             return get_exc(ni, mol, grids, xc_code, dms, verbose=verbose,
                            motion=GridResponse(mol, grids))
     log = logger.new_logger(mol, verbose)
