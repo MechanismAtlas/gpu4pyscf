@@ -5483,6 +5483,38 @@ gives commands for both directions. A pass measures agreement with
 the specified PySCF reference. The
 [published-label discrepancy](COMPATIBILITY.md) remains open.
 
+### Sensitivity to the starting field
+
+On the same geometry, [field_order.py](README.md#check-sensitivity-to-the-starting-field)
+repeated the six-field check in 12 orders on a second node. All 72
+evaluations passed. The largest QM force difference at a fixed
+target was 0.458 meV/Å among 36 pairs with the same starting field
+and 6.843 meV/Å among 360 pairs with different starts. The latter
+group had 47 differences of at least 5 meV/Å. Pairs share samples.
+
+Four separate diagnostic launches tested how much of this difference
+could be reduced. Each used the same 12 orders and the same starting
+build. The extra iteration required another successful convergence
+check on every follow-up. The VV10 change refreshed the potential once
+on the new density for the 44 follow-ups that would otherwise retain
+the initial value. The other 16 already refreshed it.
+
+| Diagnostic | Mean follow-up, s | Worst QM error vs FP64, meV/Å | Largest QM spread, meV/Å | Pairs ≥5, out of 360 |
+|---|---:|---:|---:|---:|
+| Standard solver with logging | 13.472 | 4.254 | 6.873 | 50 |
+| One extra iteration | 15.998 | 2.424 | 3.814 | 0 |
+| Refresh VV10 | 14.233 | 4.350 | 6.511 | 44 |
+| Both | 16.755 | 2.119 | 3.594 | 0 |
+
+All 288 evaluations passed. With either VV10 schedule, one extra
+iteration reduced the maximum QM error on every one of 60 follow-ups.
+It cost about 2.53 s each. Refreshing VV10 alone left most of the
+spread. These comparisons use the same geometry and six synthetic
+fields. They describe solver sensitivity on that test. Both interventions
+remain outside the default path. The log prefixes were
+`ji656a` through `ji656d` for the diagnostics and `ji656e` for the
+standalone benchmark.
+
 ### Independent default suite
 
 All 69 core tests, 198 additional SYCL tests, ten parity cases and

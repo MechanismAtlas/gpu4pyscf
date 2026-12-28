@@ -137,6 +137,36 @@ If `perturbations.py` already wrote `fp64_d11.npz`, request only
 creation refuses to overwrite an existing file. Every field must converge
 and meet the energy and both force limits independently.
 
+### Check sensitivity to the starting field
+
+A small error against FP64 on every field can coexist with a larger
+difference between two evaluations of the same field. To measure this,
+use all six independent references for the same geometry. Run the 12
+slots in a fresh output directory for each build. Each slot uses a
+separate process and a single call to the public evaluator.
+
+```bash
+out=$(mktemp -d)
+build=$(git rev-parse HEAD)
+for slot in {0..11}; do
+    ZE_AFFINITY_MASK="$slot" ONEAPI_DEVICE_SELECTOR=level_zero:0 \
+        python "$bench/field_order.py" sample "$out" "$bundle" "$refs" "$slot" --build "$build" &
+done
+wait
+python "$bench/field_order.py" report "$out"
+```
+
+Each field appears twice at each position. Every directed pair of
+distinct fields occurs twice as a start and target and twice as
+consecutive entries. The CPU report compares signed energy and force
+errors at the same target. It separates 36 pairs with the same start
+from 360 pairs with different starts. The latter include evaluations
+where the target itself was first. A force spread of 5 meV/Å flags a
+sensitivity worth checking. The pass count and exit status use the
+individual FP64 checks. Give each private build its own identifier.
+The report checks these labels and input fingerprints. It does not
+inspect the loaded libraries.
+
 ## Additional checks
 
 `perturbations.py` supports `gas` and `wide` (indices 0–11), `contacts` (0–95),
