@@ -18,6 +18,7 @@
 '''Non-relativistic UKS analytical nuclear gradients'''
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import numpy as np
 import cupy
 from pyscf import lib
 from pyscf.grad import uks as uks_grad
@@ -338,16 +339,16 @@ def get_exc(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
         _sorted_mol = opt._sorted_mol
         nao = mol.nao
         ngrids_glob = grids.coords.shape[0]
-        nocc = int(max(numpy.count_nonzero(mo_occ_h[0] > 0), numpy.count_nonzero(mo_occ_h[1] > 0)))
+        nocc = int(max(np.count_nonzero(mo_occ_h[0] > 0), np.count_nonzero(mo_occ_h[1] > 0)))
         ao_deriv = 1 if xctype == 'LDA' else 2
         ncomp = 1 if xctype == 'LDA' else (4 if xctype == 'GGA' else 5)
         if xctype == 'NLC':
             raise NotImplementedError('NLC')
         if getattr(grids, '_coords_host_ref', None) is not grids.coords:
-            grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else numpy.asarray(grids.coords)
+            grids._coords_host = grids.coords.get() if hasattr(grids.coords, 'get') else np.asarray(grids.coords)
             grids._coords_host_ref = grids.coords
         if getattr(grids, '_weights_host_ref', None) is not grids.weights:
-            grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else numpy.asarray(grids.weights)
+            grids._weights_host = grids.weights.get() if hasattr(grids.weights, 'get') else np.asarray(grids.weights)
             grids._weights_host_ref = grids.weights
         states = []
         for device_id in range(num_devices):

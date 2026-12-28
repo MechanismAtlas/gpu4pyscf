@@ -775,20 +775,24 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                 dfl_d = cp.asarray(dfl_h, dtype=_kgrad_dt, order='C')
                 dfr_d = dfl_d if dm_factor_r is dm_factor_l else cp.asarray(dfr_h, dtype=_kgrad_dt, order='C')
                 if _use_kgrad_sfp16:
-                    dfl_hi_d = cp.empty(dfl_d.shape, dtype=np.uint16); dfl_lo_d = cp.empty(dfl_d.shape, dtype=np.uint16)
+                    dfl_hi_d = cp.empty(dfl_d.shape, dtype=np.uint16)
+                    dfl_lo_d = cp.empty(dfl_d.shape, dtype=np.uint16)
                     _split_fp16_k(dfl_d, dfl_hi_d, dfl_lo_d)
                     if dm_factor_r is dm_factor_l:
                         dfr_hi_d, dfr_lo_d = dfl_hi_d, dfl_lo_d
                     else:
-                        dfr_hi_d = cp.empty(dfr_d.shape, dtype=np.uint16); dfr_lo_d = cp.empty(dfr_d.shape, dtype=np.uint16)
+                        dfr_hi_d = cp.empty(dfr_d.shape, dtype=np.uint16)
+                        dfr_lo_d = cp.empty(dfr_d.shape, dtype=np.uint16)
                         _split_fp16_k(dfr_d, dfr_hi_d, dfr_lo_d)
                 elif _use_kgrad_stf32:
-                    dfl_hi_d = cp.empty_like(dfl_d); dfl_lo_d = cp.empty_like(dfl_d)
+                    dfl_hi_d = cp.empty_like(dfl_d)
+                    dfl_lo_d = cp.empty_like(dfl_d)
                     _split_tf32_k(dfl_d, dfl_hi_d, dfl_lo_d)
                     if dm_factor_r is dm_factor_l:
                         dfr_hi_d, dfr_lo_d = dfl_hi_d, dfl_lo_d
                     else:
-                        dfr_hi_d = cp.empty_like(dfr_d); dfr_lo_d = cp.empty_like(dfr_d)
+                        dfr_hi_d = cp.empty_like(dfr_d)
+                        dfr_lo_d = cp.empty_like(dfr_d)
                         _split_tf32_k(dfr_d, dfr_hi_d, dfr_lo_d)
                 else:
                     dfl_hi_d = dfl_lo_d = dfr_hi_d = dfr_lo_d = None
@@ -1008,12 +1012,14 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             dfr_k = dfl_k if (dm_factor_l is dm_factor_r) else cp.ascontiguousarray(dm_factor_r, dtype=np.float32)
             mkl_k = cp.cuda.cublas._onemkl()
             if _use_kgrad_sfp16:
-                dfl_hi = cp.empty(dfl_k.shape, dtype=np.uint16); dfl_lo = cp.empty(dfl_k.shape, dtype=np.uint16)
+                dfl_hi = cp.empty(dfl_k.shape, dtype=np.uint16)
+                dfl_lo = cp.empty(dfl_k.shape, dtype=np.uint16)
                 _split_fp16_k(dfl_k, dfl_hi, dfl_lo)
                 if dm_factor_l is dm_factor_r:
                     dfr_hi, dfr_lo = dfl_hi, dfl_lo
                 else:
-                    dfr_hi = cp.empty(dfr_k.shape, dtype=np.uint16); dfr_lo = cp.empty(dfr_k.shape, dtype=np.uint16)
+                    dfr_hi = cp.empty(dfr_k.shape, dtype=np.uint16)
+                    dfr_lo = cp.empty(dfr_k.shape, dtype=np.uint16)
                     _split_fp16_k(dfr_k, dfr_hi, dfr_lo)
                 dmoo_hi_buf = cp.empty((blksize, nocc, nocc), dtype=np.uint16)
                 dmoo_lo_buf = cp.empty((blksize, nocc, nocc), dtype=np.uint16)
@@ -1021,12 +1027,14 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                     t_hi_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
                     t_lo_buf = cp.empty((blksize, nocc, nao), dtype=np.uint16)
             elif _use_kgrad_stf32:
-                dfl_hi = cp.empty_like(dfl_k); dfl_lo = cp.empty_like(dfl_k)
+                dfl_hi = cp.empty_like(dfl_k)
+                dfl_lo = cp.empty_like(dfl_k)
                 _split_tf32_k(dfl_k, dfl_hi, dfl_lo)
                 if dm_factor_l is dm_factor_r:
                     dfr_hi, dfr_lo = dfl_hi, dfl_lo
                 else:
-                    dfr_hi = cp.empty_like(dfr_k); dfr_lo = cp.empty_like(dfr_k)
+                    dfr_hi = cp.empty_like(dfr_k)
+                    dfr_lo = cp.empty_like(dfr_k)
                     _split_tf32_k(dfr_k, dfr_hi, dfr_lo)
                 dmoo_hi_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)
                 dmoo_lo_buf = cp.empty((blksize, nocc, nocc), dtype=np.float32)

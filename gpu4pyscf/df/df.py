@@ -1321,7 +1321,7 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                             out_devs[d][:, bp0:bp1] = cp.asarray(q_h[aux0_d:aux1_d])
                             scale_devs[d][:, b_id] = cp.asarray(sc_h[aux0_d:aux1_d])
 
-            c_devs = c_hi_devs = c_lo_devs = j_hi_devs = j_lo_devs = res_f32_devs = sph_devs = None
+            c_devs = sph_devs = None
             eval_devs = work_devs = tmp_devs = recontract_devs = stage_devs = stage_scale_devs = None
             multi_gpu.synchronize()
             if is_i16:

@@ -654,7 +654,6 @@ class QMMMGrad:
         qm_coords = cp.asarray(self.base.mol.atom_coords())
         mm_charges = cp.asarray(self.base.mm_mol.atom_charges())
         mm_coords = cp.asarray(self.base.mm_mol.atom_coords())
-        aoslices = mol.aoslice_by_atom()
 
         # nuc grad due to qm multipole change due to ovlp change
         qm_multipole_grad = cp.zeros_like(qm_coords)

@@ -164,15 +164,19 @@ class KnownValues(unittest.TestCase):
         h_bohr = 1e-3
         h_ang = h_bohr * bohr
         for ax in range(3):
-            qm_p = qm0.copy(); qm_p[0, ax] += h_ang
-            qm_m = qm0.copy(); qm_m[0, ax] -= h_ang
+            qm_p = qm0.copy()
+            qm_p[0, ax] += h_ang
+            qm_m = qm0.copy()
+            qm_m[0, ax] -= h_ang
             _, ep = eval_e(qm_p, mm_coords)
             _, em = eval_e(qm_m, mm_coords)
             fd_qm = (ep - em) / (2.0 * h_bohr)
             assert abs(g_qm[0, ax] - fd_qm) < 2e-5, f"triclinic g_qm[{ax}]={g_qm[0,ax]} vs fd={fd_qm}"
 
-            mm_p = mm_coords.copy(); mm_p[0, ax] += h_ang
-            mm_m = mm_coords.copy(); mm_m[0, ax] -= h_ang
+            mm_p = mm_coords.copy()
+            mm_p[0, ax] += h_ang
+            mm_m = mm_coords.copy()
+            mm_m[0, ax] -= h_ang
             _, ep = eval_e(qm0, mm_p)
             _, em = eval_e(qm0, mm_m)
             fd_mm = (ep - em) / (2.0 * h_bohr)

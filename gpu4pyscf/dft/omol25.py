@@ -1621,7 +1621,7 @@ def evaluate_omol25(
     # The local DIIS subclass has a reference cycle through its methods.
     # Release the closed-over inputs now so the next independent frame
     # can use the same HBM budget even before cyclic collection runs.
-    del mf, st, mol
+    mf = st = mol = None
     return res
 
 
