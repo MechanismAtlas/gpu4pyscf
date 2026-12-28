@@ -23,16 +23,16 @@ from gpu4pyscf.lib.rys import _get_rys_table, _MIXED
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import splits_by_blocksize
 from gpu4pyscf.lib.cupy_helper import (
-    contract, asarray, ndarray, cholesky, eigh, transpose_sum, get_avail_mem,
+    contract, ndarray, cholesky, eigh, transpose_sum, get_avail_mem,
     fill_symmetric)
 from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.df.int3c2e_bdiv import (
     _split_l_ctr_pattern, argsort_aux, get_ao_pair_loc,
     int2c2e_ip1_per_atom, int3c2e_scheme,
-    SHM_SIZE, LMAX, L_AUX_MAX, THREADS, libvhf_rys, Int3c2eOpt, int2c2e)
+    libvhf_rys, Int3c2eOpt, int2c2e)
 from gpu4pyscf.df import df
-from gpu4pyscf.df.df_jk import factorize_dm, _DFHF
+from gpu4pyscf.df.df_jk import factorize_dm
 from gpu4pyscf.gto.mole import SortedMole, _split_l_ctr_groups
 from gpu4pyscf.scf.jk import _check_rsh_factors
 

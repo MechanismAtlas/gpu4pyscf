@@ -64,6 +64,53 @@ static inline oneapi::mkl::transpose _mkl_op(int t) {
                 : oneapi::mkl::transpose::N;
 }
 
+// Intel oneMKL PVC column_major::gemm silently corrupts outputs when k, lda,
+// or ldb exceeds 2^21 (e.g. ECP gradient contractions with nao > 1448 where
+// K = ldb = nao^2 > 2^21). Recursively peel/chunk along k and large strides
+// at 2^20 so every hardware call stays strictly within safe PVC limits with
+// zero overhead for ordinary GEMMs.
+static constexpr long ONEMKL_PVC_MAX_K = 1L << 20;
+
+template <typename T, typename OutT, typename Fn>
+static void _onemkl_gemm_chunked(int transa, int transb, long m, long n, long k,
+                                 OutT alpha, const T* a, long lda,
+                                 const T* b, long ldb,
+                                 OutT beta, OutT* c, long ldc, Fn&& fn) {
+  if (transb == 0 && ldb > ONEMKL_PVC_MAX_K) {
+    for (long j = 0; j < n; ++j) {
+      for (long k0 = 0; k0 < k; k0 += ONEMKL_PVC_MAX_K) {
+        const long kb = std::min(ONEMKL_PVC_MAX_K, k - k0);
+        const T* ak = a + (transa ? size_t(k0) : size_t(k0) * size_t(lda));
+        const T* bk = b + size_t(j) * size_t(ldb) + size_t(k0);
+        const OutT cur_beta = (k0 == 0) ? beta : OutT(1);
+        _onemkl_gemm_chunked(transa, 0, m, 1, kb, alpha, ak, lda, bk, kb,
+                             cur_beta, c + size_t(j) * size_t(ldc), ldc, fn);
+      }
+    }
+    return;
+  }
+  if (transa != 0 && lda > ONEMKL_PVC_MAX_K) {
+    for (long i = 0; i < m; ++i) {
+      for (long k0 = 0; k0 < k; k0 += ONEMKL_PVC_MAX_K) {
+        const long kb = std::min(ONEMKL_PVC_MAX_K, k - k0);
+        const T* ak = a + size_t(i) * size_t(lda) + size_t(k0);
+        const T* bk = b + (transb ? size_t(k0) * size_t(ldb) : size_t(k0));
+        const OutT cur_beta = (k0 == 0) ? beta : OutT(1);
+        _onemkl_gemm_chunked(transa, transb, 1, n, kb, alpha, ak, kb, bk, ldb,
+                             cur_beta, c + size_t(i), ldc, fn);
+      }
+    }
+    return;
+  }
+  for (long k0 = 0; k0 < k; k0 += ONEMKL_PVC_MAX_K) {
+    const long kb = std::min(ONEMKL_PVC_MAX_K, k - k0);
+    const T* ak = a + (transa ? size_t(k0) : size_t(k0) * size_t(lda));
+    const T* bk = b + (transb ? size_t(k0) * size_t(ldb) : size_t(k0));
+    const OutT cur_beta = (k0 == 0) ? beta : OutT(1);
+    fn(transa, transb, m, n, kb, alpha, ak, lda, bk, ldb, cur_beta, c, ldc);
+  }
+}
+
 extern "C" void onemkl_dgemm(int transa, int transb, long m, long n, long k,
                              double alpha, const double* a, long lda,
                              const double* b, long ldb,
@@ -78,9 +125,15 @@ extern "C" void onemkl_dgemm(int transa, int transb, long m, long n, long k,
     });
     return;
   }
-  oneapi::mkl::blas::column_major::gemm(queue, _mkl_op(transa), _mkl_op(transb),
-                                        m, n, k, alpha, a, lda, b, ldb,
-                                        beta, c, ldc);
+  _onemkl_gemm_chunked<double, double>(
+      transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+      [&](int ta, int tb, long mm, long nn, long kk, double al,
+          const double* aa, long la, const double* bb, long lb,
+          double be, double* cc, long lc) {
+        oneapi::mkl::blas::column_major::gemm(
+            queue, _mkl_op(ta), _mkl_op(tb),
+            mm, nn, kk, al, aa, la, bb, lb, be, cc, lc);
+      });
 }
 
 // Column-major B <- A B with lower triangular A, both FP64. Some PVC
@@ -261,22 +314,37 @@ extern "C" void onemkl_sgemm(int transa, int transb, long m, long n, long k,
                              float alpha, const float* a, long lda,
                              const float* b, long ldb,
                              float beta, float* c, long ldc, int mode) {
+  if (m <= 0 || n <= 0) return;
   auto queue = *sycl_get_queue();
-  if (mode == 1) {
-    oneapi::mkl::blas::column_major::gemm(
-        queue, _mkl_op(transa), _mkl_op(transb),
-        m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
-        oneapi::mkl::blas::compute_mode::float_to_tf32);
-  } else if (mode == 2) {
-    oneapi::mkl::blas::column_major::gemm(
-        queue, _mkl_op(transa), _mkl_op(transb),
-        m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
-        oneapi::mkl::blas::compute_mode::float_to_bf16);
-  } else {
-    oneapi::mkl::blas::column_major::gemm(
-        queue, _mkl_op(transa), _mkl_op(transb),
-        m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+  if (k <= 0) {
+    if (beta == 1.0f) return;
+    queue.parallel_for(sycl::range<2>(size_t(n), size_t(m)), [=](sycl::id<2> idx) {
+      size_t off = idx[0] * size_t(ldc) + idx[1];
+      c[off] = (beta == 0.0f) ? 0.0f : beta * c[off];
+    });
+    return;
   }
+  _onemkl_gemm_chunked<float, float>(
+      transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+      [&](int ta, int tb, long mm, long nn, long kk, float al,
+          const float* aa, long la, const float* bb, long lb,
+          float be, float* cc, long lc) {
+        if (mode == 1) {
+          oneapi::mkl::blas::column_major::gemm(
+              queue, _mkl_op(ta), _mkl_op(tb),
+              mm, nn, kk, al, aa, la, bb, lb, be, cc, lc,
+              oneapi::mkl::blas::compute_mode::float_to_tf32);
+        } else if (mode == 2) {
+          oneapi::mkl::blas::column_major::gemm(
+              queue, _mkl_op(ta), _mkl_op(tb),
+              mm, nn, kk, al, aa, la, bb, lb, be, cc, lc,
+              oneapi::mkl::blas::compute_mode::float_to_bf16);
+        } else {
+          oneapi::mkl::blas::column_major::gemm(
+              queue, _mkl_op(ta), _mkl_op(tb),
+              mm, nn, kk, al, aa, la, bb, lb, be, cc, lc);
+        }
+      });
 }
 
 // Column-major native FP16 (sycl::half) -> FP32 accumulate XMX GEMM (233+ TFLOP/s on PVC).
@@ -284,13 +352,19 @@ extern "C" void onemkl_hgemm_f32(int transa, int transb, long m, long n, long k,
                                  float alpha, const void* a, long lda,
                                  const void* b, long ldb,
                                  float beta, float* c, long ldc) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
   auto queue = *sycl_get_queue();
-  oneapi::mkl::blas::column_major::gemm(
-      queue, _mkl_op(transa), _mkl_op(transb),
-      m, n, k, alpha,
+  _onemkl_gemm_chunked<sycl::half, float>(
+      transa, transb, m, n, k, alpha,
       static_cast<const sycl::half*>(a), lda,
-      static_cast<const sycl::half*>(b), ldb,
-      beta, c, ldc);
+      static_cast<const sycl::half*>(b), ldb, beta, c, ldc,
+      [&](int ta, int tb, long mm, long nn, long kk, float al,
+          const sycl::half* aa, long la, const sycl::half* bb, long lb,
+          float be, float* cc, long lc) {
+        oneapi::mkl::blas::column_major::gemm(
+            queue, _mkl_op(ta), _mkl_op(tb),
+            mm, nn, kk, al, aa, la, bb, lb, be, cc, lc);
+      });
 }
 
 // Column-major native BF16 -> FP32 accumulate XMX GEMM (233+ TFLOP/s on PVC).
@@ -298,13 +372,20 @@ extern "C" void onemkl_bfgemm_f32(int transa, int transb, long m, long n, long k
                                   float alpha, const void* a, long lda,
                                   const void* b, long ldb,
                                   float beta, float* c, long ldc) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
   auto queue = *sycl_get_queue();
-  oneapi::mkl::blas::column_major::gemm(
-      queue, _mkl_op(transa), _mkl_op(transb),
-      m, n, k, alpha,
+  _onemkl_gemm_chunked<oneapi::mkl::bfloat16, float>(
+      transa, transb, m, n, k, alpha,
       static_cast<const oneapi::mkl::bfloat16*>(a), lda,
-      static_cast<const oneapi::mkl::bfloat16*>(b), ldb,
-      beta, c, ldc);
+      static_cast<const oneapi::mkl::bfloat16*>(b), ldb, beta, c, ldc,
+      [&](int ta, int tb, long mm, long nn, long kk, float al,
+          const oneapi::mkl::bfloat16* aa, long la,
+          const oneapi::mkl::bfloat16* bb, long lb,
+          float be, float* cc, long lc) {
+        oneapi::mkl::blas::column_major::gemm(
+            queue, _mkl_op(ta), _mkl_op(tb),
+            mm, nn, kk, al, aa, la, bb, lb, be, cc, lc);
+      });
 }
 
 // Column-major symmetric rank-k update: C <- alpha op(A) op(A)^T + beta C.

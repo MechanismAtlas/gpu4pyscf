@@ -22,11 +22,9 @@ from pyscf.gto.mole import is_au
 from pyscf.data.elements import charge
 from pyscf.lib import param, logger
 from scipy.special import lambertw
-from cupyx.scipy.special import erf, erfc
 from pyscf import lib
 
 import cupy as cp
-from gpu4pyscf.df.df import ALIGNED, MIN_BLK_SIZE
 from gpu4pyscf.lib import cupy_helper
 from gpu4pyscf.qmmm.pbc.tools import get_multipole_tensors_pp, get_multipole_tensors_pg
 

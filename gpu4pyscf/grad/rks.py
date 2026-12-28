@@ -21,15 +21,11 @@ import warnings
 import ctypes
 import numpy
 import cupy
-from pyscf import lib, gto
 from pyscf.grad import rks as rks_grad
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.dft import numint, xc_deriv
-from gpu4pyscf.dft import radi
-from gpu4pyscf.dft import gen_grid
 from gpu4pyscf.lib.cupy_helper import (
-    contract, get_avail_mem, add_sparse, tag_array, sandwich_dot,
-    reduce_to_device, take_last2d, ndarray, batched_vec_norm2)
+    contract, get_avail_mem, add_sparse, tag_array, reduce_to_device, take_last2d, ndarray, batched_vec_norm2)
 from gpu4pyscf.lib import logger
 from gpu4pyscf.__config__ import num_devices
 from gpu4pyscf.dft.numint import NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD

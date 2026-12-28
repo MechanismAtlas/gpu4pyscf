@@ -102,7 +102,7 @@ class SplitOccupiedFit:
         if launch is None or work is None or not _supported():
             return None
         n, occ = coeff[0].shape
-        if (not 3072 <= n <= 4096 or not 32 <= occ <= 512 or occ % 32 or
+        if (not 3072 <= n <= 6144 or not 32 <= occ <= 768 or occ % 32 or
                 not 0. < alpha <= np.finfo(np.float32).max or len(out) < 1):
             return None
         layout = [(c, np.uint16, (n, occ)) for c in coeff]
@@ -249,7 +249,7 @@ class CenteredGram:
         count = (len(source) + block - 1) // block
         size = 2 * count * coeff.size * block
         n, occ = coeff.shape
-        fused = (3072 <= n <= 4096 and 32 <= occ <= 512 and occ % 32 == 0
+        fused = (3072 <= n <= 6144 and 32 <= occ <= 768 and occ % 32 == 0
                  and exchange.can_split and not exchange.direct
                  and hasattr(libdpnp_helper, 'spk_centered_split')
                  and hasattr(libdpnp_helper, 'spk_occupied_fit'))
@@ -513,8 +513,8 @@ class GramWorkspace:
     @staticmethod
     def eligible(exchange):
         return (exchange is not None and not exchange.direct and exchange.can_split
-                and exchange.block == 64 and 3072 <= exchange.nao <= 4096
-                and 32 <= exchange.nocc <= 512 and exchange.nocc % 32 == 0
+                and exchange.block == 64 and 3072 <= exchange.nao <= 6144
+                and 32 <= exchange.nocc <= 768 and exchange.nocc % 32 == 0
                 and hasattr(libdpnp_helper, 'spk_gram_split'))
 
     @classmethod

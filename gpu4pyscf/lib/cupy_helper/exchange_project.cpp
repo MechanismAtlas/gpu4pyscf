@@ -199,7 +199,7 @@ bool pvc_project_exchange(sycl::queue &q, const void *ai, const void *aj, const 
     auto aligned = [](const void *p) { return (reinterpret_cast<uintptr_t>(p) & 63) == 0; };
     // Bound the 2D surface height. Row offsets are multiples of 16 from
     // the same padded exchange layout used by the joint-matrix kernel.
-    if (nl != 64 || n <= 0 || n > 4096 || occ <= 0 || occ > 512 || (!low && out) || !aligned(ai) ||
+    if (nl != 64 || n <= 0 || n > 6144 || occ <= 0 || occ > 768 || (!low && out) || !aligned(ai) ||
         !aligned(aj) || !aligned(bi) || !aligned(bj) || !aligned(high) || !aligned(low) ||
         !aligned(out) || (reinterpret_cast<uintptr_t>(meta) & 15))
         return false;
@@ -226,7 +226,7 @@ extern "C" int spk_gram_split(
     int n, int occ, int nl, float alpha, float scale, int rows_a, int rows_b, size_t a, size_t b,
     size_t keys, size_t dense, size_t hi_size, size_t lo_size, sycl::queue &q) {
     if (!ah || !al || !bh || !bl || !meta || !high || (reference && saved) ||
-        ((reference || saved) && !low) || n < 1 || n > 4096 || occ < 32 || occ > 512 ||
+        ((reference || saved) && !low) || n < 1 || n > 6144 || occ < 32 || occ > 768 ||
         occ % 32 || nl != 64 || rows_a < 16 || rows_b < 16 || rows_a % 16 || rows_b % 16 ||
         rows_a > (1 << 24) || rows_b > (1 << 24) || a != size_t(rows_a) * occ ||
         b != size_t(rows_b) * 64 || a >= (1u << 31) || b >= (1u << 31) ||
@@ -315,7 +315,7 @@ extern "C" int spk_centered_split(
     int n, int occ, int nl, float alpha, float scale, int rows_a, int rows_b, size_t a, size_t b,
     size_t keys, size_t panel, size_t capture, sycl::queue &q) {
     if (!ah || !al || !bh || !bl || !meta || !reference || !mean || !delta || !!high != !!low ||
-        n < 1 || n > 4096 || occ < 32 || occ > 512 || occ % 32 || nl != 64 ||
+        n < 1 || n > 6144 || occ < 32 || occ > 768 || occ % 32 || nl != 64 ||
         rows_a <= 0 || rows_b <= 0 || rows_a % 16 || rows_b % 16 ||
         a != size_t(rows_a) * occ || b != size_t(rows_b) * 64 || a >= (1u << 31) ||
         b >= (1u << 31) || keys != size_t(n) * 4 || panel != size_t(n) * occ * 64 ||
@@ -466,7 +466,7 @@ extern "C" int spk_occupied_fit(const uint16_t *ch, const uint16_t *cl, const ui
                                 int n, int occ, int valid, float alpha, int first, size_t coeff,
                                 size_t panel, size_t scratch, size_t temp, size_t result,
                                 sycl::queue &queue) {
-    if (n <= 0 || n > 4096 || occ <= 0 || occ > 512 || occ % 32 || valid < 1 || valid > 64)
+    if (n <= 0 || n > 6144 || occ <= 0 || occ > 768 || occ % 32 || valid < 1 || valid > 64)
         return 1;
     int pitch = (n + 15) / 16 * 16;
     if (!ch || !cl || !rh || !rl || !packed || !work || !out ||

@@ -17,7 +17,7 @@ import math
 import os
 import numpy as np
 import cupy as cp
-from pyscf.gto.mole import ANG_OF, ATOM_OF, PTR_EXP, PTR_COORD, conc_env
+from pyscf.gto.mole import ANG_OF, ATOM_OF, PTR_EXP, conc_env
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import asarray, transpose_sum, condense
 from gpu4pyscf.gto.mole import SortedGTO, PTR_BAS_COORD, RysIntEnvVars
@@ -165,7 +165,7 @@ def _radial_offsets(auxmol, start):
 def _radial_aux_blocks(opt, pairs):
     """Partition the radial J back transformation without changing the pair list."""
     k = opt.ksh_offsets
-    if (opt.mol.mol.nao > 4096 or opt.mol._bas[:, ANG_OF].max() > 3 or
+    if (opt.mol.mol.nao > 6144 or opt.mol._bas[:, ANG_OF].max() > 3 or
             not 1 < len(k) < 65536 or not 1 < len(pairs) < 65536 or
             not 0 < pairs[-1] <= 2**22):
         return None

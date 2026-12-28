@@ -16,8 +16,6 @@
 # Modified by Xiaojie Wu <wxj6000@gmail.com>
 
 import os
-import copy
-from concurrent.futures import ThreadPoolExecutor
 import cupy
 from gpu4pyscf.lib.cusolver import eigh_std
 import numpy
@@ -28,7 +26,7 @@ from pyscf.scf import dhf
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     contract, transpose_sum, tag_array, CPArrayWithTag, cholesky)
-from gpu4pyscf.dft import rks, uks, numint, gks
+from gpu4pyscf.dft import rks, uks
 from gpu4pyscf.scf import hf, uhf, rohf
 from gpu4pyscf.scf.jk import _check_rsh_factors
 from gpu4pyscf.scf import ghf

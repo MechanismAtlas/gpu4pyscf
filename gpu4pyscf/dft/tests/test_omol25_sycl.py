@@ -6602,3 +6602,14 @@ class DeviceKernels(unittest.TestCase):
         np.testing.assert_allclose(y[:, 3:3+nl], ref, rtol=3e-5, atol=6e-7)
         np.testing.assert_array_equal(y[:, :3], -27.)
         np.testing.assert_array_equal(y[:, 3+nl:], -27.)
+
+    def test_onemkl_gemm_large_k(self):
+        from gpu4pyscf.lib import cutensor
+        rng = np.random.default_rng(535)
+        M, K = 6, 2_217_121
+        for dtype, atol in ((np.float64, 1e-9), (np.float32, 2e-2)):
+            a_h = rng.standard_normal((M, K)).astype(dtype)
+            b_h = rng.standard_normal((K,)).astype(dtype)
+            ref = a_h.astype(np.float64) @ b_h.astype(np.float64)
+            out = cutensor.contract('mk,k->m', cp.asarray(a_h), cp.asarray(b_h)).get()
+            np.testing.assert_allclose(out, ref, atol=atol, rtol=1e-5)

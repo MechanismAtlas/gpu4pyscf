@@ -31,9 +31,32 @@ from gpu4pyscf.qmmm import itrf as gpu_qmmm
 from gpu4pyscf.qmmm.pbc import itrf as gpu_qmmm_pbc
 
 
+def ri_rho_nelec(auxmol, c_rho):
+    '''Compute the exact analytic electron count integral int rho_tilde(r) d^3r
+    for a Coulomb RI auxiliary density vector `c_rho` in `auxmol` ordering.
+    '''
+    ints = np.zeros(auxmol.nao, dtype=np.float64)
+    ao_loc = auxmol.ao_loc_nr()
+    inv_sqrt4pi = 1.0 / np.sqrt(4.0 * np.pi)
+    for ish in range(auxmol.nbas):
+        if auxmol.bas_angular(ish) != 0:
+            continue
+        es = auxmol.bas_exp(ish)
+        cs = auxmol._libcint_ctr_coeff(ish)
+        ints[ao_loc[ish]:ao_loc[ish + 1]] = (
+            ((np.pi / es)[:, None] ** 1.5 * cs).sum(axis=0) * inv_sqrt4pi
+        )
+    return float(np.dot(np.asarray(c_rho, dtype=np.float64), ints))
+
+
 def get_ri_rho_coeff(mf, dm=None):
-    '''Extract the exact Coulomb-metric DF auxiliary density vector c_rho
-    in PySCF's standard spherical `mf.with_df.auxmol` ordering (FP64).
+    '''Extract the exact Coulomb-metric DF auxiliary density vector `c_rho`
+    in PySCF's standard spherical auxiliary ordering (FP64).
+
+    When `mf.with_df.j_auxbasis` is set (e.g. `'def2-universal-jfit'`), uses
+    the Coulomb auxiliary basis (`_j_auxmol` / `_j_engine_j`); otherwise uses
+    `mf.with_df.auxmol` / `j_engine`. Reuses `_inc_j_cache` at zero FLOPs
+    whenever the converged density matches the cached Coulomb fit.
     '''
     from cupyx.scipy.linalg import solve_triangular
 
@@ -45,25 +68,26 @@ def get_ri_rho_coeff(mf, dm=None):
     if getattr(dfobj, 'auxmol', None) is None:
         dfobj.build()
 
+    use_j_aux = getattr(dfobj, 'j_auxbasis', None) is not None
     # Zero-FLOP reuse when _inc_j_cache already holds the exact full fit
-    # for this density matrix and auxiliary basis.
+    # for this density matrix and Coulomb auxiliary basis.
     cache = getattr(dfobj, '_inc_j_cache', None)
     if (cache is not None and len(cache) >= 6 and cache[5] is not None
-            and getattr(dfobj, 'j_auxbasis', None) is None
             and cache[2].shape == dm_tot.shape
             and bool(cp.allclose(cache[2], dm_tot, rtol=0.0, atol=1e-12))):
         fit = cache[5]
         return np.asarray(fit.get() if hasattr(fit, 'get') else fit, dtype=np.float64)
 
-    # Use j_engine when built (exact path in df_jk.py), else fall back to cderi
-    intopt = getattr(dfobj, 'j_engine', None)
-    if intopt is not None and getattr(dfobj, '_cd_j2c', None) is not None:
+    # Use GPU j_engine (_j_engine_j when j_auxbasis is set, else j_engine)
+    intopt = getattr(dfobj, '_j_engine_j', None) if use_j_aux else getattr(dfobj, 'j_engine', None)
+    cd_j2c = getattr(dfobj, '_cd_j2c_j', None) if use_j_aux else getattr(dfobj, '_cd_j2c', None)
+    if intopt is not None and cd_j2c is not None:
         # This observable requests the full fit, independent of the
         # incremental screening history used for the SCF potential.
         dm_s = intopt.mol.apply_C_mat_CT(dm_tot)
         rhoj = intopt.contract_dm(dm_s, hermi=1)
         rhoj = intopt.auxmol.apply_CT_dot(rhoj, axis=-1)
-        j2c, tag = dfobj._cd_j2c
+        j2c, tag = cd_j2c
         if tag == 'cd':
             rhoj = solve_triangular(j2c, rhoj, lower=True)
             rhoj = solve_triangular(j2c.T, rhoj, lower=False)
@@ -71,10 +95,12 @@ def get_ri_rho_coeff(mf, dm=None):
             rhoj = rhoj.dot(j2c).dot(j2c.T)
         return np.asarray(rhoj.get() if hasattr(rhoj, 'get') else rhoj, dtype=np.float64)
 
-    # Fallback via 3c2e / 2c2e integrals on CPU/GPU when j_engine not initialized
+    # Fallback via 3c2e / 2c2e integrals on CPU when j_engine is not initialized
     from pyscf import df as cpu_df
     mol = mf.mol
-    auxmol = dfobj.auxmol
+    auxmol = getattr(dfobj, '_j_auxmol', None) if use_j_aux else dfobj.auxmol
+    if auxmol is None:
+        auxmol = dfobj.auxmol
     dm_np = dm_tot.get() if hasattr(dm_tot, 'get') else np.asarray(dm_tot)
     int3c = cpu_df.incore.aux_e2(mol, auxmol, intor='int3c2e')
     int2c = auxmol.intor('int2c2e')
@@ -236,6 +262,24 @@ def evaluate_omol25(
         MM point charges in elementary charge units. Zero-charge sites are
         filtered automatically while preserving the original output length of
         `grad_mm` (zeros on zero-charge sites).
+    mm_radii : array-like of shape (N_mm,), optional
+        Gaussian smearing radii (in `mm_unit`, zeta_m = 1 / r_m^2) for MM
+        charges. Recommended for periodic QM/MM with diffuse `def2-TZVPD`.
+    mm_lattice : array-like of shape (3, 3), optional
+        Orthorhombic periodic lattice vectors (in `mm_unit`) for periodic
+        QM/MM Ewald embedding (`gpu4pyscf.qmmm.pbc`).
+    j_auxbasis : str or dict, optional
+        Permanent auxiliary basis for Coulomb `J` fitting (e.g.
+        `'def2-universal-jfit'` to match ORCA's `def2/J` in OMol25), while
+        `auxbasis` (default `'def2-universal-jkfit'`) fits exact exchange `K`.
+    return_observables : bool, optional
+        Return `observables` dict containing `e_vv10`, `e_hfk`, `e_nuc`,
+        `e_qm_img`, `e_emb`, `grad_qm_img`, `grad_qm_emb`, `mm_ewald_pot`
+        (when periodic), FP64 `ri_rho_coeff` + `ri_rho_auxbasis` +
+        `ri_rho_nelec`, and chunked GPU MBIS properties.
+    return_mbis, return_ri_rho : bool or None, optional
+        Fine-grained overrides for MBIS and RI density extraction (default
+        `None` inherits `return_observables`; passing `False` explicitly skips).
     dm0 : array-like, optional
         Initial density matrix for warm-start (e.g. from an adjacent trajectory
         frame). When provided, SCF starts directly on `fine_grid_level` and exact
@@ -412,7 +456,7 @@ def evaluate_omol25(
     if eff_cderi_dtype is not None:
         mf.with_df.cderi_dtype = eff_cderi_dtype
     if cderi_compute_dtype is not None:
-        full_k = small or high_spin or separate_exchange
+        full_k = small or high_spin or separate_exchange or (cderi_dtype == np.float64 and mol.nao <= 640)
         mf.with_df.cderi_compute_dtype = np.float64 if full_k else cderi_compute_dtype
     mf.small_rho_cutoff = 0
     if singlet_start:
@@ -1132,7 +1176,9 @@ def evaluate_omol25(
     if spin_refine:
         # The two spin channels of a singlet can relax on very
         # different time scales after breaking the initial symmetry.
-        mf.diis_space = 24 if high_spin or singlet_start else 12
+        mf.diis_space = 24 if high_spin or singlet_start or heavy else 12
+    elif heavy or large_uks:
+        mf.diis_space = max(getattr(mf, 'diis_space', 8), 24)
 
     if rks and dm0 is None and mol.nao <= 1536:
         from gpu4pyscf.dft._omol25_scf import atomic_guess
@@ -1307,7 +1353,8 @@ def evaluate_omol25(
                         st['cached_nlc'] = None
                         st.pop('nlc_density')
                         return False
-            accepted = (abs(env['e_tot'] - env['last_hf_e']) < eff_conv_tol and
+            accepted = (np.isfinite(env['e_tot']) and np.isfinite(env['norm_gorb']) and
+                        abs(env['e_tot'] - env['last_hf_e']) < eff_conv_tol and
                         env['norm_gorb'] < eff_conv_tol_grad)
             if watch_nlc:
                 # A small orbital residual can describe convergence on a
@@ -1448,6 +1495,64 @@ def evaluate_omol25(
             _activate_fine(dm_mid)
             e_scf = float(mf.kernel(dm0=dm_mid))
             cycles += int(mf.cycles)
+        if not mf.converged and st['fine'] and dm0 is None and not warm:
+            # Clean, bounded recovery for stubborn transition-metal / large-UKS
+            # complexes without relaxing any convergence gate: switch to exact
+            # FP64 exchange/XC, live VV10, damped/level-shifted stabilization,
+            # optional second-order SOSCF (nao <= 2048), and final unshifted check.
+            st.update(exact_prec=True, cached_nlc=None, last_gradient=np.inf,
+                      live_nlc_steps=2, dm_prev=None)
+            _set_fast_flags(False)
+            live_diis[0] = None
+            for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                obj.cderi_compute_dtype = np.float64
+                obj._inc_j_cache = None
+                vars(obj).pop('_gram_overlap', None)
+                vars(obj).pop('_centered_gram', None)
+                vars(obj).pop('_exchange_prediction', None)
+                vars(obj).pop('_field_exchange', None)
+                vars(obj).pop('_occupied_k', None)
+            vars(mf._numint).pop('_occupied_vxc', None)
+            vars(mf._numint).pop('_field_potential', None)
+            st.pop('gram_step', None)
+            dm_rec = (
+                mf.make_rdm1()
+                if (np.isfinite(e_scf) and e_scf < 1e3 and mf.mo_coeff is not None)
+                else mf.get_init_guess(mol, 'minao')
+            )
+            mf.diis_space = 24
+            mf.level_shift = 0.25 if mol.nao <= 2048 else 0.30
+            mf.damp = 0.20 if mol.nao <= 2048 else 0.25
+            mf.max_cycle = 30
+            e_scf = float(mf.kernel(dm0=dm_rec))
+            cycles += int(mf.cycles)
+            dm_rec = mf.make_rdm1() if np.isfinite(e_scf) else dm_rec
+            # Always polish unshifted / undamped at the exact target tolerances.
+            mf.level_shift = 0.0 if level_shift is None else float(level_shift)
+            mf.damp = 0.0
+            live_diis[0] = None
+            st.update(cached_nlc=None, live_nlc_steps=2, last_gradient=np.inf)
+            mf.max_cycle = 30
+            e_scf = float(mf.kernel(dm0=dm_rec))
+            cycles += int(mf.cycles)
+            if not mf.converged and mol.nao <= 2048 and not is_pbc and np.isfinite(e_scf):
+                try:
+                    mf_nt = mf.newton()
+                    mf_nt.max_cycle_macro = 15
+                    mf_nt.conv_tol = eff_conv_tol
+                    mf_nt.conv_tol_grad = eff_conv_tol_grad
+                    e_nt = float(mf_nt.kernel(mf.mo_coeff, mf.mo_occ))
+                    if np.isfinite(e_nt) and mf_nt.converged:
+                        e_scf = e_nt
+                        mf.e_tot = mf_nt.e_tot
+                        mf.mo_coeff = mf_nt.mo_coeff
+                        mf.mo_occ = mf_nt.mo_occ
+                        mf.mo_energy = mf_nt.mo_energy
+                        mf.converged = True
+                        mf.scf_summary = dict(mf_nt.scf_summary)
+                        cycles += int(getattr(mf_nt, 'cycles', 1))
+                except Exception as exc:
+                    logger.debug1(mf, 'omol25 newton recovery skipped: %s', exc)
     finally:
         if subpanels is not None:
             subpanels.close()
@@ -1583,6 +1688,13 @@ def evaluate_omol25(
         ek_final = ek_scf
         enlc_final = enlc_scf
 
+    finite_ok = (
+        bool(np.isfinite(e_final)) and bool(np.isfinite(e_scf))
+        and (g_qm is None or bool(np.all(np.isfinite(g_qm))))
+        and (g_mm is None or bool(np.all(np.isfinite(g_mm))))
+    )
+    converged = bool(converged and finite_ok)
+
     want_ri = bool(return_observables) if return_ri_rho is None else bool(return_ri_rho)
     want_mbis = bool(return_observables) if return_mbis is None else bool(return_mbis)
     observables = {}
@@ -1624,7 +1736,19 @@ def evaluate_omol25(
                 observables['grad_qm_img'] = np.zeros_like(g_qm)
                 observables['grad_qm_emb'] = np.asarray(g_qm, dtype=np.float64)
         if want_ri:
-            observables['ri_rho_coeff'] = np.asarray(get_ri_rho_coeff(mf, dm), dtype=np.float64)
+            c_rho = np.asarray(get_ri_rho_coeff(mf, dm), dtype=np.float64)
+            ri_aux = (
+                getattr(mf.with_df, '_j_auxmol', None)
+                if getattr(mf.with_df, 'j_auxbasis', None) is not None
+                else mf.with_df.auxmol
+            )
+            observables['ri_rho_coeff'] = c_rho
+            observables['ri_rho_auxbasis'] = (
+                mf.with_df.j_auxbasis if getattr(mf.with_df, 'j_auxbasis', None) is not None
+                else mf.with_df.auxbasis
+            )
+            if ri_aux is not None and len(c_rho) == ri_aux.nao:
+                observables['ri_rho_nelec'] = ri_rho_nelec(ri_aux, c_rho)
         if want_mbis:
             from gpu4pyscf.qmmm import mbis as gpu_mbis
             dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm

@@ -13,7 +13,6 @@
 # limitations under the License.
 
 
-import os
 import ctypes
 import contextlib
 import cupy
@@ -52,7 +51,6 @@ class DF(lib.StreamObject):
     int3c2e_cutoff = 1e-14
     cderi_dtype = np.float64
     cderi_compute_dtype = None
-    j_auxbasis = None
     occ_ri_k = False
 
     _keys = {'intopt', 'j_engine', 'nao', 'naux', 'cd_low', 'mol', 'auxmol',
@@ -72,6 +70,7 @@ class DF(lib.StreamObject):
         self.verbose = mol.verbose
         self.max_memory = mol.max_memory
         self._auxbasis = auxbasis
+        self._j_auxbasis = None
 
         self.auxmol = None
         self._cderi = None

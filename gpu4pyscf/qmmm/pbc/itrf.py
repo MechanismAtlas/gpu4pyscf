@@ -15,10 +15,7 @@
 # Author: Chenghan Li <lch004218@gmail.com>
 
 import numpy as np
-import pyscf
 from pyscf import lib
-from pyscf import gto
-from pyscf import df
 from gpu4pyscf import grad
 from pyscf.lib import logger
 
@@ -33,7 +30,7 @@ from gpu4pyscf.grad.rhf import contract_h1e_dm
 
 contract = cupy_helper.contract
 
-from cupyx.scipy.special import erfc, erf
+from cupyx.scipy.special import erf
 
 def add_mm_charges(scf_method, atoms_or_coords, a, charges, radii=None,
         rcut_ewald=None, rcut_hcore=None, unit=None):
@@ -577,7 +574,6 @@ def get_hcore_mm(scf_grad, mol=None):
     mask = dist2 <= rcut_hcore**2
     charges = all_charges[mask]
     coords = all_coords[mask]
-    nao = mol.nao
     if mm_mol.charge_model == 'gaussian' and len(coords) != 0:
         expnts = cp.hstack([mm_mol.get_zetas()] * len(Ls))[mask]
         g_qm += int1e_grids_ip1(mol, coords, charges = charges, charge_exponents = expnts)
@@ -665,10 +661,6 @@ class QMMMGrad:
                 mm_ewald_pot = self.base.get_mm_ewald_pot(mol, cell)
         if qm_ewald_pot is None:
             qm_ewald_pot = self.base.get_qm_ewald_pot(mol, dm, self.base.qm_ewald_hess)
-        ewald_pot = \
-            mm_ewald_pot[0] + qm_ewald_pot[0], \
-            mm_ewald_pot[1] + qm_ewald_pot[1], \
-            mm_ewald_pot[2] + qm_ewald_pot[2]
 
         M, R_ao = self.base._get_ao_atom_map()
         s1 = cp.asarray(self.get_ovlp(mol)) # = -mol.intor('int1e_ipovlp')

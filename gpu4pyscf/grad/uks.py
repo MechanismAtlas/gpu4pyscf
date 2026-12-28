@@ -20,7 +20,6 @@ from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import numpy as np
 import cupy
-from pyscf import lib
 from pyscf.grad import uks as uks_grad
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.grad import uhf as uhf_grad
@@ -28,7 +27,7 @@ from gpu4pyscf.grad import rks as rks_grad
 from gpu4pyscf.dft import numint
 from gpu4pyscf.dft.numint import eval_rho2
 from gpu4pyscf.lib.cupy_helper import (
-    contract, get_avail_mem, add_sparse, tag_array, reduce_to_device,
+    get_avail_mem, reduce_to_device,
     take_last2d, ndarray)
 from gpu4pyscf.lib import logger
 from gpu4pyscf.__config__ import num_devices
