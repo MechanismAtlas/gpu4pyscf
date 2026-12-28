@@ -3593,7 +3593,8 @@ class DeviceKernels(unittest.TestCase):
         if not _supported() or not hasattr(lib, 'exchange_project_terms'):
             self.skipTest('PVC only')
         rng = np.random.default_rng(1103)
-        for m, n in ((1, 33), (63, 256), (129, 1025), (72, 187), (128, 512), (129, 257)):
+        for m, n in ((1, 33), (63, 256), (129, 1025), (72, 187), (128, 512),
+                     (129, 257), (4097, 257), (161, 1057)):
             with self.subTest(rows=m, auxiliaries=n):
                 nr, nb = (m+31)//32, (n+31)//32
                 pitch = 32*nb + 64
@@ -3652,6 +3653,16 @@ class DeviceKernels(unittest.TestCase):
                     np.add.reduceat(abs(u), inner, axis=0), np.arange(0, n, 32), axis=1)
                 bound = np.minimum(terms, row_max[:, :, None]*col_sum[None, :, :])
                 bits = np.unpackbits(masks.get().view(np.uint8), axis=2, bitorder='little')
+                # Cross a row-strip boundary and a column-band boundary.
+                # Reconstruct the stable ranking from the actual masks.
+                counts = np.add.reduceat(bits.sum(axis=2), np.arange(0, nb, 32), axis=1)
+                size = counts.size
+                order = flags.get().view(np.uint32).ravel()[size:2*size].reshape(-1, nr)
+                for start in range(0, nr, 128):
+                    sl = slice(start, start+128)
+                    scores = counts[sl].T.astype(np.int64)
+                    expected = start + np.argsort(-scores, axis=1, kind='stable')
+                    np.testing.assert_array_equal(order[:, sl], expected)
                 self.assertFalse(bits[:, :, len(inner):].any())
                 used = bits[:, :, :len(inner)].transpose(0, 2, 1)
                 if (m, n) == (129, 257):

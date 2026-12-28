@@ -12,28 +12,28 @@ as numerical benchmarks. They do not certify a direct dataset extension.
 
 ## Latest verified performance
 
-The [thirtieth checkpoint](#thirtieth-pvc-checkpoint) used the default
+The [thirty-first checkpoint](#thirty-first-pvc-checkpoint) used the default
 evaluator on all twelve tiles of one Aurora node. The
-[component table](#component-times-for-the-thirtieth-build) compares
+[component table](#component-times-for-the-thirty-first-build) compares
 its synchronized profiles with the original implementation.
 
-| 136-atom QM/MM | Certified `2f7156f7` | Bud916 | Speedup |
+| 136-atom QM/MM | Certified `2f7156f7` | Cedar945 | Speedup |
 |---|---:|---:|---:|
-| One cold evaluation | 159.40 s | 22.79 s | 6.99× |
-| Wall time for twelve cold evaluations | 198.22 s | 32.136 s | 6.17× |
-| Mean evaluation in that run | 173.91 s | 24.961 s | 6.97× |
+| One cold evaluation | 159.40 s | 22.62 s | 7.05× |
+| Wall time for twelve cold evaluations | 198.22 s | 32.003 s | 6.19× |
+| Mean evaluation in that run | 173.91 s | 24.749 s | 7.03× |
 
-The cold wall time gives 1,344.29 frames per node-hour.
-The sustained test completed 48 frames in 93.787 s including
-startup, or 1,842.47 frames per node-hour. At fixed geometry,
-the 60 additional charge environments took 13.471 s on average
-and at most 18.312 s for SCF and both gradients.
+The cold wall time gives 1,349.86 frames per node-hour.
+The sustained test completed 48 frames in 93.474 s including
+startup, or 1,848.64 frames per node-hour. At fixed geometry,
+the 60 additional charge environments took 13.475 s on average
+and at most 18.323 s for SCF and both gradients.
 
-| QM atoms | Original frames per tile-hour | Bud916 frames per tile-hour | Bud916 frames per node-hour | Speedup |
+| QM atoms | Original frames per tile-hour | Cedar945 frames per tile-hour | Cedar945 frames per node-hour | Speedup |
 |---|---:|---:|---:|---:|
-| 21 | 900.6 | 6,680.36 | 80,164.31 | 7.42× |
-| 42 | 401.1 | 2,276.85 | 27,322.14 | 5.68× |
-| 63 | 167.2 | 698.87 | 8,386.40 | 4.18× |
+| 21 | 900.6 | 6,688.38 | 80,260.52 | 7.43× |
+| 42 | 401.1 | 2,275.73 | 27,308.76 | 5.67× |
+| 63 | 167.2 | 693.82 | 8,325.82 | 4.15× |
 
 The packed rates use the common wall interval after warmup. All 792
 evaluations passed verification, including 144 warmups. For estimates
@@ -5285,3 +5285,105 @@ The 75-file source manifest has SHA-256
 The archive has SHA-256
 `ef35aa5933ee6167effdd6bc7fe89b70a9899b79a5782342fac55d9811572bdf`.
 The suite log suffixes start with `ji649g`.
+
+## Thirty-first PVC checkpoint
+
+### Balance the exchange projection
+
+The screened triangular product for density fitting uses a different
+number of terms in each 32-row block. A group with a few long dot
+products can keep its neighbors waiting. Cedar945 counts the enabled
+eight-term products in each band of output columns and schedules rows
+of similar cost together. The sort covers at most 128 blocks at a time.
+The original row number breaks ties. Temporary counts and indices fit
+in the storage released by screening.
+
+Each dot product uses its original mask, summation order and output
+address. On all twelve tiles, a separate implementation reproduced
+126,932,872,032 FP64 results bit for bit on the enzyme. The checks also
+covered 336,385 order entries across the 126 different panels and
+936 synthetic cases. This schedule leaves the grid method, convergence
+tests and public interfaces unchanged.
+
+### Sustained enzyme throughput
+
+Two comparisons isolate this schedule. The first uses the previous
+grid code. The second adds the same change to Bud916. Each comparison
+uses four runs of 48 frames in baseline, trial, trial, baseline order.
+Each run includes the first evaluation in each worker and three repeats.
+The pooled rate divides 96 frames by the two measured wall intervals.
+The last columns count faster paired evaluations and faster four-frame
+spans on the same tile.
+
+| Builds | Frames per node-hour | First order | Reverse order | Pooled | Frames faster | Spans faster |
+|---|---:|---:|---:|---:|---:|---:|
+| Fern904 → Alder926 | 1,841.52 → 1,850.37 | +0.448% | +0.514% | +0.481% | 89/96 | 23/24 |
+| Bud916 → Cedar945 | 1,841.83 → 1,850.52 | +0.415% | +0.529% | +0.472% | 85/96 | 23/24 |
+
+All 384 evaluations converged in ten cycles. For Bud916 and Cedar945
+the mean paired evaluation saving was 87.1 ms. Maximum errors across
+their comparison were 0.008154 meV/atom and 1.2438 and 0.1696 meV/Å
+for QM and MM forces. The schedule applies to the large screened fit.
+Use the earlier mixed workload comparison to assess compact throughput.
+The order checks used log suffixes `ji650m` and `ji651c`. The installed
+FP64 replay used `ji651b0_Check955`.
+
+### Independent default suite
+
+All 69 core tests, 191 additional SYCL tests, ten parity cases and
+twelve cold worker checks passed. The enzyme took 22.62 s in isolation
+and 32.003 s wall time for twelve workers, averaging 24.749 s per
+worker. The sustained run completed 48 frames in 93.474 s. All
+72 fixed-geometry counterfactuals passed. The 60 incremental SCF and
+gradient times averaged 13.475 s and reached 18.323 s.
+
+| Reference comparison | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1890 | — |
+| Iodomethane | 0.057115 | 0.7672 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2151 | — |
+| Zinc complex | 0.017076 | 0.3584 | — |
+| Iron quintet | 0.001793 | 0.0682 | — |
+| Enzyme, one cold evaluation | 0.007321 | 1.1702 | — |
+| Enzyme, twelve cold workers | 0.007545 | 1.2096 | — |
+| Enzyme, sustained | 0.008075 | 1.2274 | 0.1691 |
+| Enzyme, 24 displaced geometries | 0.011576 | 1.4940 | 0.3963 |
+| Native and changed charges | 0.008645 | 3.8522 | 0.4909 |
+| Small systems, 60 evaluations | 0.057115 | 0.8514 | — |
+
+### Component times for the thirty-first build
+
+Each cell compares mean exclusive seconds from the original build
+and Cedar945, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 66 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.196 | 0.823 → 0.325 | 1.662 → 0.954 | 40.020 → 5.826 |
+| Coulomb builds and solves | 0.560 → 0.224 | 0.943 → 0.538 | 2.631 → 1.161 | 23.321 → 2.754 |
+| Density-fitting construction | 0.799 → 0.465 | 0.975 → 0.521 | 1.489 → 0.866 | 18.822 → 4.223 |
+| Integral setup | 1.131 → 0.100 | 1.157 → 0.121 | 1.252 → 0.140 | 8.013 → 0.505 |
+| Semilocal potential and grid setup | 2.532 → 0.318 | 2.391 → 1.248 | 5.038 → 1.518 | 17.793 → 3.963 |
+| VV10 potential and gradient | 0.216 → 0.080 | 0.579 → 0.322 | 0.919 → 0.630 | 5.157 → 2.007 |
+| Overlap and orbital solves | 0.718 → 0.168 | 1.166 → 0.274 | 1.930 → 0.456 | 14.915 → 0.967 |
+| SCF updates and initial density | 0.285 → 0.393 | 0.307 → 0.534 | 0.439 → 1.399 | 1.013 → 1.229 |
+| Core Hamiltonian and embedding | 0.177 → 0.045 | 0.172 → 0.048 | 0.236 → 0.068 | 1.759 → 0.249 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.002 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.056 | 0.147 → 0.014 | 0.513 → 0.040 | 8.429 → 0.597 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.009 | 1.057 → 0.016 | 13.723 → 0.089 |
+| Other Coulomb and exchange forces | 0.473 → 0.187 | 0.630 → 0.302 | 0.985 → 0.451 | 9.859 → 2.227 |
+| Other gradient and evaluation | 0.385 → 0.419 | 0.465 → 0.018 | 0.390 → 0.439 | 0.590 → 0.530 |
+| Total | 8.619 → 2.661 | 10.752 → 4.277 | 19.454 → 8.142 | 167.818 → 25.169 |
+| Mean cycles | 10.500 → 8.000 | 8.000 → 9.000 | 12.500 → 13.000 | 14.500 → 10.000 |
+
+The 75-file source manifest has SHA-256
+`21766f6b8dd300f486f9b3239a425a04c49ccecdafbafd92fc14485fb26a36bc`.
+The archive has SHA-256
+`c2a285fe4fbf2e34ec8648334eee601410a68b7b0be8073d5e24578e697c5990`.
+The suite log suffixes start with `ji651a`.

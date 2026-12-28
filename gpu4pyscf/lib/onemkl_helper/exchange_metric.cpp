@@ -324,26 +324,84 @@ void select_blocks(sycl::queue &q, const double *peak, double *magnitudes,
         });
 }
 
-// One ESIMD work-item accumulates 32x32 outputs. The workgroup order
-// sweeps four adjacent column groups in reverse triangular order for L2
-// reuse. The inputs are padded, and the surface stores clip both tails.
+// Rows sharing a workgroup can have very different amounts of work.
+// Rank 32-row blocks within each strip of 128 blocks by the popcount of
+// their screening masks. Use one ranking per band of output columns,
+// preserving locality within a strip and leaving each dot product intact.
+constexpr int band = 32;
+constexpr int strip = 128;
+
+const unsigned *order_rows(sycl::queue &q, const unsigned *masks, double *magnitudes,
+                           int rows, int n) {
+    int nr = (rows+block-1)/block;
+    int nc = (n+block-1)/block;
+    int words = (nc*parts+31)/32;
+    int jobs = nr*((nc+band-1)/band);
+    // select_terms has consumed the nr*pitch doubles on this in-order
+    // queue. Two unsigned words per (row block, band) fit in this space.
+    static_assert(2*sizeof(unsigned) <= sizeof(double));
+    static_assert(max_rows <= 512*block);
+    auto keys = reinterpret_cast<unsigned*>(magnitudes);
+    auto order = keys + jobs;
+    constexpr int wg = 64;
+    q.parallel_for(sycl::nd_range<1>(size_t(jobs)*wg, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int i = it.get_group_linear_id();
+            int row = i%nr, start = (i/nr)*band;
+            int width = nc-start < band ? nc-start : band;
+            auto p = masks + (row*nc+start)*words;
+            int lane = it.get_local_linear_id();
+            unsigned count = 0;
+            for (int k = lane; k < width*words; k += wg) count += sycl::popcount(p[k]);
+            unsigned sum = sycl::reduce_over_group(it.get_group(), count, sycl::plus<unsigned>());
+            // Nine bits for the row make every key distinct, even on empty strips.
+            if (!lane) keys[i] = (sum << 9) | (511u-row);
+        });
+    q.parallel_for(sycl::nd_range<1>(size_t((jobs+wg-1)/wg)*wg, wg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            int i = it.get_group_linear_id()*wg + it.get_local_linear_id();
+            if (i >= jobs) return;
+            int row = i%nr, base = i-row;
+            int first = (row/strip)*strip;
+            int end = nr-first < strip ? nr : first+strip;
+            unsigned key = keys[i];
+            int rank = first;
+            for (int r = first; r < end; ++r) rank += keys[base+r] > key;
+            order[base+rank] = row;
+        });
+    return order;
+}
+
+// Each ESIMD work-item owns one 32x32 output block. Sweep column groups
+// in reverse triangular order for L2 reuse. The terms path uses shorter
+// workgroups and a wider sweep. Surface stores clip both tails.
+template<bool ordered>
 void multiply(sycl::queue &q, const unsigned *masks, const double *a,
-              const double *b, double *out, int rows, int n, int pitch) {
-    constexpr int group = 4;
-    constexpr int panel = group*block;
-    int mb = (rows+panel-1)/panel;
-    int nb = (n+panel-1)/panel;
-    q.parallel_for(sycl::nd_range<2>({size_t(mb)*group, size_t(nb)*group}, {group, group}),
+              const double *b, double *out, int rows, int n, int pitch,
+              const unsigned *order = nullptr) {
+    constexpr int height = 4, width = ordered ? 2 : 4;
+    constexpr int sweep = ordered ? 24 : 4;
+    int mb = (rows+height*block-1)/(height*block);
+    int nb = (n+width*block-1)/(width*block);
+    q.parallel_for(sycl::nd_range<2>({size_t(mb)*height, size_t(nb)*width}, {height, width}),
         [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
             int task = it.get_group(0)*nb + it.get_group(1);
-            int span = group*mb;
-            int base = task/span*group;
-            int width = nb-base < group ? nb-base : group;
-            int v = base + (task%span)%width;
-            int u = (task%span)/width;
-            int m = (u*group + it.get_local_id(0))*block;
-            int j = ((nb-1-v)*group + it.get_local_id(1))*block;
-            if (m >= rows || j >= n) return;
+            int span = sweep*mb;
+            int base = task/span*sweep;
+            int count = nb-base < sweep ? nb-base : sweep;
+            int v = base + (task%span)%count;
+            int u = (task%span)/count;
+            int rank = u*height + it.get_local_id(0);
+            int col = (nb-1-v)*width + it.get_local_id(1);
+            int nr = (rows+block-1)/block;
+            if (rank >= nr || col*block >= n) return;
+            int row = rank;
+            if constexpr (ordered) {
+                unsigned id = order[(col/band)*nr+rank];
+                if (id >= unsigned(nr)) return;
+                row = int(id);
+            }
+            int m = row*block, j = col*block;
             simd<double,128> sums[4][2];
 #pragma unroll
             for (int x = 0; x < 4; ++x)
@@ -589,11 +647,13 @@ static int project(const double *raw, const int *ix, const double *wt,
         if (mode == Screening::terms) {
             term_peaks(*q, peak, magnitudes, rows, pitch);
             select_terms(*q, bound, magnitudes, masks, rows, n, pitch);
+            auto order = order_rows(*q, masks, magnitudes, rows, n);
+            multiply<true>(*q, masks, inverse, packed, out, rows, n, pitch, order);
         } else {
             select_blocks(*q, peak, magnitudes, bound, masks, rows, n, pitch,
                           mode == Screening::aggregate);
+            multiply<false>(*q, masks, inverse, packed, out, rows, n, pitch);
         }
-        multiply(*q, masks, inverse, packed, out, rows, n, pitch);
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "Projecting three-center exchange integrals failed: %s\n", e.what());
