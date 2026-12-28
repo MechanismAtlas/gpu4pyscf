@@ -413,6 +413,22 @@ Its energy and forces agreed with all three lower FP64 GPU solutions
 within 0.000120 meV/atom and 0.0121 meV/Å. This verifies the lower
 solution across implementations. It still misses the published energy.
 
+The same CPU test on the 32-atom zirconium complex in Pairwise 15
+started from atomic densities. After 42 cycles, ⟨S²⟩ was below
+10⁻⁹. The internal stability check found a downhill direction.
+Evaluating the full UKS energy at positive and negative steps of
+0.25 and 0.125 along that path confirmed a decrease at all four
+points. Restarting along the mode converged in 35 more cycles at
+an energy 40.22891 millihartree lower, with ⟨S²⟩ of 1.02404.
+
+The second state passed the internal stability check. Separate rotations
+of the frontier orbitals in each spin channel raised its energy in both
+directions. For both stationary states, all three GPU calculations agreed
+with their CPU counterparts within 0.000097 meV/atom and 0.0065 meV/Å.
+The force change between the two CPU states reached 3,554 meV/Å.
+The lower solution still disagrees with the published label. We kept the
+original controls and acceptance counts.
+
 ## Comparison across six panels
 
 The [first four panels](RESULTS.md#compatibility-of-the-two-sets-of-tolerances)
