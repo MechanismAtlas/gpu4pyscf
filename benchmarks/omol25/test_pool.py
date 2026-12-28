@@ -159,8 +159,11 @@ class Dispatch(unittest.TestCase):
                 patch.object(pool.time, 'monotonic', side_effect=lambda: now[0]):
             it = pool.dispatch(windows, [[slow], [fast]], 3600, request_timeout=5.)
             self.assertEqual([next(it)['id'] for _ in range(3)], ['1', '2', '3'])
-            with self.assertRaisesRegex(TimeoutError, 'Tile 0 worker 0 .* during 0'):
+            with self.assertRaisesRegex(TimeoutError, 'Tile 0 worker 0 .* during 0') as caught:
                 next(it)
+        # The reply on the second tile was readable at expiry.
+        self.assertEqual(json.loads(str(caught.exception).split('Outstanding requests ')[1]),
+                         [dict(tile=0, worker=0, id='0', seconds=5.)])
         self.assertEqual(budgets, [5., 3., 1.])
         self.assertEqual(fast.send.call_count, 3)
 
@@ -195,8 +198,24 @@ class Dispatch(unittest.TestCase):
                                           geometry_sha256=labels.fingerprint(record(1, 64)))]
                         self.assertEqual(next(it)['id'], '1')
                     rank = 1 if stage == 'exit' else 0
-                    with self.assertRaisesRegex(TimeoutError, f'Tile 0 worker {rank} .* during {stage}'):
+                    message = f'Tile 0 worker {rank} .* during {stage}'
+                    with self.assertRaisesRegex(TimeoutError, message) as caught:
                         next(it)
+                    outstanding = str(caught.exception).split('Outstanding requests ')[1]
+                    self.assertEqual(json.loads(outstanding),
+                                     [dict(tile=0, worker=rank, stage=stage, seconds=5.)])
+
+    def test_both_requests_on_stalled_tile(self):
+        pipes = [[Mock(), Mock()]]
+        rows = [record(i, 2) for i in range(2)]
+        with patch.object(pool, 'wait', return_value=[]), \
+                patch.object(pool.time, 'monotonic', side_effect=[1., 1.5, 2., 6.]):
+            it = pool.dispatch([pool.plan(rows, 2)], pipes, 3600, request_timeout=5.)
+            with self.assertRaisesRegex(TimeoutError, 'Tile 0 worker 0 .* during 0') as caught:
+                next(it)
+        self.assertEqual(json.loads(str(caught.exception).split('Outstanding requests ')[1]),
+                         [dict(tile=0, worker=0, id='0', seconds=5.),
+                          dict(tile=0, worker=1, id='1', seconds=4.5)])
 
     def test_expired_request_already_ready(self):
         pipe = Mock()

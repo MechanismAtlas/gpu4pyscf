@@ -314,9 +314,12 @@ if input preparation or checking a previous result delayed that poll.
 This limits how long the dispatcher waits for a missing reply.
 Input reads, result verification and shutdown can take additional time.
 
-On expiry the dispatcher reports the tile, worker and input ID or stage.
-It saves completed valid replies from that poll, stops assigning work
-and exits with an error. The run has no completion summary. Combine
+On expiry the dispatcher saves completed valid replies from that poll,
+stops assigning work and exits with an error. It reports the oldest
+missing reply and a JSON list of all requests still awaiting a reply.
+Each entry includes the tile, worker, elapsed seconds and input ID or
+stage. This lets you reconstruct concurrent work on a stalled tile from
+the original inputs. The run has no completion summary. Combine
 this option with `--checkpoint` from the first attempt to recover
 without repeating already verified calculations.
 

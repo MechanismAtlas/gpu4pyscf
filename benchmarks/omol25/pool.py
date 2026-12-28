@@ -173,15 +173,30 @@ def dispatch(windows, pipes, timeout, *, grid_response=False, jobs=None, whole=F
         # a previous result or prepared the next input window.
         finished = wait(keys, timeout=min(timeout, remaining))
         error = None
-        if first not in finished and time.monotonic() >= deadlines[first]:
-            if first in retiring:
-                tile, rank, _, _ = retiring[first]
-                name = 'exit'
-            else:
-                tile, rank, _, g = requests[first]
-                name = g if isinstance(g, str) else g['id']
-            error = TimeoutError(f'Tile {tile} worker {rank} exceeded '
-                                 f'{request_timeout:g} s during {name}')
+        if first not in finished and (now := time.monotonic()) >= deadlines[first]:
+            # A stalled tile can have multiple workers in flight. Capture
+            # their exact requests before draining replies or closing pipes.
+            outstanding = []
+            for key, deadline in deadlines.items():
+                if key in finished:
+                    continue
+                if key in retiring:
+                    tile, rank, _, _ = retiring[key]
+                    stage = 'exit'
+                else:
+                    tile, rank, _, stage = requests[key]
+                age = request_timeout + (now - deadline)
+                item = dict(tile=tile, worker=rank, seconds=round(age, 6))
+                if isinstance(stage, str):
+                    item['stage'] = stage
+                else:
+                    item['id'] = stage['id']
+                outstanding.append(item)
+            oldest = outstanding[0]
+            name = oldest['id'] if 'id' in oldest else oldest['stage']
+            error = TimeoutError(f"Tile {oldest['tile']} worker {oldest['worker']} exceeded "
+                                 f"{request_timeout:g} s during {name}\n"
+                                 f"Outstanding requests {json.dumps(outstanding)}")
         for key in finished:
             del deadlines[key]
         return finished, error
