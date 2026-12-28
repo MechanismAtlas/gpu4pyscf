@@ -117,6 +117,26 @@ of the remaining environments separately. The evaluator can reuse integral
 data and the first converged density within the batch. Its workspace is
 discarded on return. A new QM geometry requires a new call.
 
+Use `--displacement` to repeat the field sequence on any of the 36 enzyme
+geometries in `perturbations.py`. Switching the starting field can change
+the converged forces enough to matter near the acceptance limit. Use both
+orders with the same two independent references. For example, geometry
+11 tests the switch between vacuum and the native embedding.
+
+```bash
+ZE_AFFINITY_MASK=0,1,2,3 ONEAPI_DEVICE_SELECTOR=level_zero:0,1,2,3 \
+    python "$bench/counterfactuals.py" "$bundle" "$refs" --displacement 11 --cases native vac --make-reference
+ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 \
+    python "$bench/counterfactuals.py" "$bundle" "$refs" --displacement 11 --cases vac native
+ZE_AFFINITY_MASK=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 \
+    python "$bench/counterfactuals.py" "$bundle" "$refs" --displacement 11 --cases native vac
+```
+
+If `perturbations.py` already wrote `fp64_d11.npz`, request only
+`--cases vac --make-reference` to add `fp64_d11_vac.npz`. Reference
+creation refuses to overwrite an existing file. Every field must converge
+and meet the energy and both force limits independently.
+
 ## Additional checks
 
 `perturbations.py` supports `gas` and `wide` (indices 0–11), `contacts` (0–95),

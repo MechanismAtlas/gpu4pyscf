@@ -12,9 +12,7 @@ from pathlib import Path
 import time
 
 import numpy as np
-from pyscf import gto
 
-from counterfactuals import compare, reference
 from packing import BOHR_ANGSTROM, HARTREE_MEV, enzyme, molecule
 
 
@@ -42,6 +40,8 @@ def displaced(bundle, index):
 
 
 def cluster(i, wide=False):
+    from pyscf import gto
+
     rng = np.random.default_rng((120091 if wide else 815920) + i)
     units = 4 + i % 3 if wide else min(3, 1 + i // 3)
     water = i in ((3, 4, 5, 9, 10, 11) if wide else (2, 5, 9, 10))
@@ -73,6 +73,8 @@ def cluster(i, wide=False):
 
 def close_contacts(i):
     """Stress the same short inter-cluster contacts as the packed 63-atom fixture."""
+    from pyscf import gto
+
     if not 0 <= i < 96:
         raise ValueError('Contact index must be between 0 and 95')
     mol = molecule(63)
@@ -147,6 +149,8 @@ def gas_errors(mol, result, path):
 
 
 def main():
+    from counterfactuals import compare, reference
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('suite', choices=('enzyme', 'gas', 'wide', 'contacts'))
     parser.add_argument('index', type=int, help='One-based for enzyme, zero-based otherwise')

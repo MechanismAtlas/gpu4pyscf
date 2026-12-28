@@ -1,5 +1,5 @@
 # Licensed under the Apache License, Version 2.0.
-"""Measure one native solve followed by fixed-geometry MM perturbations.
+"""Measure a sequence of MM charge assignments at one fixed QM geometry.
 
 Run on a single PVC tile to benchmark or on four tiles to prepare an
 independent live-VV10 FP64 reference. The charge variations are synthetic.
@@ -107,22 +107,49 @@ def compare(mol, environment, result, path):
                 energy_meV_atom=de, max_qm_meV_A=df, max_mm_meV_A=dmm)
 
 
+def prepare(bundle, references, cases, displacement=None):
+    """Keep references local to a displacement, independent of solve order."""
+    if displacement is None:
+        mol, xyz, charges = enzyme(bundle)
+    else:
+        from perturbations import QM_SIGMA, displaced
+        if not 1 <= displacement <= len(QM_SIGMA):
+            raise ValueError('Invalid displacement index')
+        mol, xyz, charges = displaced(bundle, displacement)
+    envs = environments(mol, xyz, charges)
+    todo = []
+    for key in cases:
+        if displacement is None:
+            name = f'fp64_{key}'
+        else:
+            # Reuse the original enzyme reference from perturbations.py.
+            name = f'fp64_d{displacement}'
+            if key != 'native':
+                name += '_' + key
+        todo.append((key, envs[key], references / (name + '.npz')))
+    return mol, todo
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('bundle', type=Path)
     parser.add_argument('references', type=Path)
     parser.add_argument('--cases', choices=CASES, nargs='+', default=CASES)
+    parser.add_argument('--displacement', type=int,
+                        help='One-based enzyme geometry from perturbations.py')
     parser.add_argument('--make-reference', action='store_true')
     args = parser.parse_args()
-    mol, xyz, charges = enzyme(args.bundle)
-    envs = environments(mol, xyz, charges)
-    todo = [(key, envs[key], args.references / f'fp64_{key}.npz') for key in args.cases]
+    mol, todo = prepare(args.bundle, args.references, args.cases, args.displacement)
+    metadata = {} if args.displacement is None else {'displacement': args.displacement}
     if args.make_reference:
         args.references.mkdir(parents=True, exist_ok=True)
         for key, env, path in todo:
+            if path.exists():
+                raise FileExistsError(path)
             start = time.perf_counter()
             reference(mol, *env, path)
-            print(json.dumps(dict(case=key, path=str(path), wall_s=time.perf_counter()-start)),
+            print(json.dumps(dict(case=key, path=str(path), wall_s=time.perf_counter()-start,
+                                  **metadata)),
                   flush=True)
         return
 
@@ -141,8 +168,8 @@ def main():
         errors = compare(mol, env, result, path)
         valid &= errors['ok']
         print(json.dumps(dict(case=key, incremental=bool(i), cycles=int(result['cycles']),
-                              **result['timings'], **errors), allow_nan=False))
-    print(json.dumps(dict(wall_s=wall, cases=len(results), ok=valid)))
+                              **result['timings'], **errors, **metadata), allow_nan=False))
+    print(json.dumps(dict(wall_s=wall, cases=len(results), ok=valid, **metadata)))
     if not valid:
         raise SystemExit(2)
 
