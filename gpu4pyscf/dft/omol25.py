@@ -1011,6 +1011,14 @@ def evaluate_omol25(
                 request = st.get('field_k')
                 if request is not None:
                     request.enabled = True
+            # A declined final reference must never expose an earlier seed.
+            grid_action = None
+            if warm:
+                grid_action = getattr(_workspace, 'grid_action', None)
+            elif st.get('save_response') and hermi == 1:
+                from gpu4pyscf.dft.numint import _FieldPotential
+                grid_action = _FieldPotential(grids_fine, _workspace.s)
+            mf._numint._field_potential = grid_action
             if request is not None:
                 request.used = False
             for obj in mf.with_df._rsh_df.values():
@@ -1424,6 +1432,7 @@ def evaluate_omol25(
             vars(obj).pop('_exchange_prediction', None)
             vars(obj).pop('_field_exchange', None)
             vars(obj).pop('_occupied_k', None)
+        grid_action = vars(mf._numint).pop('_field_potential', None)
         field_k = st.pop('field_k', None)
         if getattr(_workspace, 'fitted_exchange', False) and not warm:
             # A declined first field must not opt in on a later field.
@@ -1584,6 +1593,9 @@ def evaluate_omol25(
                 _workspace.set_response(mf, dm, grids_coarse, st)
             finally:
                 mf._numint._prefer_sbf16_vxc = False
+        if (getattr(_workspace, 'fitted_exchange', False) and _workspace.delta is not None
+                and grid_action is not None and grid_action.reference is not None):
+            _workspace.grid_action = grid_action
         _workspace.set_reference(mf, dm, st['veff'], st['cached_nlc'])
     if _workspace is not None:
         mf._numint._return_nlc_matrix = False
@@ -1626,6 +1638,9 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
     exchange and grid changes to predict the first few potential builds.
     Eligible series also contract exchange on the current occupied
     orbitals and complete the virtual block from a full reference.
+    For supported layouts, the semilocal calculation applies the change
+    in the signed grid coefficients to the current occupied orbitals.
+    It recomputes the density, energy and force at every full integration.
     Later fields use the reference stored for this geometry only.
     On a single tile, eligible fixed grids use the same spatial grouping
     as an independent evaluation. This keeps every point and signed weight.

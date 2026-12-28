@@ -608,11 +608,18 @@ static void values(sycl::queue &q, const BasOffsets &block, const double *env,
 #endif
 
 
-template<bool action>
+#ifdef GPU4PYSCF_PVC_RKS
+namespace field {
+static void apply(sycl::queue &, const Work &, const Panel &, int, const double *, unsigned *);
+}
+#endif
+
+template<bool action, bool field_work = false>
 static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *bas,
                      const int *global, int runs, int nao, int occ, int count,
                      const Panel *panels, const Work &w, int grid_step, int axis_step,
-                     const Projection &f, bool staged)
+                     const Projection &f, bool staged,
+                     double *reference = nullptr, unsigned *invalid = nullptr)
 {
     int pos = 0;
     for (int i = 0; i < count; ++i) {
@@ -695,6 +702,19 @@ static int integrate(sycl::queue &queue, const GTOValEnvVars &env, const int *ba
                      nullptr, f.projected, w.ao + size_t(4) * n * g, p.idx, f.gradient, table))
                 return 1;
         }
+#ifdef GPU4PYSCF_PVC_RKS
+        if constexpr (field_work) {
+            // First retain the actual signed coefficients of the full build.
+            // Subsequent fields only replace its final matrix product.
+            double *prior = reference + size_t(5) * pos;
+            if (invalid) {
+                field::apply(queue, w, p, occ, prior, invalid);
+                pos += g;
+                continue;
+            }
+            queue.memcpy(prior, w.wv, size_t(5) * g * sizeof(double));
+        }
+#endif
         if constexpr (action) {
             bool done = false;
 #ifdef GPU4PYSCF_PVC_RKS
@@ -769,7 +789,7 @@ static int submit_rks(cudaStream_t queue, const GTOValEnvVars *env, const int *b
 #endif
         auto run = work->action ? rks_grid::integrate<true> : rks_grid::integrate<false>;
         return run(queue, *env, bas, global, runs, nao, occ, count, panels, *work,
-                   grid_step, axis_step, *extra, shell_size != 0);
+                   grid_step, axis_step, *extra, shell_size != 0, nullptr, nullptr);
     } catch (const std::exception &e) {
         fprintf(stderr, "SYCL error in GDFT_rks_integrate: %s\n", e.what());
         return 1;
@@ -1117,3 +1137,5 @@ extern "C" int GDFT_rks_atomic(cudaStream_t queue, const GTOValEnvVars *env, con
     }
 }
 #endif
+
+#include "rks_field.cuh"

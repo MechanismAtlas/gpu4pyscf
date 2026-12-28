@@ -868,6 +868,112 @@ class DeviceKernels(unittest.TestCase):
         self.assertIsNone(fitted.symmetric())
 
 
+    def test_field_potential(self):
+        """Check signed weights, a partial panel, an occupied rotation and fallback."""
+        from unittest.mock import patch
+        from pyscf import gto
+        from gpu4pyscf.dft import gen_grid
+
+        if numint.num_devices != 1 or not hasattr(numint.libgdft, 'GDFT_rks_field'):
+            self.skipTest('requires the single-tile PVC field entry point')
+        # Keep only a few centers active while testing the large-matrix ABI.
+        atoms = [('He', (i * 9., 0., 0.)) for i in range(192)]
+        basis = [[0, [1.38, .71], [.4, -.3]], [1, [.76, .43]],
+                 [2, [.86, .73]], [3, [1.012, 1.3], [.49, .2]]]
+        mol = gto.M(atom=atoms, basis={'He': basis}, verbose=0, unit='Bohr')
+        rng = np.random.default_rng(507)
+        block, occ = 4096, 224
+        count = block + 512
+        xyz = rng.normal(size=(count, 3))
+        xyz[block:, 0] += 9.
+        grid = gen_grid.Grids(mol)
+        grid._rks_block_size = block
+        grid.coords = cp.asarray(xyz, order='F')
+        grid.weights = cp.asarray(rng.uniform(-.1, .7, count) / count)
+        ni = numint.NumInt()
+        ni.build(mol, grid.coords)
+        opt = ni.gdftopt
+        n = opt._sorted_mol.nao
+        width = max(len(p[1]) for p in grid.get_non0ao_idx(opt))
+        q, _ = np.linalg.qr(rng.normal(size=(n, occ + 1)))
+        x = np.ascontiguousarray(np.sqrt(2.) * q[:, :occ])
+        ref = numint._FieldPotential(grid, cp.asarray(np.eye(n)))
+        halves = tuple(cp.empty(4*n*block, dtype=np.uint16) for i in range(4))
+        matrix = (*halves, cp.empty(n*n, dtype=np.float32))
+        coeff, orbital, xc = cp.empty_like(cp.asarray(x)), cp.empty(n*block), cp.empty(5*block)
+        tmp = cp.empty(n*n)
+
+        def run(field):
+            v, d, e = cp.zeros((n, n)), cp.empty(count), cp.empty(count)
+            grad = cp.empty(4*occ*block), cp.empty(4*width*block), cp.zeros((n, 3))
+            self.assertTrue(numint._mgga_panels(
+                opt, grid, block, cp.asarray(x), v, d, e, coeff, orbital, xc, None,
+                matrix, grad, field=field, field_tmp=tmp))
+            h = v.get()
+            return h + h.T, d.get(), e.get(), grad[2].get()
+
+        seed = run(ref)
+        self.assertIsNotNone(ref.reference)
+        np.testing.assert_array_equal(seed[0], ref.reference[3])
+        x[:, 0] = np.sqrt(2.) * q[:, -1]
+        control = run(None)
+        accepted = []
+        original = ref.submit
+        def checked(*args):
+            accepted.append(original(*args))
+            return accepted[-1]
+        with patch.object(ref, 'submit', side_effect=checked):
+            trial = run(ref)
+        self.assertEqual(accepted, [True])
+        self.assertGreater(np.linalg.norm(trial[1] - seed[1]), 0.)
+        for got, expected in zip(trial[1:], control[1:]):
+            np.testing.assert_allclose(got, expected, rtol=1.e-10, atol=1.e-12)
+        diff = (trial[0] - control[0]) @ x
+        self.assertLess(np.linalg.norm(diff), .001 * np.linalg.norm(control[0] @ x))
+        # An out-of-range difference must leave every output untouched
+        # for the full fallback, including the gradient accumulator.
+        ref.reference[4][0] = 1.e30
+        with patch.object(ref, 'submit', side_effect=checked):
+            fallback = run(ref)
+        self.assertEqual(accepted, [True, False])
+        for got, expected in zip(fallback, control):
+            np.testing.assert_allclose(got, expected, rtol=1.e-10, atol=1.e-12)
+
+    def test_field_potential_guard(self):
+        """A rejected seed must not put an older approximation in service."""
+        from unittest.mock import patch
+
+        # Shape-only inputs. The kernel is never called on these addresses.
+        n, occ, size = 3072, 224, 4352
+        def array(shape, address):
+            return SimpleNamespace(shape=shape, size=int(np.prod(shape)), dtype=np.float64,
+                                   data=SimpleNamespace(ptr=address), strides=(),
+                                   flags=SimpleNamespace(c_contiguous=True))
+        grid = object()
+        opt = SimpleNamespace(_ao_idx=np.arange(n, dtype=np.int32))
+        ref = numint._FieldPotential(grid, array((n, n), 400))
+        desc = np.array([(64,)], dtype=[('width', 'i')])
+        buffers = [array((1,), 8*i+8) for i in range(17)]
+        buffers[2] = array((n, occ), 200)
+        buffers[4] = array((size,), 300)
+        for i in range(12, 16):
+            buffers[i].dtype = np.uint16
+        buffers[16].dtype = np.float32
+        tmp = array((n*n,), 500)
+        def submit(*args):
+            self.fail('invalid buffers reached the native operation')
+        def attempt(g, work):
+            return ref.submit(submit, (SimpleNamespace(value=1),), opt, g, desc, buffers,
+                              None, work, 3, 1)
+        self.assertFalse(attempt(object(), tmp))
+        self.assertFalse(attempt(grid, None))
+        self.assertFalse(attempt(grid, array((n*n-1,), 500)))
+        with patch.object(np, 'empty', side_effect=MemoryError) as allocate:
+            self.assertFalse(attempt(grid, tmp))
+            allocate.assert_called_once()
+        self.assertIsNone(ref.reference)
+
+
     def test_fitted_exchange(self):
         """Check occupied actions, signed residuals, the last block and ABI bounds."""
         from gpu4pyscf.df._sparse_exchange import _supported

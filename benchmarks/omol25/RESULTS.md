@@ -12,28 +12,28 @@ as numerical benchmarks. They do not certify a direct dataset extension.
 
 ## Latest verified performance
 
-The [thirty-second checkpoint](#thirty-second-pvc-checkpoint) used the default
+The [thirty-third checkpoint](#thirty-third-pvc-checkpoint) used the default
 evaluator on all twelve tiles of one Aurora node. The
-[component table](#component-times-for-the-thirty-second-build) compares
+[component table](#component-times-for-the-thirty-third-build) compares
 its synchronized profiles with the original implementation.
 
-| 136-atom QM/MM | Certified `2f7156f7` | Pine1002 | Speedup |
+| 136-atom QM/MM | Certified `2f7156f7` | Cypress1053 | Speedup |
 |---|---:|---:|---:|
-| One cold evaluation | 159.40 s | 22.55 s | 7.07× |
-| Wall time for twelve cold evaluations | 198.22 s | 32.091 s | 6.18× |
-| Mean evaluation in that run | 173.91 s | 24.801 s | 7.01× |
+| One cold evaluation | 159.40 s | 22.50 s | 7.08× |
+| Wall time for twelve cold evaluations | 198.22 s | 31.667 s | 6.26× |
+| Mean evaluation in that run | 173.91 s | 24.748 s | 7.03× |
 
-The cold wall time gives 1,346.16 frames per node-hour.
-The sustained test completed 48 frames in 93.514 s including
-startup, or 1,847.86 frames per node-hour. At fixed geometry,
-the 60 additional charge environments took 12.503 s on average
-and at most 17.408 s for SCF and both gradients.
+The cold wall time gives 1,364.21 frames per node-hour.
+The sustained test completed 48 frames in 94.195 s including
+startup, or 1,834.48 frames per node-hour. At fixed geometry,
+the 60 additional charge environments took 12.021 s on average
+and at most 16.795 s for SCF and both gradients.
 
-| QM atoms | Original frames per tile-hour | Pine1002 frames per tile-hour | Pine1002 frames per node-hour | Speedup |
+| QM atoms | Original frames per tile-hour | Cypress1053 frames per tile-hour | Cypress1053 frames per node-hour | Speedup |
 |---|---:|---:|---:|---:|
-| 21 | 900.6 | 6,695.53 | 80,346.34 | 7.43× |
-| 42 | 401.1 | 2,276.28 | 27,315.32 | 5.68× |
-| 63 | 167.2 | 686.63 | 8,239.61 | 4.11× |
+| 21 | 900.6 | 6,618.01 | 79,416.08 | 7.35× |
+| 42 | 401.1 | 2,246.32 | 26,955.88 | 5.60× |
+| 63 | 167.2 | 684.79 | 8,217.52 | 4.10× |
 
 The packed rates use the common wall interval after warmup. All 792
 evaluations passed verification, including 144 warmups. For estimates
@@ -5579,3 +5579,188 @@ The archive has SHA-256
 `9640e03af921b97f8077aa1a380a67a0ef1db076bbb65caf26ecad2657ee66a1`.
 The default suite used the `ji655a` log prefix. The matched field
 runs used `ji655l`. The field order check used `ji655m`.
+
+## Thirty-third PVC checkpoint
+
+### Computing the change in the semilocal potential
+
+Cypress1053 reduces the cost of changing the MM charges while keeping
+the atoms fixed. In eligible large restricted calculations the first
+environment supplies a full fine-grid matrix and five signed coefficients
+per point. The enzyme uses 158.15 MB of host storage for this reference.
+It lasts only for this call. Each full integration still computes the
+density, energy and requested gradient at the current orbitals.
+
+In later fields, the code subtracts the stored coefficients from the
+current values. It applies this difference to the current occupied
+orbitals. A symmetric matrix completion keeps the virtual block of
+the reference. This approximation can change the SCF trajectory.
+The force calculation uses the current coefficients, including negative
+weights, with the original grid, screening and acceptance checks.
+
+The products use FP16 inputs scaled by powers of two and FP32
+accumulation. The result and symmetric completion use FP64. The native
+path works inside existing device buffers. An unsupported layout, missing
+operation, insufficient space or FP16 input overflow returns control to
+the ordinary full integration before publishing any trial outputs.
+A native execution failure aborts the calculation.
+
+### Six fields on the same enzyme
+
+The comparison used the same node, one worker per tile and the same
+sequence of native, half, vacuum, randomly perturbed, local and quadrupole
+fields. The order of the two builds was reversed in the second pair.
+Each node rate includes process startup, imports, setup and all 72
+calculations through the final exit. The mean call measures the public
+function. The first and follow-up columns measure SCF and both gradients.
+All 288 calculations passed the reference checks.
+
+| Run | Mean six-field call, s | First field, s | Mean follow-up, s | Node wall, s |
+|---|---:|---:|---:|---:|
+| 1. Pine1002 | 89.863 | 26.452 | 12.471 | 93.002 |
+| 2. Cypress1053 | 87.687 | 26.568 | 12.010 | 91.022 |
+| 3. Cypress1053 | 87.530 | 26.445 | 12.009 | 90.760 |
+| 4. Pine1002 | 89.730 | 26.352 | 12.467 | 93.014 |
+
+Pooled throughput increased from 2,786.86 to 2,851.76 fields per node-hour,
+a gain of 2.33%. The two launch orders gave 2.18% and 2.48%.
+The mean six-field call fell from 89.796 to 87.608 s, with 24 of 24
+matched calls faster. Each follow-up averaged 12.469 s on Pine1002
+and 12.009 s on Cypress1053. The new calculation was faster on
+120 of 120 follow-ups. The two builds took equal numbers of SCF
+cycles in 24 of 24 first fields and 120 of 120 follow-ups.
+Preparing the first field took 0.104 s longer on average. Later fields
+saved 0.459 s each, ranging from 0.287 to 0.787 s. An independent CPU
+calculation on six reserved cores finished during the first Cypress run.
+The reverse pair ran after that calculation ended.
+The largest Cypress1053 errors were 0.012521 meV/atom for energy,
+3.3433 meV/Å for QM forces and 0.4119 meV/Å for MM forces.
+
+### Different starting fields and fallback checks
+
+Changing the first environment can change the final forces for the
+same target. On the enzyme, each of the six environments came first
+twice. All 72 results passed against their own FP64 controls. The
+peak errors were 0.012502 meV/atom for energy, 4.2466 meV/Å for QM forces
+and 0.5602 meV/Å for MM forces. The mean follow-up took 12.969 s.
+
+For identical starts, the largest change in a QM force component
+at the same target was 0.306 meV/Å. Across different starts,
+48 of 360 comparisons reached at least 5 meV/Å, with a peak of
+6.7881 meV/Å. Two results can fall on opposite sides of their common
+reference and individually pass the 5 meV/Å limit. Record the starting
+environment when comparing runs. These tests do not establish order
+independence.
+
+The twelve previously fixed displacements passed all 48 evaluations
+of their paired environments in both orders. The largest QM force error
+was 4.88167 meV/Å. A separate 48-evaluation repeat of displacement 11
+passed with a peak of 4.89934 meV/Å for vacuum followed by native
+charges. That leaves 0.10066 meV/Å of margin on this test.
+
+Two instrumented launches checked the routes separately. All twelve
+reference captures and 172 later fine-grid applications succeeded in the
+first. In the second, four simulated capture refusals disabled reuse for
+those series. In the other series, 62 later applications used the full
+fallback and 56 used the fast path. The 144 calculations passed. Neither
+instrumented run contributed to the speed comparison.
+
+### Default settings on twelve PVC tiles
+
+All 69 core tests, 200 additional SYCL tests, ten parity cases and
+twelve cold enzyme evaluations passed. Each cold enzyme evaluation
+used ten SCF cycles. All 792 packed solves, 48 sustained solves and
+72 fixed-geometry calculations passed. The 60 follow-ups in this
+separate fixed-geometry run averaged 12.021 s and took at most
+16.795 s for SCF and both gradients. The extra checks included
+60 checks against the original GPU reference, 60 against the CPU
+reference, twelve gas-phase and twelve protein profiles, and
+24 displaced calculations. The table reports peak
+absolute errors in the standard checks.
+
+Compared with the previous independent suite, packed rates were 1.16%,
+1.32% and 0.27% lower for 21, 42 and 63 atoms. Sustained enzyme throughput
+was 0.72% lower. These workloads skip the new calculation. The paired
+timings above measure only the six-field workload.
+
+| Reference comparison | Energy, meV/atom | QM force, meV/Å | MM force, meV/Å |
+|---|---:|---:|---:|
+| Acetate | 0.005357 | 0.1688 | — |
+| Iodomethane | 0.057115 | 0.7444 | — |
+| Hexaaquamagnesium | 0.008617 | 0.2405 | — |
+| Zinc complex | 0.017076 | 0.3610 | — |
+| Iron quintet | 0.001793 | 0.0685 | — |
+| Enzyme, one cold evaluation | 0.007206 | 1.1841 | — |
+| Enzyme, twelve cold workers | 0.007975 | 1.2518 | — |
+| Enzyme, sustained | 0.007966 | 1.2352 | 0.1671 |
+| Enzyme, 24 displaced geometries | 0.011455 | 1.4852 | 0.4029 |
+| Native and changed charges | 0.012426 | 3.3423 | 0.4120 |
+| Small systems, 60 evaluations | 0.057115 | 0.8585 | — |
+
+The second comparison used separate CPU calculations on the five small
+systems at four geometries each. Coordinates matched exactly in bohr.
+The CPU forces included the auxiliary-basis response.
+
+| GPU calculation against CPU | Passed | Energy, meV/atom | Force, meV/Å |
+|---|---:|---:|---:|
+| Full precision | 20/20 | 0.0004571 | 0.010608 |
+| Automatic | 20/20 | 0.0017717 | 0.421702 |
+| 16-bit integers | 20/20 | 0.0566646 | 0.863298 |
+| FP32 | 20/20 | 0.0019834 | 0.801455 |
+
+### Component times for the thirty-third build
+
+Each cell compares mean exclusive seconds from the original build
+and Cypress1053, in that order. The synchronized profiles are independent
+of the throughput runs. They include startup on each worker. Each
+column uses two normal profiles for a small system or six for the
+enzyme. A separate set of twelve profiles traced individual kernels.
+All 24 passed. Unassigned time stayed below 62 microseconds per frame.
+The final fine-grid calculation can produce both the potential and
+the semilocal gradient. Its time is included with the potential.
+The original runs used log suffixes `807jz1_Base` and `807jz2_Base`.
+
+| Work | 21 atoms | 42 atoms | 63 atoms | 136 atoms |
+|---|---:|---:|---:|---:|
+| Exchange and predictors | 0.919 → 0.193 | 0.823 → 0.319 | 1.662 → 1.192 | 40.020 → 5.800 |
+| Coulomb builds and solves | 0.560 → 0.220 | 0.943 → 0.533 | 2.631 → 1.193 | 23.321 → 2.754 |
+| Density-fitting construction | 0.799 → 0.466 | 0.975 → 0.519 | 1.489 → 0.855 | 18.822 → 4.216 |
+| Integral setup | 1.131 → 0.100 | 1.157 → 0.120 | 1.252 → 0.140 | 8.013 → 0.508 |
+| Semilocal potential and grid setup | 2.532 → 0.316 | 2.391 → 1.234 | 5.038 → 1.650 | 17.793 → 3.952 |
+| VV10 potential and gradient | 0.216 → 0.080 | 0.579 → 0.318 | 0.919 → 0.630 | 5.157 → 1.995 |
+| Overlap and orbital solves | 0.718 → 0.162 | 1.166 → 0.280 | 1.930 → 0.480 | 14.915 → 0.962 |
+| SCF updates and initial density | 0.285 → 0.385 | 0.307 → 0.537 | 0.439 → 1.427 | 1.013 → 1.249 |
+| Core Hamiltonian and embedding | 0.177 → 0.044 | 0.172 → 0.050 | 0.236 → 0.069 | 1.759 → 0.247 |
+| Semilocal gradient | 0.180 → 0.002 | 0.548 → 0.002 | 0.913 → 0.002 | 4.405 → 0.003 |
+| Occupied fitting for forces | 0.083 → 0.055 | 0.147 → 0.014 | 0.513 → 0.041 | 8.429 → 0.602 |
+| Rys derivatives including embedding | 0.162 → 0.008 | 0.451 → 0.009 | 1.057 → 0.016 | 13.723 → 0.087 |
+| Other Coulomb and exchange forces | 0.473 → 0.195 | 0.630 → 0.293 | 0.985 → 0.452 | 9.859 → 2.235 |
+| Other gradient and evaluation | 0.385 → 0.408 | 0.465 → 0.018 | 0.390 → 0.436 | 0.590 → 0.517 |
+| Total | 8.619 → 2.634 | 10.752 → 4.248 | 19.454 → 8.584 | 167.818 → 25.126 |
+| Mean cycles | 10.500 → 8.000 | 8.000 → 9.000 | 12.500 → 13.500 | 14.500 → 10.000 |
+
+The 77-file source manifest has SHA-256
+`7bb8d5642e2a60cd98805b6c69c39423b4babe2564cbd7aebd227d711acba2f6`.
+The archive has SHA-256
+`538c16ad35e5c1328531dc44969019a63e8ddbbf2f0a4c2f040d5f904f363260`.
+The default suite used the `ji658a` prefix. The displacement, repeat,
+field order, matched timing and instrumented runs used `ji658b` through
+`ji658i`.
+
+### Mixed training workload on Cypress1053
+
+The same 2,366 development geometries used in the [mixed training
+workload](#subpanels-on-the-mixed-training-workload) ran in 454.347 s from
+input ingest to exit, or 18,746.92 structures per node-hour. All 2,366
+passed their original FP64 checks. The largest errors were
+0.009473 meV/atom in energy and 4.42718 meV/Å in force.
+The 252 comparisons at matching composition, charge and multiplicity
+retained their energy order, including the 192 designated pairs.
+The largest gap error was 0.029151 meV.
+
+The panel contained 365 ions. All inputs were singlets with 3–55 atoms.
+This single run checks ordinary evaluation on varied molecules. Each
+structure has its own geometry and gets no fixed-geometry reuse. The
+throughput improvement above applies to changing fields. The
+[comparison with published labels](COMPATIBILITY.md) remains a separate
+requirement for extending OMol25.

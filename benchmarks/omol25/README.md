@@ -117,6 +117,15 @@ of the remaining environments separately. The evaluator can reuse integral
 data and the first converged density within the batch. Its workspace is
 discarded on return. A new QM geometry requires a new call.
 
+On supported large restricted calculations, the solver keeps the first
+field's fine-grid potential and five signed coefficients per grid point
+in host memory. For the 136-atom example these arrays total about 158 MB.
+Later solves apply the change in those coefficients to the current
+occupied orbitals. Each full integration computes the density and energy
+again, and each force uses the current field. If the reference or the
+required scratch space is unavailable, the solver uses the ordinary
+matrix calculation. There is no additional option to set.
+
 Use `--displacement` to repeat the field sequence on any of the 36 enzyme
 geometries in `perturbations.py`. Switching the starting field can change
 the converged forces enough to matter near the acceptance limit. Use both

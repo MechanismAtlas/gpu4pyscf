@@ -892,9 +892,93 @@ class _Subpanels:
         return True
 
 
+class _FieldPotential:
+    """Reference for a single fixed-geometry series, in sorted AO order.
+
+    Save the final semilocal matrix and its five signed grid coefficients
+    on the host. Every subsequent field computes a fresh density, energy
+    and force. Only the difference between two sets of coefficients is
+    applied to the current occupied orbitals.
+    """
+
+    def __init__(self, grids, overlap):
+        self.grids = grids
+        self.overlap = overlap
+        self.reference = None
+
+    def submit(self, kernel, args, opt, grids, desc, buffers, gradient, tmp, sx, ax):
+        if grids is not self.grids or tmp is None or len(buffers) != 17:
+            return False
+        n, occ = buffers[2].shape
+        size = buffers[4].size
+        s = self.overlap
+        if (not 3072 <= n <= 4096 or not 200 <= occ <= 352 or occ % 32
+                or s is None or s.shape != (n, n) or s.dtype != np.float64
+                or not (s.flags.c_contiguous or s.flags.f_contiguous)
+                or tmp.size != n*n or size <= 0 or not len(desc)
+                or size*5 + n*occ + n + 1 > n*n
+                or size*5 > (n - int(desc['width'].max())) * 4096):
+            return False
+        arrays = (*buffers, *(gradient or (None,) * 3), tmp)
+        if len(arrays) != 21:
+            return False
+        for i, a in enumerate(arrays):
+            if a is None:
+                continue
+            dtype = np.float32 if i == 16 else np.uint16 if 12 <= i <= 15 else np.float64
+            if a.dtype != dtype or not (a.flags.c_contiguous or (i == 0 and a.flags.f_contiguous)):
+                return False
+
+        # The workspace owns the immutable quadrature and its screened rows.
+        # Hold actual owners in addition to checking addresses and panel order.
+        capture = self.reference is None
+        try:
+            owners = (opt, buffers[0], buffers[1], s)
+            layout = (args[0].value, n, occ, sx, ax, desc.tobytes(),
+                      tuple((int(a.data.ptr), a.shape, a.strides) for a in owners[1:]))
+            order = np.asarray(opt._ao_idx)
+            if (order.shape != (n,) or order.dtype.kind not in 'iu' or
+                    order.min() < 0 or order.max() >= n):
+                return False
+            if capture:
+                idx = np.array(order, dtype=np.int32, order='C', copy=True)
+                v = np.empty((n, n))
+                weights = np.empty(5*size)
+            else:
+                held, signature, idx, v, weights = self.reference
+                if (any(x is not y for x, y in zip(owners, held)) or signature != layout
+                        or not np.array_equal(order, idx)):
+                    return False
+            # Match field::Buffers and field::Reference. The native call is
+            # synchronous, including all transfers and exceptional exits.
+            arena = np.array([[a.data.ptr if a is not None else 0 for a in arrays],
+                              [a.size if a is not None else 0 for a in arrays]], dtype=np.uintp)
+            ref = np.array([v.ctypes.data, weights.ctypes.data, idx.ctypes.data, s.data.ptr,
+                            v.size, weights.size, idx.size, s.size], dtype=np.uintp)
+        except MemoryError:
+            return False
+        ptr = ctypes.c_void_p
+        rc = kernel(*args, ptr(arena.ctypes.data), sx, ax, ptr(ref.ctypes.data), int(capture))
+        if rc == 1:
+            return False
+        if rc:
+            raise RuntimeError('SYCL field grid integration failed')
+        if capture:
+            # The ordinary integration returns one side of V + V.T.
+            try:
+                v += v.T
+                if np.isfinite(v).all() and np.isfinite(weights).all():
+                    self.reference = owners, layout, idx, v, weights
+            except MemoryError:
+                # The full integration succeeded. Only the host cache is optional.
+                self.reference = None
+        return True
+
+
+
 def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
                  coeff_work, orbital_work, xc_work, action, matrix, gradient=None,
-                 atomic_work=None):
+                 atomic_work=None, field=None, field_tmp=None):
     """Submit the fixed-grid FP64 density and restricted potential as one loop.
 
     The working arrays belong to this integration. The AO values and projections
@@ -1057,10 +1141,15 @@ def _mgga_panels(opt, grids, block_size, coeff, potential, density, energy,
         plan = getattr(grids, '_rks_subpanels', None)
         if plan is not None and plan.submit(opt, grids, rows, buffers, gradient):
             return True
-    err = kernel(ptr(cupy.cuda.get_current_stream().ptr), ctypes.byref(opt.envs_cache),
-                 ptr(mol._bas.ctypes.data), ptr(opt.l_ctr_offsets.ctypes.data),
-                 runs, n, nocc, len(rows), ptr(desc.ctypes.data), ptr(pointers.ctypes.data),
-                 stride, axis, *extra)
+    args = (ptr(cupy.cuda.get_current_stream().ptr), ctypes.byref(opt.envs_cache),
+            ptr(mol._bas.ctypes.data), ptr(opt.l_ctr_offsets.ctypes.data),
+            runs, n, nocc, len(rows), ptr(desc.ctypes.data))
+    if field is not None and action is None and shells is not None and block_size == 4096:
+        apply = getattr(libgdft, 'GDFT_rks_field', None)
+        if apply is not None and field.submit(apply, args, opt, grids, desc, buffers,
+                                              gradient, field_tmp, stride, axis):
+            return True
+    err = kernel(*args, ptr(pointers.ctypes.data), stride, axis, *extra)
     if err:
         raise RuntimeError('SYCL restricted grid integration failed')
     return True
@@ -1226,7 +1315,9 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
             submitted = _mgga_panels(
                 opt, grids, block_size, mo_coeff, vx if action else vmat, density,
                 energy, mo_buf, buf, xc_work, weight_buf if action else None, matrix,
-                (grad_work, projected, grad_ao) if gradient else None)
+                (grad_work, projected, grad_ao) if gradient else None,
+                field=getattr(ni, '_field_potential', None),
+                field_tmp=None if action else vtmp_buf)
             if submitted:
                 pos = ngrids_local
         elif (not action and not gradient and not _use_vxc_u16 and hermi == 1
