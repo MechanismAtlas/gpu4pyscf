@@ -2,6 +2,16 @@
 ![nightly](https://github.com/pyscf/gpu4pyscf/actions/workflows/nightly_build.yml/badge.svg)
 [![PyPI version](https://badge.fury.io/py/gpu4pyscf-cuda11x.svg)](https://badge.fury.io/py/gpu4pyscf-cuda11x)
 
+## OMol25 on Aurora
+
+For Intel Data Center GPU Max on Aurora, [build the SYCL backend](#building-with-sycl)
+and follow the [OMol25 benchmark guide](benchmarks/omol25/README.md).
+The [Aurora results](benchmarks/omol25/RESULTS.md) cover independent molecules,
+enzyme QM/MM and repeated charge environments at fixed geometry.
+Validation uses the project's FP64 reference. Read the
+[dataset compatibility findings](benchmarks/omol25/COMPATIBILITY.md)
+before combining these calculations with published OMol25 labels.
+
 ## Installation
 
 > [!NOTE]

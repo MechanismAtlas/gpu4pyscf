@@ -15,7 +15,9 @@ as numerical benchmarks. They do not certify a direct dataset extension.
 The [thirty-third checkpoint](#thirty-third-pvc-checkpoint) used the default
 evaluator on all twelve tiles of one Aurora node. The
 [component table](#component-times-for-the-thirty-third-build) compares
-its synchronized profiles with the original implementation.
+its synchronized profiles with the original implementation. The
+[release verification](#release-verification) repeats the benchmarks
+after the Python fixes.
 
 | 136-atom QM/MM | Certified `2f7156f7` | Cypress1053 | Speedup |
 |---|---:|---:|---:|
@@ -39,6 +41,32 @@ The packed rates use the common wall interval after warmup. All 792
 evaluations passed verification, including 144 warmups. For estimates
 on diverse geometries, see the [2,366-frame training panel](#subpanels-on-the-mixed-training-workload).
 The [benchmark guide](README.md) explains how to measure a new workload.
+
+## Release verification
+
+The release check on 28 December 2026 used the solver in `ef1b0da5`
+and the same native libraries as Cypress1053. It passed all 269 SYCL
+tests, ten parity cases and twelve simultaneous enzyme evaluations.
+Separate checks exercised the 512-dimensional generalized eigensolver,
+a two-tile spin-unrestricted gradient against the CPU result and four
+periodic QM/MM tests.
+
+The 136-atom enzyme took 22.56 s on one tile and 31.936 s for twelve
+cold evaluations together. The sustained run delivered 1,840.56 frames
+per node-hour over 48 frames. All 72 fixed-geometry calculations passed.
+The 60 additional environments averaged 12.043 s for SCF and both
+gradients, with a maximum of 16.735 s. All 792 packed evaluations
+passed, including warmups. The measured rates after warmup were
+79,324, 27,161 and 8,320 frames per node-hour for 21, 42 and 63 atoms
+respectively.
+
+The [mixed panel](#mixed-training-workload-on-cypress1053) took
+456.904 s from input ingest to process exit, or 18,642 structures per
+node-hour. All 2,366 structures passed against their original FP64
+controls. The largest errors were 0.009473 meV/atom in energy and
+4.42720 meV/Å in force. All 252 energy comparisons retained their
+ordering, with a maximum gap error of 0.029180 meV. These runs check
+reproducibility. They were timed independently of the earlier runs.
 
 ## Starting point
 
