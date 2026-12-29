@@ -438,17 +438,21 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     t0 = log.timer_debug1('contract int3c2e_ejk_ip1', *t0)
 
     if auxbasis_response:
-        # (d/dX P|Q) contributions
+        # (d/dX P|Q) contributions — loop over spin channels with zero-copy
+        # 2D GEMM instead of a 4D einsum transpose copy that OOMs at nao >= 4000.
+        naux = dm_oo.shape[1]
         if j_factor == 0:
-            dm_aux = None
+            dm_aux = cp.zeros((naux, naux), dtype=dm_oo.dtype)
         else:
-            dm_aux = auxvec[:,None] * auxvec
-        if dm_factor_l is dm_factor_r:
-            dm_aux = contract('nrij,nsij->rs', dm_oo, dm_oo,
-                              alpha=-k_factor, beta=j_factor, out=dm_aux)
-        else:
-            dm_aux = contract('nrij,nsji->rs', dm_oo, dm_oo,
-                              alpha=-k_factor, beta=j_factor, out=dm_aux)
+            dm_aux = (auxvec[:, None] * auxvec) * j_factor
+        for s in range(dm_oo.shape[0]):
+            if dm_factor_l is dm_factor_r:
+                m = dm_oo[s].reshape(naux, -1)
+                dm_aux += (-k_factor) * (m @ m.T)
+            else:
+                ml = dm_oo[s].reshape(naux, -1)
+                mr = dm_oo[s].transpose(0, 2, 1).reshape(naux, -1)
+                dm_aux += (-k_factor) * (ml @ mr.T)
         dm_aux = dm_aux[aux_sorting[:,None], aux_sorting]
         ejk_aux -= cp.asarray(
             int2c2e_ip1_per_atom(auxmol, dm_aux, omega, lr_factor, sr_factor))

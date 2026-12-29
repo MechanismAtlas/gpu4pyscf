@@ -483,10 +483,33 @@ def _auxiliary_gram(dm_oo, alpha):
     # Each row holds the flattened occupied pair matrix for one auxiliary
     # function. SYRK sees the transpose in column-major order. Its upper
     # triangle is the lower triangle of the C-contiguous output.
+    # Intel oneMKL PVC column_major::syrk silently corrupts outputs on large
+    # operands (observed 0.354 error on 173a DHFR at n=11030, k=162409,
+    # 14.3 GiB). Chunk along k with contiguous FP64 GEMM slices <= 512 MiB
+    # whenever dm_oo exceeds 1 GiB or k > 65536.
     n = len(dm_oo)
     k = dm_oo.size // n
     result = cp.empty((n, n), dtype=np.float64)
-    cp.cuda.cublas._onemkl().onemkl_dsyrk(
+    mkl = cp.cuda.cublas._onemkl()
+    if dm_oo.nbytes >= (1 << 30) or k > 65536:
+        a2 = dm_oo.reshape(n, k)
+        blk = max(1, min(k, 65536, (64 << 20) // max(n, 1)))
+        if blk == k:
+            mkl.onemkl_dgemm(
+                1, 0, n, n, k, float(alpha),
+                int(a2.data.ptr), k, int(a2.data.ptr), k,
+                0.0, int(result.data.ptr), n)
+        else:
+            for p0 in range(0, k, blk):
+                p1 = min(p0 + blk, k)
+                kb = p1 - p0
+                sl = cp.ascontiguousarray(a2[:, p0:p1])
+                mkl.onemkl_dgemm(
+                    1, 0, n, n, kb, float(alpha),
+                    int(sl.data.ptr), kb, int(sl.data.ptr), kb,
+                    0.0 if p0 == 0 else 1.0, int(result.data.ptr), n)
+        return hermi_triu(result, hermi=1, inplace=True)
+    mkl.onemkl_dsyrk(
         0, 1, n, k, alpha, int(dm_oo.data.ptr), k, 0., int(result.data.ptr), n)
     return hermi_triu(result, hermi=1, inplace=True)
 
@@ -585,7 +608,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         b_mo_full = None
         if not getattr(dfobj_cache, '_retain_cderi', False) and get_avail_mem(exclude_memory_pool=True) < 16e9:
             dfobj_cache._aux_coef_device = None
-        blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
+        _blk_frac = .25 if nao > 4096 else .4
+        blksize = max(1, min(batch_size, int(mem_avail*_blk_frac/(nao*nao*2*8))//8*8))
         if shared:
             blksize = min(blksize, 64)
         if j_factor != 0:
@@ -600,7 +624,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
         batch_size = min(batch_size, int((aux_offsets[1:]-aux_offsets[:-1]).max()))
         aux_batches = len(aux_offsets) - 1
 
-        blksize = max(1, min(batch_size, int(mem_avail*.4/(nao*nao*2*8))//8*8))
+        _blk_frac = .25 if nao > 4096 else .4
+        blksize = max(1, min(batch_size, int(mem_avail*_blk_frac/(nao*nao*2*8))//8*8))
         log.debug1('%.3f GB free memory. nao_pair=%d naux=%d batch_size=%d blksize=%d',
                    mem_free*1e-9, nao_pair, naux, batch_size, blksize)
 

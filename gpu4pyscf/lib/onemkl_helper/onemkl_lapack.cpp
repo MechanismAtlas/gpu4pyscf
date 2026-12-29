@@ -388,11 +388,25 @@ extern "C" void onemkl_bfgemm_f32(int transa, int transb, long m, long n, long k
       });
 }
 
+// Intel oneMKL PVC column_major::syrk silently corrupts outputs on large
+// operands (observed 0.354 error on 173a DHFR at n=11030, k=162409, 14.3 GiB).
+// Route large syrk calls through our chunked onemkl_dgemm / onemkl_sgemm path
+// so every hardware call stays strictly within safe PVC limits.
+static constexpr size_t ONEMKL_PVC_SYRK_MAX_BYTES = 1ULL << 30;  // 1 GiB
+static constexpr long ONEMKL_PVC_SYRK_MAX_K = 1L << 16;          // 65536
+
 // Column-major symmetric rank-k update: C <- alpha op(A) op(A)^T + beta C.
 // uplo: 0 = U, 1 = L. trans: 0 = N (A A^T), 1 = T (A^T A).
 extern "C" void onemkl_dsyrk(int uplo_lower, int trans, long n, long k,
                              double alpha, const double* a, long lda,
                              double beta, double* c, long ldc) {
+  if (n <= 0) return;
+  const size_t a_bytes = size_t(trans ? n : k) * size_t(lda) * sizeof(double);
+  if (k <= 0 || k > ONEMKL_PVC_SYRK_MAX_K || lda > ONEMKL_PVC_SYRK_MAX_K ||
+      a_bytes >= ONEMKL_PVC_SYRK_MAX_BYTES) {
+    onemkl_dgemm(trans, trans ? 0 : 1, n, n, k, alpha, a, lda, a, lda, beta, c, ldc);
+    return;
+  }
   auto queue = *sycl_get_queue();
   auto uplo = uplo_lower ? oneapi::mkl::uplo::L : oneapi::mkl::uplo::U;
   oneapi::mkl::blas::column_major::syrk(queue, uplo, _mkl_op(trans),
@@ -402,6 +416,13 @@ extern "C" void onemkl_dsyrk(int uplo_lower, int trans, long n, long k,
 extern "C" void onemkl_ssyrk(int uplo_lower, int trans, long n, long k,
                              float alpha, const float* a, long lda,
                              float beta, float* c, long ldc) {
+  if (n <= 0) return;
+  const size_t a_bytes = size_t(trans ? n : k) * size_t(lda) * sizeof(float);
+  if (k <= 0 || k > ONEMKL_PVC_SYRK_MAX_K || lda > ONEMKL_PVC_SYRK_MAX_K ||
+      a_bytes >= ONEMKL_PVC_SYRK_MAX_BYTES) {
+    onemkl_sgemm(trans, trans ? 0 : 1, n, n, k, alpha, a, lda, a, lda, beta, c, ldc, 0);
+    return;
+  }
   auto queue = *sycl_get_queue();
   auto uplo = uplo_lower ? oneapi::mkl::uplo::L : oneapi::mkl::uplo::U;
   oneapi::mkl::blas::column_major::syrk(queue, uplo, _mkl_op(trans),

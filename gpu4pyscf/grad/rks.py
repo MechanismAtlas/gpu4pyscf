@@ -1099,22 +1099,20 @@ def get_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     dweightdA_right = rho[0] * exc
     del rho
 
-    available_gpu_memory = get_avail_mem()
-    available_gpu_memory = int(available_gpu_memory * 0.1) # Don't use too much gpu memory
-    ao_nbytes_per_grid = ((2*3) * natm) * 8
+    available_gpu_memory = get_avail_mem(exclude_memory_pool=True)
+    available_gpu_memory = int(available_gpu_memory * 0.25) # Leave headroom for get_dweight_dA temporaries
+    ao_nbytes_per_grid = (16 * natm) * 8
     ngrids_per_batch = int(available_gpu_memory / ao_nbytes_per_grid)
     if ngrids_per_batch < 16:
         raise MemoryError(f"Out of GPU memory for XC energy first derivative, available gpu memory = {get_avail_mem()}"
                           f" bytes, nao = {nao}, natm = {natm}, ngrids (nonzero rho) = {ngrids}")
-    ngrids_per_batch = (ngrids_per_batch + 16 - 1) // 16 * 16
-    ### Don't split the batch too small for get_dweight_dA()
-    # ngrids_per_batch = min(ngrids_per_batch, MIN_BLK_SIZE)
+    ngrids_per_batch = min(65536, (ngrids_per_batch + 16 - 1) // 16 * 16)
 
     for g0 in range(0, ngrids, ngrids_per_batch):
         g1 = min(g0 + ngrids_per_batch, ngrids)
         dweight_dA = get_dweight_dA(_sorted_mol, grids, (g0,g1))
         de_grid_response_weight += cupy.einsum("Adg->Ad", dweight_dA * dweightdA_right[g0:g1])
-    del dweight_dA
+        del dweight_dA
     del dweightdA_right
     del exc
 
@@ -1334,16 +1332,14 @@ def get_nlc_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=
     de_grid_response_weight = cupy.zeros((natm, 3))
     dweightdA_right = rho_i * (beta + E_i)
 
-    available_gpu_memory = get_avail_mem()
-    available_gpu_memory = int(available_gpu_memory * 0.5) # Don't use too much gpu memory
-    ao_nbytes_per_grid = ((2*3) * natm) * 8
+    available_gpu_memory = get_avail_mem(exclude_memory_pool=True)
+    available_gpu_memory = int(available_gpu_memory * 0.25) # Leave headroom for get_dweight_dA temporaries
+    ao_nbytes_per_grid = (16 * natm) * 8
     ngrids_per_batch = int(available_gpu_memory / ao_nbytes_per_grid)
     if ngrids_per_batch < 16:
         raise MemoryError(f"Out of GPU memory for NLC energy first derivative, available gpu memory = {get_avail_mem()}"
                           f" bytes, nao = {nao}, natm = {natm}, ngrids (nonzero rho) = {ngrids}")
-    ngrids_per_batch = (ngrids_per_batch + 16 - 1) // 16 * 16
-    ### Don't split the batch too small, it'll damage the performance of VXC_vv10nlc_grad_eval_E_grid_response_offdiagonal kernel
-    # ngrids_per_batch = min(ngrids_per_batch, MIN_BLK_SIZE)
+    ngrids_per_batch = min(65536, (ngrids_per_batch + 16 - 1) // 16 * 16)
 
     g0_nonzero = 0
     for g0_full in range(0, ngrids_full, ngrids_per_batch):
@@ -1394,11 +1390,12 @@ def get_nlc_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=
         if err != 0:
             raise RuntimeError('CUDA Error in vv10 gradient (grid response) kernel')
 
+        grid_offsets_h = grid_offsets_of_atom.get().tolist()
+        blk_n = g1 - g0
         for i_atom in range(natm):
-            range_0, range_1 = grid_offsets_of_atom[i_atom] - g0, grid_offsets_of_atom[i_atom + 1] - g0
-            range_0 = max(range_0, 0)
-            range_1 = min(range_1, g1)
-            if range_0 >= g1 or range_1 < 0:
+            range_0 = max(grid_offsets_h[i_atom] - g0, 0)
+            range_1 = min(grid_offsets_h[i_atom + 1] - g0, blk_n)
+            if range_0 >= blk_n or range_1 <= 0:
                 continue
 
             E_Bgr_i[i_atom, :, range_0:range_1] = \

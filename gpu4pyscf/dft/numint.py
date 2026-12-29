@@ -1168,7 +1168,7 @@ def _nr_rks_task(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ,
     block_size = getattr(grids, '_rks_block_size', MIN_BLK_SIZE)
     with cupy.cuda.Device(device_id):
         shell_occ = getattr(dm, '_closed_shell', None)
-        if dm is not None:
+        if dm is not None and mo_coeff is None:
             dm = cupy.asarray(dm)
             assert dm.ndim == 2
         if mo_coeff is not None: mo_coeff = cupy.asarray(mo_coeff)

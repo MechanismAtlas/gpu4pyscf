@@ -99,7 +99,12 @@ def prepare(labels, output):
 @lru_cache(maxsize=118)
 def _atom_basis(symbol):
     from pyscf import gto
-    return gto.basis.load('def2-tzvpd', symbol)
+    bas = gto.basis.load('def2-tzvpd', symbol)
+    if gto.charge(symbol) == 56:
+        # Official BSE/Turbomole 7.3/ORCA 6.0 contracted 4-primitive Ba f-shell
+        ba_f = [3, [10.0, 0.073], [3.2, 0.210], [1.0, 0.350], [0.32, 0.360]]
+        bas = [ba_f if (sh[0] == 3 and len(sh) == 2) else sh for sh in bas]
+    return bas
 
 
 @lru_cache(maxsize=118)

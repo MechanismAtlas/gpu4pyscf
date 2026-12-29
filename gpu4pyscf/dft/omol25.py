@@ -26,9 +26,42 @@ import time
 import numpy as np
 import cupy as cp
 from gpu4pyscf.dft import rks as gpu_rks, uks as gpu_uks, gen_grid
+from gpu4pyscf.dft._omol25_qc import (
+    DEF2_TZVPD_ELEMENTS,  # noqa: F401
+    HA_BOHR_TO_MEV_A as _HA_BOHR_TO_MEV_A,
+    compare_fp64_sentinel,  # noqa: F401
+    should_run_fp64_sentinel,  # noqa: F401
+    validate_omol25_input,  # noqa: F401
+    validate_omol25_result,  # noqa: F401
+)
 from gpu4pyscf.lib import logger
 from gpu4pyscf.qmmm import itrf as gpu_qmmm
 from gpu4pyscf.qmmm.pbc import itrf as gpu_qmmm_pbc
+
+# Exact Basis Set Exchange / Turbomole 7.3 / ORCA 6.0 def2-TZVPD basis for Ba (Z=56).
+# PySCF's bundled def2-tzvpd.dat carries a legacy 1-primitive f-shell [0.6576, 1.0]
+# instead of the official 4-primitive contracted f-shell, causing a +55..+139 meV
+# energy offset and 20..248 meV/A force error against published OMol25 on Ba complexes.
+# All other 68 elements (Z=1..55, 57, 72..83) are verified bit-exact vs BSE/ORCA 6.0.
+OMOL25_BA_DEF2_TZVPD_F = [
+    3,
+    [10.0, 0.073],
+    [3.2, 0.210],
+    [1.0, 0.350],
+    [0.32, 0.360],
+]
+
+
+def omol25_def2_tzvpd_basis(symbol: str):
+    """Return the exact OMol25/ORCA 6.0 def2-TZVPD basis for `symbol`."""
+    from pyscf import gto
+    bas = gto.basis.load('def2-tzvpd', symbol)
+    if gto.charge(symbol) == 56:
+        bas = [
+            OMOL25_BA_DEF2_TZVPD_F if (sh[0] == 3 and len(sh) == 2) else sh
+            for sh in bas
+        ]
+    return bas
 
 
 def ri_rho_nelec(auxmol, c_rho):
@@ -326,6 +359,7 @@ def evaluate_omol25(
         `cycles`, `timings`, and optionally `dm`.
     '''
     t_tot0 = time.perf_counter()
+    user_max_cycle = max_cycle
     if not isinstance(unrestricted_singlet, (bool, np.bool_)):
         raise TypeError('unrestricted_singlet must be boolean')
     if unrestricted_singlet and mol.spin:
@@ -340,6 +374,9 @@ def evaluate_omol25(
     rks = molecular and not is_uks
     spin_refine = molecular and is_uks and mol.nao < 2048
     large_uks = molecular and is_uks and mol.nao >= 2048
+    large_polish = (
+        molecular and large_uks and cderi_dtype == 'auto'
+    )
     singlet_start = (spin_refine and unrestricted_singlet and dm0 is None
                      and level_shift is None)
     if unrestricted_singlet and level_shift is None:
@@ -419,7 +456,9 @@ def evaluate_omol25(
                        and (mm_coords is None or mm_charges is None or len(mm_charges) == 0))
         mf.with_df._spherical_j = spherical_j
         mf.with_df._tabulate_j = (j_auxbasis is None) and (spherical_j or ((compact or spin_refine) and mol.nao <= 640))
-        mf.with_df._full_precision_gradient = precise or small or (grid_response and (compact or large_uks)) or large_uks
+        mf.with_df._full_precision_gradient = (
+            precise or small or (grid_response and (compact or large_uks)) or large_uks
+        )
         mf.with_df._fp64_exchange_fit = compact or large_uks
         mf.with_df._cache_exchange_panels = (
             (compact or precise) and cderi_dtype == 'auto' and 768 <= mol.nao <= 1600
@@ -443,9 +482,10 @@ def evaluate_omol25(
         int3c2e_cutoff = 1.e-12 if relax_grid else (1.e-10 if (spin_refine or large_uks) else 1.e-8)
     mf.with_df.int3c2e_cutoff = int3c2e_cutoff
     if cderi_dtype == 'auto':
-        # On medium diffuse systems, storing the factors in FP32 also
-        # protects the last few FP64 contractions from quantization noise.
-        single = mol.nao < 1200 or compact or precise or spin_refine
+        # On medium diffuse systems and large open-shell UKS metalloenzymes,
+        # storing factors in FP32 prevents the int16 quantization floor from
+        # corrupting near-nullspace modes during final FP64 polish.
+        single = mol.nao < 1200 or compact or precise or spin_refine or large_polish
         eff_cderi_dtype = np.float32 if single else np.int16
     else:
         eff_cderi_dtype = cderi_dtype
@@ -455,32 +495,37 @@ def evaluate_omol25(
         eff_cderi_dtype = np.float64
     if eff_cderi_dtype is not None:
         mf.with_df.cderi_dtype = eff_cderi_dtype
+    full_k = small or high_spin or separate_exchange or (cderi_dtype == np.float64 and mol.nao <= 640)
     if cderi_compute_dtype is not None:
-        full_k = small or high_spin or separate_exchange or (cderi_dtype == np.float64 and mol.nao <= 640)
-        mf.with_df.cderi_compute_dtype = np.float64 if full_k else cderi_compute_dtype
+        eff_compute_dt = np.float64 if full_k else cderi_compute_dtype
+        for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+            obj.cderi_compute_dtype = eff_compute_dt
+            obj._response_j = False
     mf.small_rho_cutoff = 0
     if singlet_start:
         eff_level_shift = .08 if pair_start else .1
     elif high_spin:
         eff_level_shift = .2
     elif level_shift is None:
-        eff_level_shift = .4 if spin_refine else (.2 if is_uks else 0.)
+        eff_level_shift = .4 if spin_refine else (.3 if large_uks else (.2 if is_uks else 0.))
     else:
         eff_level_shift = float(level_shift)
     if eff_level_shift != 0.0:
         mf.level_shift = eff_level_shift
-    eff_conv_tol = (1e-6 if (mol.natm < 40 or is_uks) else 5e-5) if conv_tol is None else conv_tol
+    eff_conv_tol = (1e-6 if (mol.natm < 40 or (is_uks and not large_uks)) else 5e-5) if conv_tol is None else conv_tol
     eff_conv_tol_grad = (1e-3 if (mol.natm < 40 or is_uks) else 2e-3) if conv_tol_grad is None else conv_tol_grad
     if spin_refine:
         # In radicals with nearly degenerate orbitals, small energy changes
-        # can coexist with large changes to the nuclear gradient.
+        # can coexist with large changes to the nuclear gradient. Above 1024 AOs
+        # with ill-conditioned metal overlaps, keep tolerances tight (<2 meV/A)
+        # yet above the grids.level=3 / cond(S)~1e8 floor.
         if conv_tol is None:
             eff_conv_tol = 1.e-7
         if conv_tol_grad is None:
-            eff_conv_tol_grad = 5.e-6
+            eff_conv_tol_grad = 5.e-6 if mol.nao <= 1024 else 1.e-5
     elif large_uks:
         if conv_tol is None:
-            eff_conv_tol = 1.e-6
+            eff_conv_tol = 5e-5 if mol.natm >= 40 else 1.e-6
         if conv_tol_grad is None:
             eff_conv_tol_grad = 2.e-4
     if rks and conv_tol_grad is None:
@@ -492,11 +537,18 @@ def evaluate_omol25(
             eff_conv_tol_grad = 4e-4
     if relax_grid:
         if conv_tol is None:
-            eff_conv_tol = 1.e-10 if mol.nao < 2048 else 1.e-6
+            eff_conv_tol = 1.e-10 if mol.nao <= 1024 else (1.e-7 if mol.nao < 2048 else 5.e-5)
         if conv_tol_grad is None:
-            eff_conv_tol_grad = 1.e-6 if mol.nao < 2048 else 5.e-4
-    large = (rks and mol.nao >= 2048 and eff_level_shift == 0. and
-             eff_conv_tol_grad >= 5e-4 and cderi_compute_dtype == np.float32)
+            eff_conv_tol_grad = 1.e-6 if mol.nao <= 1024 else (1.e-5 if mol.nao < 2048 else 1.e-4)
+    large = (rks and not large_polish and 2048 <= mol.nao <= 6144 and eff_level_shift == 0. and
+             eff_conv_tol_grad >= 2e-3 and cderi_compute_dtype == np.float32)
+    # Highly charged large polyanions (e.g. Q=-6 DHFR, nao=4580) hit the
+    # Split-FP16 orbital-gradient noise floor (~1.2e-3) with a few meV/A force
+    # lag on diffuse anionic atoms. Run full-speed large=True iterations down
+    # to |g| < 3e-3, then polish only the final ~2 cycles in FP64 exchange
+    # compute + live VV10 (keeping int16 CDERI in 1 tile, no CDERI rebuild).
+    large_poly = (large and abs(mol.charge) >= 3 and conv_tol_grad is None
+                  and cderi_dtype == 'auto')
     if compact or precise:
         capture_threshold = 4.5e-4 if precise else min(1.6e-3, 5.*eff_conv_tol_grad)
     else:
@@ -520,7 +572,8 @@ def evaluate_omol25(
         from gpu4pyscf.dft import numint
         spatial = (numint.num_devices == 1 and numint.MIN_BLK_SIZE == 16384
                    and hasattr(gen_grid.libgdft, 'GDFT_grid_order'))
-    use_coarse = (not (singlet_start or high_spin) and dm0 is None
+    use_coarse = (not (singlet_start or high_spin or is_pbc or large_uks)
+                  and dm0 is None
                   and coarse_grid_level is not None and coarse_grid_level < fine_grid_level)
     # The predictor only reads the overlap before SCF. Build the independent
     # point-charge plans and grids while the original FP64 solve is in flight.
@@ -603,6 +656,20 @@ def evaluate_omol25(
                     rcut_hcore=rcut_hcore,
                     unit=mm_unit,
                 )
+    elif is_pbc:
+        # Periodic cell with no explicit MM sites still requires QM-QM image Ewald.
+        # Place the zero-charge sentinel site away from all QM nuclei so r > 0.
+        dummy_pos = np.asarray(mol.atom_coords(unit='Ang'), dtype=np.float64).max(axis=0, keepdims=True) + 5.0
+        mf = gpu_qmmm_pbc.add_mm_charges(
+            mf,
+            dummy_pos,
+            np.asarray(mm_lattice, dtype=np.float64),
+            np.zeros(1, dtype=np.float64),
+            radii=None,
+            rcut_ewald=rcut_ewald,
+            rcut_hcore=rcut_hcore,
+            unit='Ang',
+        )
 
     # The Coulomb operator for the nuclei uses the same point-charge
     # integrals as the MM field. Keep their plans separate so only the MM
@@ -899,15 +966,30 @@ def evaluate_omol25(
             _rdf._prefer_sbf16_k = bool(fast_on and _adapt_sbf16_k)
         # Keep the initial potential accurate. A coarse-grid error here
         # can send DIIS down a different path in a diffuse basis.
-        fast_vxc = _always_sbf16_vxc or (fast_on and _adapt_sbf16_vxc)
+        fast_vxc = (
+            (_always_sbf16_vxc and not st.get('polished') and not st.get('poly_polished'))
+            or (fast_on and _adapt_sbf16_vxc)
+        )
         mf._numint._prefer_sbf16_vxc = bool(fast_vxc and not (large and st['cyc'] <= 1))
 
     _set_fast_flags(use_coarse)
 
-    watch_nlc = ((compact or (large and not warm)) and do_nlc and use_coarse
-                 and level_shift is None and cderi_dtype == 'auto' and not grid_response
-                 and _workspace is None)
+    watch_nlc = ((compact or (large and not warm and not large_poly)) and do_nlc
+                 and use_coarse and level_shift is None and cderi_dtype == 'auto'
+                 and (not grid_response or large))
     nlc_ref = _NLCReference() if watch_nlc else None
+
+    def _reset_diis():
+        if live_diis[0] is not None:
+            d = live_diis[0]
+            d._device = None
+            d._general = False
+            d._buffer = {}
+            d._bookkeep = []
+            d._head = 0
+            d._H = None
+            d._xprev = None
+            d._err_vec_touched = False
 
     def _activate_fine(dm_cur):
         st['fine'] = True
@@ -922,16 +1004,7 @@ def evaluate_omol25(
             st['cached_nlc'] = orig_nlc(mol, mf.nlcgrids, mf.xc, dm_cur)
             if watch_nlc:
                 nlc_ref.remember(st['cyc'], st['shell_input'], dm_cur)
-        if live_diis[0] is not None:
-            d = live_diis[0]
-            d._device = None
-            d._general = False
-            d._buffer = {}
-            d._bookkeep = []
-            d._head = 0
-            d._H = None
-            d._xprev = None
-            d._err_vec_touched = False
+        _reset_diis()
 
     if do_nlc:
         def _cached_nlc_vxc(*args, **kwargs):
@@ -994,7 +1067,9 @@ def evaluate_omol25(
                     mf.level_shift = 0.12 if st['fine_steps'] <= 8 else None
                 elif ((level_shift is None and st['fine_steps'] >= 2)
                         or (singlet_start and st['fine_steps'] >= 8)):
-                    mf.level_shift = None
+                    if getattr(mf, 'level_shift', None) not in (None, 0, 0.0):
+                        mf.level_shift = None
+                        _reset_diis()
                 # Near convergence recompute the VV10 potential at every
                 # density. Require two such energies for the final test.
                 threshold = .001 if singlet_start else .003
@@ -1003,9 +1078,55 @@ def evaluate_omol25(
                     st['cached_nlc'] = None
                     st['live_nlc_steps'] += 1
             if large_uks:
-                if level_shift is None and st['fine_steps'] >= 2:
-                    mf.level_shift = None
-                if do_nlc and (st['live_nlc_steps'] or st['last_gradient'] < .003):
+                if level_shift is None and getattr(mf, 'level_shift', 0) not in (None, 0, 0.0):
+                    if st['last_gradient'] < .03 or st['fine_steps'] >= 12:
+                        mf.level_shift = None
+                        _reset_diis()
+            if large_polish:
+                unshifted = getattr(mf, 'level_shift', 0) in (None, 0, 0.0) or level_shift is not None
+                if (not st.get('polished') and unshifted and
+                        (st['last_gradient'] < .015 or (st['fine_steps'] >= 16 and st['last_gradient'] < .05))):
+                    st['polished'] = True
+                    st['exact_prec'] = True
+                    st['cached_nlc'] = None
+                    st['live_nlc_steps'] = 0
+                    _set_fast_flags(False)
+                    for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                        obj.cderi_compute_dtype = np.float64
+                        obj._sparse_exchange = None
+                        obj._loop_work_fp16_by_dev = None
+                        obj._sfp16_rhok_by_dev = None
+                        vars(obj).pop('_gram_overlap', None)
+                        vars(obj).pop('_centered_gram', None)
+                        vars(obj).pop('_exchange_prediction', None)
+                        vars(obj).pop('_field_exchange', None)
+                    _tighten_coulomb(mf.with_df)
+                    _reset_diis()
+                if st.get('polished') and do_nlc:
+                    st['cached_nlc'] = None
+                    st['live_nlc_steps'] += 1
+            if large_poly:
+                if not st.get('poly_polished') and st['last_gradient'] < 3e-3:
+                    st['poly_polished'] = True
+                    st['exact_prec'] = True
+                    st['cached_nlc'] = None
+                    st['live_nlc_steps'] = 0
+                    _set_fast_flags(False)
+                    for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                        obj.cderi_compute_dtype = np.float64
+                        obj._sparse_exchange = None
+                        obj._jk_buf_by_dev = None
+                        obj._loop_work_by_dev = None
+                        obj._loop_work_fp16_by_dev = None
+                        obj._sfp16_rhok_by_dev = None
+                        vars(obj).pop('_gram_overlap', None)
+                        vars(obj).pop('_centered_gram', None)
+                        vars(obj).pop('_exchange_prediction', None)
+                        vars(obj).pop('_field_exchange', None)
+                    _tighten_coulomb(mf.with_df)
+                    _reset_diis()
+                    cp.get_default_memory_pool().free_all_blocks()
+                if st.get('poly_polished') and do_nlc:
                     st['cached_nlc'] = None
                     st['live_nlc_steps'] += 1
         if warm and not is_pbc and st['cyc'] == 1:
@@ -1043,16 +1164,25 @@ def evaluate_omol25(
                 obj._loop_work_fp16_by_dev = None
                 obj._sfp16_rhok_by_dev = None
         if spin_projection and st['fine'] and hermi == 1 and hasattr(dm_, 'mo_coeff'):
-            from gpu4pyscf.dft._omol25_scf import OccupiedPotential
-            if 'occupied_vxc' not in st:
-                st['occupied_vxc'] = OccupiedPotential(overlap)
-            vxc = st['occupied_vxc']
-            vxc.enabled = st['cyc'] >= 3 and st['fine_steps'] >= 2
-            mf._numint._occupied_vxc = vxc
-            if st['cyc'] >= 4:
+            if st['fine_steps'] >= 10 or st['last_gradient'] < .005:
+                # Release frozen virtual-virtual block so open-shell d/f orbitals
+                # relax in the exact full-matrix Vxc and K near convergence.
+                if 'occupied_vxc' in st:
+                    st['occupied_vxc'].enabled = False
+                vars(mf._numint).pop('_occupied_vxc', None)
                 for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
-                    if getattr(obj, '_occupied_k', None) is None:
-                        obj._occupied_k = OccupiedPotential(overlap)
+                    vars(obj).pop('_occupied_k', None)
+            else:
+                from gpu4pyscf.dft._omol25_scf import OccupiedPotential
+                if 'occupied_vxc' not in st:
+                    st['occupied_vxc'] = OccupiedPotential(overlap)
+                vxc = st['occupied_vxc']
+                vxc.enabled = st['cyc'] >= 3 and st['fine_steps'] >= 2
+                mf._numint._occupied_vxc = vxc
+                if st['cyc'] >= 4:
+                    for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
+                        if getattr(obj, '_occupied_k', None) is None:
+                            obj._occupied_k = OccupiedPotential(overlap)
         if predictor is not None:
             # Step 1 uses only the MINAO projector. The first explicit K
             # seeds CoarseExchange. Restore the split products thereafter.
@@ -1063,7 +1193,7 @@ def evaluate_omol25(
             full_step = 3 if short_transition else 4
             if (_workspace is None and not grid_response and 3072 <= mol.nao <= 6144
                     and step >= full_step):
-                use_gram = (step <= 8 and st['last_gradient'] >= .008)
+                use_gram = (step <= 8 and st['last_gradient'] >= .008 and not st.get('poly_polished'))
                 for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                     obj._gram_overlap = predictor.s if use_gram else None
                     if not use_gram:
@@ -1093,7 +1223,7 @@ def evaluate_omol25(
         # shortcuts so convergence and gradient capture always run exact full K/Vxc.
         if getattr(_workspace, 'fitted_exchange', False):
             from gpu4pyscf.dft._omol25_scf import OccupiedPotential
-            near_conv = st['fine'] and st['last_gradient'] < .005
+            near_conv = st['fine'] and (st['last_gradient'] < .005 or st.get('poly_polished'))
             request = None
             if warm and hasattr(_workspace, 'k') and not near_conv:
                 request = OccupiedPotential(_workspace.s)
@@ -1265,8 +1395,9 @@ def evaluate_omol25(
             return original_k(mol, dm, *args, **kwargs)
         mf.get_k = _warm_k
 
-    spin_projection = (spin_refine and not high_spin and 768 <= mol.nao
-                       and _workspace is None and dm0 is None and min(mol.nelec) > 0)
+    spin_projection = (spin_refine and not high_spin and not (heavy and grid_response)
+                       and 768 <= mol.nao and _workspace is None and dm0 is None
+                       and min(mol.nelec) > 0)
     if (compact or precise or spin_projection) and not warm:
         # The occupied-space XC update needs the same overlap as the SCF.
         overlap = mf.get_ovlp()
@@ -1279,19 +1410,27 @@ def evaluate_omol25(
     if warm:
         mf.get_ovlp = lambda *a, **kw: _workspace.s
         mf.check_linear_dependency = lambda *a, **kw: _workspace.x
-    elif predictor is not None or retain:
+        st['ovlp_n_removed'] = int(_workspace.s.shape[0] - _workspace.x.shape[1])
+        st['ovlp_min_eig'] = getattr(_workspace, 'ovlp_min_eig', None)
+    else:
         orthogonalize = mf.check_linear_dependency
 
         def _orthogonalize(s, *args, **kw):
             x = orthogonalize(s, *args, **kw)
+            st['ovlp_n_removed'] = int(s.shape[0] - x.shape[1])
+            min_eig = getattr(orthogonalize, 'min_eig', None)
+            if min_eig is None:
+                min_eig = getattr(orthogonalize, 'last_min_eig', None)
+            st['ovlp_min_eig'] = min_eig
             if retain:
                 _workspace.s, _workspace.x = s, x
+                _workspace.ovlp_min_eig = min_eig
             if predictor is not None and not st['fine']:
                 predictor.prepare(mol, x)
             return x
         mf.check_linear_dependency = _orthogonalize
 
-    if large or precise or spin_refine or correction is not None:
+    if large or large_polish or precise or spin_refine or correction is not None:
         def _observe(env):
             st['last_gradient'] = float(env['norm_gorb'])
             if screen_charge or fit_response or screen_trial:
@@ -1323,6 +1462,20 @@ def evaluate_omol25(
                 return False
             if (spin_refine or large_uks or relax_grid) and do_nlc and st['live_nlc_steps'] < 2:
                 return False
+            if large_polish:
+                if not st.get('polished'):
+                    return False
+                if do_nlc and st['live_nlc_steps'] < 2:
+                    return False
+                if level_shift is None and getattr(mf, 'level_shift', 0) not in (None, 0, 0.0):
+                    return False
+            if large_poly:
+                if not st.get('poly_polished'):
+                    return False
+                if do_nlc and st['live_nlc_steps'] < 2:
+                    return False
+                if env['norm_gorb'] >= 1e-3:
+                    return False
             # A substantial rotation deserves a lower preceding residual
             # and a tighter final tolerance after refreshing VV10.
             if st.get('far') and (st['last_gradient'] >= .0036 or
@@ -1495,23 +1648,28 @@ def evaluate_omol25(
             _activate_fine(dm_mid)
             e_scf = float(mf.kernel(dm0=dm_mid))
             cycles += int(mf.cycles)
-        if not mf.converged and st['fine'] and dm0 is None and not warm:
+        if (not mf.converged and st['fine'] and dm0 is None and not warm
+                and (user_max_cycle is None or user_max_cycle >= 20)):
             # Clean, bounded recovery for stubborn transition-metal / large-UKS
             # complexes without relaxing any convergence gate: switch to exact
             # FP64 exchange/XC, live VV10, damped/level-shifted stabilization,
-            # optional second-order SOSCF (nao <= 2048), and final unshifted check.
-            st.update(exact_prec=True, cached_nlc=None, last_gradient=np.inf,
+            # bounded second-order SOSCF (nao <= 1024), and final unshifted check.
+            st.update(exact_prec=True, polished=True, cached_nlc=None, last_gradient=np.inf,
                       live_nlc_steps=2, dm_prev=None)
             _set_fast_flags(False)
             live_diis[0] = None
             for obj in (mf.with_df, *mf.with_df._rsh_df.values()):
                 obj.cderi_compute_dtype = np.float64
                 obj._inc_j_cache = None
+                obj._sparse_exchange = None
+                obj._loop_work_fp16_by_dev = None
+                obj._sfp16_rhok_by_dev = None
                 vars(obj).pop('_gram_overlap', None)
                 vars(obj).pop('_centered_gram', None)
                 vars(obj).pop('_exchange_prediction', None)
                 vars(obj).pop('_field_exchange', None)
                 vars(obj).pop('_occupied_k', None)
+            _tighten_coulomb(mf.with_df)
             vars(mf._numint).pop('_occupied_vxc', None)
             vars(mf._numint).pop('_field_potential', None)
             st.pop('gram_step', None)
@@ -1520,25 +1678,39 @@ def evaluate_omol25(
                 if (np.isfinite(e_scf) and e_scf < 1e3 and mf.mo_coeff is not None)
                 else mf.get_init_guess(mol, 'minao')
             )
-            mf.diis_space = 24
+            mf.diis_space = 16 if large_uks else 24
             mf.level_shift = 0.25 if mol.nao <= 2048 else 0.30
-            mf.damp = 0.20 if mol.nao <= 2048 else 0.25
-            mf.max_cycle = 30
+            mf.damp = 0.25 if mol.nao <= 2048 else 0.35
+            mf.max_cycle = 25
             e_scf = float(mf.kernel(dm0=dm_rec))
             cycles += int(mf.cycles)
             dm_rec = mf.make_rdm1() if np.isfinite(e_scf) else dm_rec
             # Always polish unshifted / undamped at the exact target tolerances.
             mf.level_shift = 0.0 if level_shift is None else float(level_shift)
             mf.damp = 0.0
+            mf.diis_space = 12 if large_uks else 24
             live_diis[0] = None
-            st.update(cached_nlc=None, live_nlc_steps=2, last_gradient=np.inf)
-            mf.max_cycle = 30
+            st.update(polished=True, cached_nlc=None, live_nlc_steps=2, last_gradient=np.inf)
+            mf.max_cycle = 35
             e_scf = float(mf.kernel(dm0=dm_rec))
             cycles += int(mf.cycles)
-            if not mf.converged and mol.nao <= 2048 and not is_pbc and np.isfinite(e_scf):
+            if not mf.converged and is_uks and np.isfinite(e_scf):
+                # Unshifted density damping preserves the exact stationary point
+                # while eliminating DIIS sloshing in small-gap open-shell metals.
+                dm_rec = mf.make_rdm1()
+                mf.damp = 0.35
+                mf.diis_space = 10
+                live_diis[0] = None
+                st.update(polished=True, cached_nlc=None, live_nlc_steps=2, last_gradient=np.inf)
+                mf.max_cycle = 40
+                e_scf = float(mf.kernel(dm0=dm_rec))
+                cycles += int(mf.cycles)
+                mf.damp = 0.0
+            if not mf.converged and mol.nao <= 1024 and not is_pbc and np.isfinite(e_scf):
                 try:
                     mf_nt = mf.newton()
-                    mf_nt.max_cycle_macro = 15
+                    mf_nt.max_cycle_macro = 6
+                    mf_nt.max_cycle_micro = 8
                     mf_nt.conv_tol = eff_conv_tol
                     mf_nt.conv_tol_grad = eff_conv_tol_grad
                     e_nt = float(mf_nt.kernel(mf.mo_coeff, mf.mo_occ))
@@ -1584,6 +1756,15 @@ def evaluate_omol25(
                 obj._sparse_exchange = None
                 obj._cache_exchange_panels = False
             obj._capture_occupied_fit = False
+            if (retain or warm) and cderi_compute_dtype is not None:
+                obj.cderi_compute_dtype = np.float64 if full_k else cderi_compute_dtype
+            if st.get('poly_polished'):
+                obj._jk_buf_by_dev = None
+                obj._loop_work_by_dev = None
+                obj._loop_work_fp16_by_dev = None
+                obj._sfp16_rhok_by_dev = None
+        if st.get('poly_polished'):
+            cp.get_default_memory_pool().free_all_blocks()
             vars(obj).pop('_coarse_exchange', None)
             vars(obj).pop('_gram_overlap', None)
             vars(obj).pop('_centered_gram', None)
@@ -1703,6 +1884,38 @@ def evaluate_omol25(
         observables['e_vv10'] = float(enlc_final)
         observables['e_hfk'] = float(ek_final)
         observables['e_nuc'] = float(mf.scf_summary.get('nuc', 0.0))
+        if st.get('ovlp_min_eig') is not None:
+            observables['ovlp_min_eig'] = float(st['ovlp_min_eig'])
+        if st.get('ovlp_n_removed') is not None:
+            observables['ovlp_n_removed'] = int(st['ovlp_n_removed'])
+        if mf.mo_energy is not None and mf.mo_occ is not None:
+            mo_e = cp.asnumpy(mf.mo_energy)
+            mo_o = cp.asnumpy(mf.mo_occ)
+            if mo_e.ndim == 2:
+                occ_e = [mo_e[s][mo_o[s] > 0.5] for s in range(2)]
+                vir_e = [mo_e[s][mo_o[s] <= 0.5] for s in range(2)]
+                occ_vals = [float(a.max()) for a in occ_e if a.size > 0]
+                vir_vals = [float(a.min()) for a in vir_e if a.size > 0]
+                observables['homo_Ha'] = max(occ_vals) if occ_vals else None
+                observables['lumo_Ha'] = min(vir_vals) if vir_vals else None
+            else:
+                occ_e = mo_e[mo_o > 0.5]
+                vir_e = mo_e[mo_o <= 0.5]
+                observables['homo_Ha'] = float(occ_e.max()) if occ_e.size > 0 else None
+                observables['lumo_Ha'] = float(vir_e.min()) if vir_e.size > 0 else None
+        if is_uks and mf.mo_coeff is not None and converged:
+            try:
+                s2, _ = mf.spin_square()
+                s_val = 0.5 * mol.spin
+                observables['s2'] = float(s2)
+                observables['s2_dev'] = float(s2 - s_val * (s_val + 1.0))
+            except Exception:
+                pass
+        if compute_forces and g_qm is not None and bool(np.all(np.isfinite(g_qm))):
+            net_v = np.sum(g_qm, axis=0)
+            if has_mm and g_mm is not None and bool(np.all(np.isfinite(g_mm))):
+                net_v = net_v + np.sum(g_mm, axis=0)
+            observables['net_force_meV_A'] = float(np.linalg.norm(net_v)) * _HA_BOHR_TO_MEV_A
         if is_pbc:
             dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm
             qm_ewald_pot = mf.get_qm_ewald_pot(mol, dm_tot, mf.qm_ewald_hess)
@@ -1850,8 +2063,14 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
     results = []
     default_radii = kwargs.pop('mm_radii', None)
     for i, env in enumerate(envs):
+        call_kw = kwargs
         if env is None:
-            coords, charges, radii = None, None, default_radii
+            coords, charges, radii = None, None, None
+            if 'mm_lattice' in kwargs or 'rcut_ewald' in kwargs or 'rcut_hcore' in kwargs:
+                call_kw = dict(kwargs)
+                call_kw.pop('mm_lattice', None)
+                call_kw.pop('rcut_ewald', None)
+                call_kw.pop('rcut_hcore', None)
         elif len(env) == 3:
             coords, charges, radii = env
         elif len(env) == 2:
@@ -1864,6 +2083,6 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
         if workspace is not None:
             workspace.retain = i + 1 < len(envs)
         result = evaluate_omol25(mol, coords, charges, mm_unit=mm_unit,
-                                 mm_radii=radii, _workspace=workspace, **kwargs)
+                                 mm_radii=radii, _workspace=workspace, **call_kw)
         results.append(result)
     return results

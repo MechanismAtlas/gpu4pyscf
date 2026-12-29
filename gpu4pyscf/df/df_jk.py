@@ -1196,11 +1196,14 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
                     # avoids a 3D transpose+copy and maps both steps to direct BLAS GEMM/SYRK.
                     if update is None:
                         cderi_jiL = cderi.transpose(1, 2, 0)
+                    _itemsize = 8 if cderi_dt == numpy.float64 else 4
                     _use_syrk = (
                         not _use_occ_ri_k and
                         dm_factor_mode == 0 and
                         getattr(cp, '__gpu4pyscf_cupy_facade__', False) and
-                        (cderi_dt == numpy.float64 or _ct_mod._SYCL_SGEMM_MODE == 0)
+                        (cderi_dt == numpy.float64 or _ct_mod._SYCL_SGEMM_MODE == 0) and
+                        nL * nocc <= 65536 and
+                        nao * nL * nocc * _itemsize < (1 << 30)
                     )
                     for s in range(nspin):
                         if dm_factor_mode == 0:

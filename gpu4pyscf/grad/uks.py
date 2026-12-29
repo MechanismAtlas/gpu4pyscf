@@ -513,22 +513,20 @@ def get_exc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     dweightdA_right = (rho[0,0] + rho[1,0]) * exc
     del rho
 
-    available_gpu_memory = get_avail_mem()
-    available_gpu_memory = int(available_gpu_memory * 0.1) # Don't use too much gpu memory
-    ao_nbytes_per_grid = ((2*3) * natm) * 8
+    available_gpu_memory = get_avail_mem(exclude_memory_pool=True)
+    available_gpu_memory = int(available_gpu_memory * 0.25) # Leave headroom for get_dweight_dA temporaries
+    ao_nbytes_per_grid = (16 * natm) * 8
     ngrids_per_batch = int(available_gpu_memory / ao_nbytes_per_grid)
     if ngrids_per_batch < 16:
         raise MemoryError(f"Out of GPU memory for XC energy first derivative, available gpu memory = {get_avail_mem()}"
                           f" bytes, nao = {nao}, natm = {natm}, ngrids (nonzero rho) = {ngrids}")
-    ngrids_per_batch = (ngrids_per_batch + 16 - 1) // 16 * 16
-    ### Don't split the batch too small for get_dweight_dA()
-    # ngrids_per_batch = min(ngrids_per_batch, MIN_BLK_SIZE)
+    ngrids_per_batch = min(65536, (ngrids_per_batch + 16 - 1) // 16 * 16)
 
     for g0 in range(0, ngrids, ngrids_per_batch):
         g1 = min(g0 + ngrids_per_batch, ngrids)
         dweight_dA = get_dweight_dA(_sorted_mol, grids, (g0,g1))
         de_grid_response_weight += cupy.einsum("Adg->Ad", dweight_dA * dweightdA_right[g0:g1])
-    del dweight_dA
+        del dweight_dA
     del dweightdA_right
     del exc
 

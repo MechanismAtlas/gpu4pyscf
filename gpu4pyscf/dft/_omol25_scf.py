@@ -831,8 +831,11 @@ class OverlapSolve:
             w, v = self.w[:n], self.v[:n, :n].T
             self.v = self.w = None
             if _valid_eigenpairs(s, w, v, overlap=True):
+                self.min_eig = float(w[0]) if n > 0 else float('nan')
                 return w, v
-        return _checked_eigh(s, overlap=True)
+        w, v = _checked_eigh(s, overlap=True)
+        self.min_eig = float(w[0]) if len(w) > 0 else float('nan')
+        return w, v
 
     def __call__(self, s, verbose=None):
         from gpu4pyscf.scf.hf import check_linear_dependency
@@ -860,7 +863,14 @@ def _checked_eigh(a, *, overlap=False):
 
 def _checked_overlap(s, verbose=None):
     from gpu4pyscf.scf.hf import check_linear_dependency
-    return check_linear_dependency(s, solver=lambda a: _checked_eigh(a, overlap=True))
+    def _solve(a):
+        w, v = _checked_eigh(a, overlap=True)
+        _checked_overlap.last_min_eig = float(w[0]) if len(w) > 0 else float('nan')
+        return w, v
+    return check_linear_dependency(s, solver=_solve)
+
+
+_checked_overlap.last_min_eig = None
 
 
 def _host_eigh(a):

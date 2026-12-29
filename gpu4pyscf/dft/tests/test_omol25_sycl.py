@@ -6613,3 +6613,27 @@ class DeviceKernels(unittest.TestCase):
             ref = a_h.astype(np.float64) @ b_h.astype(np.float64)
             out = cutensor.contract('mk,k->m', cp.asarray(a_h), cp.asarray(b_h)).get()
             np.testing.assert_allclose(out, ref, atol=atol, rtol=1e-5)
+
+    def test_onemkl_syrk_large_k(self):
+        """Regression for Intel oneMKL PVC syrk silent corruption on large operands (>1 GiB / k>65536)."""
+        from gpu4pyscf.df.grad.rhf import _auxiliary_gram
+        from gpu4pyscf.lib.cupy_helper import hermi_triu
+        # Build a rank-4 matrix (n=4096, k=163840 -> 5.37 GiB) on GPU so we
+        # know the exact analytic Gram matrix A @ A.T = U @ (V.T @ V) @ U.T to FP64 precision.
+        n, k, r = 4096, 163840, 4
+        rng = np.random.default_rng(20261229)
+        u_h = rng.standard_normal((n, r))
+        v_h = rng.standard_normal((k, r)) * 1e-2
+        ref = -0.5 * (u_h @ (v_h.T @ v_h) @ u_h.T)
+        a_d = cp.asarray(u_h) @ cp.asarray(v_h).T  # (n, k) C-contiguous FP64 = 5.37 GiB
+        # 1. Verify _auxiliary_gram (chunked FP64 GEMM path)
+        out_ag = _auxiliary_gram(a_d, -0.5).get()
+        np.testing.assert_allclose(out_ag, ref, rtol=1e-11, atol=1e-10)
+        # 2. Verify direct C++ onemkl_dsyrk fallback on the exact same 5.37 GiB matrix
+        out_syrk = cp.empty((n, n), dtype=np.float64)
+        cp.cuda.cublas._onemkl().onemkl_dsyrk(
+            0, 1, n, k, -0.5, int(a_d.data.ptr), k, 0.0, int(out_syrk.data.ptr), n)
+        hermi_triu(out_syrk, hermi=1, inplace=True)
+        np.testing.assert_allclose(out_syrk.get(), ref, rtol=1e-11, atol=1e-10)
+        del a_d, out_syrk
+        cp.get_default_memory_pool().free_all_blocks()

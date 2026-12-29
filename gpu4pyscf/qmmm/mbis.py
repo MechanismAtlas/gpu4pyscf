@@ -1409,7 +1409,7 @@ def _mbis_density_on_grid(atom_grid_rij, shell_atom_indices, populations, widths
     prefactors = populations / (8.0 * np.pi * widths**3)
     return prefactors[:, None] * cp.exp(-shell_grid_rij / widths[:, None]) # Eq 7
 
-def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cycle = 500, damping = 0.1, compute_properties = True):
+def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cycle = 800, damping = 0.1, compute_properties = True):
     """
         Implementation follows:
         Verstraelen, T., Vandenbrande, S., Heidar-Zadeh, F., Vanduyfhuys, L., Van Speybroeck, V., Waroquier, M., & Ayers, P. W. (2016).
@@ -1464,15 +1464,11 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
     nelec = float(cp.sum(grid_w_rho))
     log.info(f"Total number of electrons integrated by MBIS grid = {nelec}")
 
-    atom_grid_vecrij = grid_coords[None, :, :] - atom_coords[:, None, :]
-    atom_grid_rij = cp.linalg.norm(atom_grid_vecrij, axis=2)
-    del atom_grid_vecrij
+    ngrid = int(grid_rho.size)
 
     shell_populations = []
     shell_widths = []
     shell_atom_indices = []
-    atom_shell_offsets = []
-    n_shell_offset = 0
     for i_atom in range(mol.natm):
         Z = int(elements_proton(mol.atom_symbol(i_atom))) # ECP atom will get the original element index
 
@@ -1484,81 +1480,273 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
             shell_population, shell_width = guess[:, 0], guess[:, 1]
         shell_populations.append(shell_population)
         shell_widths.append(shell_width)
+        shell_atom_indices.extend([i_atom] * shell_population.shape[0])
 
-        n_shell_of_atom = shell_population.shape[0]
-        shell_atom_indices.extend([i_atom] * n_shell_of_atom)
-        atom_shell_offsets.append(n_shell_offset)
-        n_shell_offset += n_shell_of_atom
-    atom_shell_offsets.append(n_shell_offset)
-    shell_populations = cp.asarray(np.concatenate(shell_populations))
-    shell_widths = cp.asarray(np.concatenate(shell_widths))
-    shell_atom_indices = np.asarray(shell_atom_indices, dtype = np.int32)
+    shell_populations = cp.asarray(np.concatenate(shell_populations), dtype=cp.float64)
+    shell_widths = cp.asarray(np.concatenate(shell_widths), dtype=cp.float64)
+    shell_atom_indices = np.asarray(shell_atom_indices, dtype=np.int32)
+    n_shell = int(shell_atom_indices.shape[0])
 
+    # Incidence matrix (natm, n_shell) for vectorized per-atom shell summation.
+    atom_shell_mat = np.zeros((natm, n_shell), dtype=np.float64)
+    atom_shell_mat[shell_atom_indices, np.arange(n_shell)] = 1.0
+    atom_shell_mat_gpu = cp.asarray(atom_shell_mat)
+
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    avail_mem = get_avail_mem(exclude_memory_pool=True)
+    # Cache (natm, ngrid) distances when they fit comfortably (<= 20% free HBM);
+    # otherwise compute per grid chunk so 200+ atom enzymes never OOM.
+    rij_cached = None
+    blk = max(4096, min(ngrid, int(24_000_000 // max(n_shell, natm, 1))))
+    if ngrid > 0 and natm * ngrid * 8 < int(0.20 * avail_mem):
+        rij_cached = cp.empty((natm, ngrid), dtype=cp.float64)
+        for g0 in range(0, ngrid, blk):
+            g1 = min(g0 + blk, ngrid)
+            vec = grid_coords[None, g0:g1, :] - atom_coords[:, None, :]
+            rij_cached[:, g0:g1] = cp.sqrt(cp.sum(vec * vec, axis=2))
+
+    def _em_targets(pops, widths):
+        pref = pops / (8.0 * np.pi * widths**3)
+        inv_w = 1.0 / widths
+        t_pops = cp.zeros(n_shell, dtype=cp.float64)
+        t_r = cp.zeros(n_shell, dtype=cp.float64)
+        for g0 in range(0, ngrid, blk):
+            g1 = min(g0 + blk, ngrid)
+            if rij_cached is not None:
+                rij_a = rij_cached[:, g0:g1]
+            else:
+                vec = grid_coords[None, g0:g1, :] - atom_coords[:, None, :]
+                rij_a = cp.sqrt(cp.sum(vec * vec, axis=2))
+            rij_s = rij_a[shell_atom_indices]
+            s_rho = pref[:, None] * cp.exp(-rij_s * inv_w[:, None])
+            rho0 = cp.sum(s_rho, axis=0)
+            ip = cp.where(
+                rho0 >= MBIS_REMOVE_ZERO_RHO_GRID_THRESHOLD,
+                grid_w_rho[g0:g1] / cp.maximum(rho0, 1e-30),
+                0.0,
+            )
+            t_pops += s_rho @ ip
+            t_r += (s_rho * rij_s) @ ip
+        zero_m = t_pops <= 1e-14
+        t_widths = cp.where(zero_m, widths, t_r / (3.0 * cp.maximum(t_pops, 1e-30)))
+        return t_pops, t_widths
+
+    def _max_delta_rho_atom(p_old, w_old, p_new, w_new):
+        po = p_old / (8.0 * np.pi * w_old**3)
+        io = 1.0 / w_old
+        pn = p_new / (8.0 * np.pi * w_new**3)
+        inw = 1.0 / w_new
+        delta_a = cp.zeros(natm, dtype=cp.float64)
+        for g0 in range(0, ngrid, blk):
+            g1 = min(g0 + blk, ngrid)
+            if rij_cached is not None:
+                rij_a = rij_cached[:, g0:g1]
+            else:
+                vec = grid_coords[None, g0:g1, :] - atom_coords[:, None, :]
+                rij_a = cp.sqrt(cp.sum(vec * vec, axis=2))
+            rij_s = rij_a[shell_atom_indices]
+            diff_s = (
+                pn[:, None] * cp.exp(-rij_s * inw[:, None])
+                - po[:, None] * cp.exp(-rij_s * io[:, None])
+            )
+            diff_a = atom_shell_mat_gpu @ diff_s
+            delta_a += (diff_a * diff_a) @ grid_weights[g0:g1]
+        return float(cp.sqrt(cp.max(delta_a)))
+
+    # Safeguarded Anderson/DIIS acceleration in log-parameter space (m=6) on
+    # active shells (pop > 1e-3), keeping strictly monotonic EM on depleted
+    # outer shells (e.g. metal 4s/5s/6s or diffuse anions). Small molecules
+    # (1 < natm < 32) run pure EM for the first 120 cycles to stay bit-faithful
+    # to EM reference trajectories; single ions (Li+/Be2+) and enzymes (natm>=32)
+    # engage Anderson at cycle 4. Eq. 20 is always verified after a pure EM step.
+    hist_x = []
+    hist_r = []
+    prev_mask = None
+    m_aa = 6
+    aa_start = 4 if (natm == 1 or natm >= 32) else 450
     converged = False
+    max_delta_rhoA0 = np.inf
+    prev_was_anderson = False
+    prev_dp = np.inf
     for i_cycle in range(max_cycle):
-        old_shell_rho = _mbis_density_on_grid(atom_grid_rij, shell_atom_indices, shell_populations, shell_widths)
-        old_rho0 = cp.sum(old_shell_rho, axis = 0)
-
-        rho0_nonzero_mask = old_rho0 >= MBIS_REMOVE_ZERO_RHO_GRID_THRESHOLD
-        integration_prefactor = cp.zeros_like(grid_rho)
-        integration_prefactor[rho0_nonzero_mask] = grid_w_rho[rho0_nonzero_mask] / old_rho0[rho0_nonzero_mask] # w (from integration) * rho / rho0 in Eq 18,19
-        del old_rho0, rho0_nonzero_mask
-        target_shell_populations = old_shell_rho @ integration_prefactor # Eq 18
-        target_shell_widths = (old_shell_rho * atom_grid_rij[shell_atom_indices]) @ integration_prefactor
-        target_shell_widths /= 3.0 * target_shell_populations # Eq 19
-        del integration_prefactor
-
-        assert cp.all(target_shell_populations >= 0.0)
+        target_shell_populations, target_shell_widths = _em_targets(shell_populations, shell_widths)
+        assert bool(cp.all(target_shell_populations >= 0.0))
 
         new_shell_populations = damping * shell_populations + (1.0 - damping) * target_shell_populations
         new_shell_widths = damping * shell_widths + (1.0 - damping) * target_shell_widths
 
-        new_shell_rho = _mbis_density_on_grid(atom_grid_rij, shell_atom_indices, new_shell_populations, new_shell_widths)
-        max_delta_rhoA0 = 0
-        for i_atom in range(mol.natm):
-            s0, s1 = atom_shell_offsets[i_atom], atom_shell_offsets[i_atom + 1]
-            old_rhoA0 = cp.sum(old_shell_rho[s0:s1, :], axis = 0)
-            new_rhoA0 = cp.sum(new_shell_rho[s0:s1, :], axis = 0)
-            delta_rhoA0 = cp.sum(grid_weights * (new_rhoA0 - old_rhoA0)**2) # Eq 20
-            max_delta_rhoA0 = max(max_delta_rhoA0, float(delta_rhoA0))
-            del old_rhoA0, new_rhoA0
-        max_delta_rhoA0 = float(np.sqrt(max_delta_rhoA0))
-        del old_shell_rho, new_shell_rho
-        log.info(f"MBIS i_cycle = {i_cycle:4d} max_delta_rhoA0 = {max_delta_rhoA0:.6e}")
+        dp_max = float(cp.max(cp.abs(new_shell_populations - shell_populations)))
+        dw_max = float(cp.max(cp.abs(new_shell_widths - shell_widths)))
+        if not prev_was_anderson and dp_max < 5e-3 and dw_max < 5e-3:
+            max_delta_rhoA0 = _max_delta_rho_atom(
+                shell_populations, shell_widths, new_shell_populations, new_shell_widths
+            )
+            log.info(f"MBIS i_cycle = {i_cycle:4d} max_delta_rhoA0 = {max_delta_rhoA0:.6e}")
+            if max_delta_rhoA0 < conv_tol:
+                shell_populations = new_shell_populations
+                shell_widths = new_shell_widths
+                converged = True
+                break
 
+        used_anderson = False
+        pops_old_h = shell_populations.get()
+        widths_old_h = shell_widths.get()
+        pops_new_h = new_shell_populations.get()
+        widths_new_h = new_shell_widths.get()
+        active_mask = (pops_old_h > 1e-5) & (pops_new_h > 1e-5) & (widths_old_h > 1e-6) & (widths_new_h > 1e-6)
+        allow_aa = (
+            aa_start <= i_cycle < max_cycle - 40
+            and dp_max > 2e-6
+            and bool(np.any(active_mask))
+        )
+        if allow_aa:
+            if prev_mask is None or not np.array_equal(active_mask, prev_mask):
+                hist_x.clear()
+                hist_r.clear()
+                prev_mask = active_mask.copy()
+            if prev_was_anderson and dp_max > 2.5 * prev_dp:
+                hist_x.clear()
+                hist_r.clear()
+            else:
+                x0 = np.concatenate([np.log(pops_old_h[active_mask]), np.log(widths_old_h[active_mask])])
+                gx = np.concatenate([np.log(pops_new_h[active_mask]), np.log(widths_new_h[active_mask])])
+                r = gx - x0
+                hist_x.append(gx)
+                hist_r.append(r)
+                if len(hist_x) > m_aa:
+                    hist_x.pop(0)
+                    hist_r.pop(0)
+                if len(hist_r) >= 2:
+                    R = np.column_stack(hist_r)
+                    k = R.shape[1]
+                    B = np.empty((k + 1, k + 1), dtype=np.float64)
+                    B[:k, :k] = R.T @ R + 1e-12 * np.eye(k)
+                    B[:k, k] = B[k, :k] = 1.0
+                    B[k, k] = 0.0
+                    rhs = np.zeros(k + 1, dtype=np.float64)
+                    rhs[k] = 1.0
+                    try:
+                        c = np.linalg.solve(B, rhs)[:k]
+                        x_acc = np.column_stack(hist_x) @ c
+                        if np.all(np.isfinite(x_acc)) and float(np.max(np.abs(x_acc - gx))) < 0.5:
+                            n_act = int(np.sum(active_mask))
+                            pops_acc = pops_new_h.copy()
+                            widths_acc = widths_new_h.copy()
+                            pops_acc[active_mask] = np.exp(x_acc[:n_act])
+                            widths_acc[active_mask] = np.exp(x_acc[n_act:])
+                            new_shell_populations = cp.asarray(pops_acc, dtype=cp.float64)
+                            new_shell_widths = cp.asarray(widths_acc, dtype=cp.float64)
+                            used_anderson = True
+                    except np.linalg.LinAlgError:
+                        hist_x.clear()
+                        hist_r.clear()
+        elif hist_x:
+            hist_x.clear()
+            hist_r.clear()
+            prev_mask = None
+
+        prev_was_anderson = used_anderson
+        prev_dp = dp_max
         shell_populations = new_shell_populations
         shell_widths = new_shell_widths
-        if max_delta_rhoA0 < conv_tol:
-            converged = True
-            break
 
     assert converged, f"MBIS not converged in {max_cycle} iterations; last max_delta_rhoA0 = {max_delta_rhoA0:.3e} > conv_tol = {conv_tol:.3e}"
     log.info("MBIS converged!")
 
-    n_shell = shell_atom_indices.shape[0]
-    for i_shell in range(n_shell):
-        log.info(f"MBIS shell {i_shell} from atom {shell_atom_indices[i_shell]} {mol.elements[shell_atom_indices[i_shell]]} has "
-                 f"population = {shell_populations[i_shell]} and width = {shell_widths[i_shell]}")
+    if log.verbose >= logger.INFO:
+        pops_h = shell_populations.get()
+        widths_h = shell_widths.get()
+        for i_shell in range(n_shell):
+            log.info(f"MBIS shell {i_shell} from atom {shell_atom_indices[i_shell]} {mol.elements[shell_atom_indices[i_shell]]} has "
+                     f"population = {pops_h[i_shell]} and width = {widths_h[i_shell]}")
 
     if not compute_properties:
         return shell_populations.get(), shell_widths.get(), shell_atom_indices
 
-    shell_rho = _mbis_density_on_grid(atom_grid_rij, shell_atom_indices, shell_populations, shell_widths)
-    atom_rho = []
+    # Stream atomic properties directly in chunks without materializing (natm, ngrid) tensors.
+    pref = shell_populations / (8.0 * np.pi * shell_widths**3)
+    inv_w = 1.0 / shell_widths
+    partitioned_nelec = cp.zeros(natm, dtype=cp.float64)
+    dipoles = cp.zeros((natm, 3), dtype=cp.float64)
+    quadrupoles = cp.zeros((natm, 3, 3), dtype=cp.float64)
+    octupoles = cp.zeros((natm, 3, 3, 3), dtype=cp.float64)
+    r2_moment = cp.zeros(natm, dtype=cp.float64)
+    r3_moment = cp.zeros(natm, dtype=cp.float64)
+    r4_moment = cp.zeros(natm, dtype=cp.float64)
+
+    p_blk = max(1024, min(ngrid, int(16_000_000 // max(natm * 24, 1))))
+    for g0 in range(0, ngrid, p_blk):
+        g1 = min(g0 + p_blk, ngrid)
+        vec = grid_coords[None, g0:g1, :] - atom_coords[:, None, :]
+        r2 = cp.sum(vec * vec, axis=2)
+        rij_a = rij_cached[:, g0:g1] if rij_cached is not None else cp.sqrt(r2)
+        s_rho = pref[:, None] * cp.exp(-rij_a[shell_atom_indices] * inv_w[:, None])
+        a_rho = atom_shell_mat_gpu @ s_rho
+        rho0 = cp.sum(a_rho, axis=0)
+        w = cp.where(
+            rho0[None, :] >= MBIS_REMOVE_ZERO_RHO_GRID_THRESHOLD,
+            a_rho * (grid_w_rho[g0:g1] / cp.maximum(rho0, 1e-30))[None, :],
+            0.0,
+        )
+        partitioned_nelec += cp.sum(w, axis=1)
+        wvec = w[:, :, None] * vec
+        dipoles -= cp.sum(wvec, axis=1)
+        quadrupoles -= cp.einsum("Agx,Agy->Axy", wvec, vec)
+        for z_idx in range(3):
+            octupoles[:, :, :, z_idx] -= cp.einsum("Agx,Agy->Axy", wvec * vec[:, :, z_idx:z_idx + 1], vec)
+        r2_moment += cp.sum(w * r2, axis=1)
+        r3_moment += cp.sum(w * r2 * rij_a, axis=1)
+        r4_moment += cp.sum(w * r2 * r2, axis=1)
+
+    atom_charges = cp.asarray(mol.atom_charges(), dtype=cp.float64)
+    charges = atom_charges - partitioned_nelec
+    _log_partition_properties(mol, log, charges, dipoles, quadrupoles, octupoles, r2_moment, r3_moment, r4_moment, "MBIS")
+    return charges.get(), dipoles.get(), quadrupoles.get(), octupoles.get(), r2_moment.get(), r3_moment.get(), r4_moment.get()
+
+
+def _log_partition_properties(mol, log, charges, dipoles, quadrupoles, octupoles, r2_moment, r3_moment, r4_moment, partition_name):
+    if log.verbose < logger.INFO:
+        return
+    charges_h = charges.get() if hasattr(charges, 'get') else charges
+    dipoles_h = dipoles.get() if hasattr(dipoles, 'get') else dipoles
+    quadrupoles_h = quadrupoles.get() if hasattr(quadrupoles, 'get') else quadrupoles
+    octupoles_h = octupoles.get() if hasattr(octupoles, 'get') else octupoles
+    r2_h = r2_moment.get() if hasattr(r2_moment, 'get') else r2_moment
+    r3_h = r3_moment.get() if hasattr(r3_moment, 'get') else r3_moment
+    r4_h = r4_moment.get() if hasattr(r4_moment, 'get') else r4_moment
+
+    log.info(f"{partition_name} Charge (a.u.)")
     for i_atom in range(mol.natm):
-        s0, s1 = atom_shell_offsets[i_atom], atom_shell_offsets[i_atom + 1]
-        atom_rho.append(cp.sum(shell_rho[s0:s1, :], axis = 0))
-    atom_rho = cp.vstack(atom_rho)
-    rho0 = cp.sum(atom_rho, axis = 0)
-    rho0_nonzero_mask = rho0 >= MBIS_REMOVE_ZERO_RHO_GRID_THRESHOLD
-    atom_partition = cp.zeros_like(atom_rho)
-    atom_partition[:, rho0_nonzero_mask] = atom_rho[:, rho0_nonzero_mask] / rho0[rho0_nonzero_mask]
-    del rho0, rho0_nonzero_mask, atom_rho
+        log.info(f"{mol.elements[i_atom]:2s}  {charges_h[i_atom]:13.8f}")
 
-    partitioned_w_rho = atom_partition * grid_w_rho[None, :]
-    del atom_partition
+    log.info(f"{partition_name} Dipole x y z (a.u.)")
+    for i_atom in range(mol.natm):
+        log.info(f"{mol.elements[i_atom]:2s}  {dipoles_h[i_atom, 0]:13.8f}  {dipoles_h[i_atom, 1]:13.8f}  {dipoles_h[i_atom, 2]:13.8f}")
 
-    return properties_from_partition(mol, log, partitioned_w_rho, (grid_coords, atom_coords), "MBIS")
+    log.info(f"{partition_name} Quadrupole xx yy zz xy xz yz (a.u.)")
+    for i_atom in range(mol.natm):
+        log.info(f"{mol.elements[i_atom]:2s}  {quadrupoles_h[i_atom, 0, 0]:13.8f}  {quadrupoles_h[i_atom, 1, 1]:13.8f}  {quadrupoles_h[i_atom, 2, 2]:13.8f}  "
+                 f"{0.5 * (quadrupoles_h[i_atom, 0, 1] + quadrupoles_h[i_atom, 1, 0]):13.8f}  "
+                 f"{0.5 * (quadrupoles_h[i_atom, 0, 2] + quadrupoles_h[i_atom, 2, 0]):13.8f}  "
+                 f"{0.5 * (quadrupoles_h[i_atom, 1, 2] + quadrupoles_h[i_atom, 2, 1]):13.8f}")
+
+    log.info(f"{partition_name} Octupole xxx yyy zzz xxy xxz xyy xyz xzz yyz yzz (a.u.)")
+    for i_atom in range(mol.natm):
+        octupole_xyz_term = (octupoles_h[i_atom, 0, 1, 2] + octupoles_h[i_atom, 0, 2, 1] + octupoles_h[i_atom, 1, 0, 2]
+                             + octupoles_h[i_atom, 1, 2, 0] + octupoles_h[i_atom, 2, 0, 1] + octupoles_h[i_atom, 2, 1, 0])
+        log.info(f"{mol.elements[i_atom]:2s}  {octupoles_h[i_atom, 0, 0, 0]:13.8f}  {octupoles_h[i_atom, 1, 1, 1]:13.8f}  {octupoles_h[i_atom, 2, 2, 2]:13.8f}  "
+                 f"{1.0/3.0 * (octupoles_h[i_atom, 0, 0, 1] + octupoles_h[i_atom, 0, 1, 0] + octupoles_h[i_atom, 1, 0, 0]):13.8f}  "
+                 f"{1.0/3.0 * (octupoles_h[i_atom, 0, 0, 2] + octupoles_h[i_atom, 0, 2, 0] + octupoles_h[i_atom, 2, 0, 0]):13.8f}  "
+                 f"{1.0/3.0 * (octupoles_h[i_atom, 0, 1, 1] + octupoles_h[i_atom, 1, 0, 1] + octupoles_h[i_atom, 1, 1, 0]):13.8f}  "
+                 f"{1.0/6.0 * octupole_xyz_term:13.8f}  "
+                 f"{1.0/3.0 * (octupoles_h[i_atom, 0, 2, 2] + octupoles_h[i_atom, 2, 0, 2] + octupoles_h[i_atom, 2, 2, 0]):13.8f}  "
+                 f"{1.0/3.0 * (octupoles_h[i_atom, 1, 1, 2] + octupoles_h[i_atom, 1, 2, 1] + octupoles_h[i_atom, 2, 1, 1]):13.8f}  "
+                 f"{1.0/3.0 * (octupoles_h[i_atom, 1, 2, 2] + octupoles_h[i_atom, 2, 1, 2] + octupoles_h[i_atom, 2, 2, 1]):13.8f}  "
+                 f"")
+
+    log.info(f"{partition_name} radial moments <r^2> <r^3> <r^4> (a.u.)")
+    for i_atom in range(mol.natm):
+        log.info(f"{mol.elements[i_atom]:2s}  {r2_h[i_atom]:13.8f}  {r3_h[i_atom]:13.8f}  {r4_h[i_atom]:13.8f}")
 
 def properties_from_partition(mol, log, partitioned_w_rho, atom_grid_vecrij, partition_name):
     partitioned_nelec = cp.sum(partitioned_w_rho, axis = 1)
