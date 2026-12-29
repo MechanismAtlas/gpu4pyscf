@@ -49,9 +49,13 @@ def energy_ee(ks_grad, mol=None, dm=None, verbose=None):
 
     if mf.do_nlc():
         enlc1_per_atom, enlc1_grid = uks_grad._get_denlc(ks_grad, mol, dm)
-        exc1 += enlc1_per_atom * 2
+        nlc_explicit = enlc1_per_atom * 2
         if ks_grad.grid_response:
-            exc1 += enlc1_grid
+            nlc_explicit = nlc_explicit + enlc1_grid
+        ks_grad._last_nlc_grad_explicit = (
+            nlc_explicit.get() if hasattr(nlc_explicit, 'get') else np.asarray(nlc_explicit, dtype=np.float64)
+        )
+        exc1 += nlc_explicit
 
     if ni.libxc.is_hybrid_xc(mf.xc) and omega != 0:  # For range separated Coulomb operator
         range_separated_mode = getattr(mf, 'range_separated_mode', 'mix_outside_kernel')

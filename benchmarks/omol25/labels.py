@@ -42,7 +42,19 @@ def vectors(x, n):
     return a.astype(np.float64, copy=False)
 
 
+_FORBIDDEN_ENV_KEYS = frozenset({
+    'mm_coords', 'mm_charges', 'mm_radii', 'mm_lattice',
+    'rcut_ewald', 'rcut_hcore', 'external_field', 'lattice',
+})
+
+
 def geometry(row):
+    env_leak = sorted(_FORBIDDEN_ENV_KEYS & set(row.keys()))
+    if env_leak:
+        raise ValueError(
+            f'labels.py is molecular-only and refuses MM/PBC fields {env_leak}; '
+            'use ee_shards.py for electrostatically embedded records'
+        )
     z = row['numbers']
     q, mult = row['charge'], row['multiplicity']
     if (not isinstance(z, list) or not z or
@@ -169,15 +181,15 @@ def evaluate(g, fp64, grid_response=False, *, fp64_start=None):
     from gpu4pyscf.dft import rks, uks
     from gpu4pyscf.lib import cutensor
 
-    mol = gto.M(atom=list(zip(g['numbers'], g['positions_A'])), unit='Angstrom',
-                charge=g['charge'], spin=g['multiplicity'] - 1, verbose=0,
-                basis='def2-tzvpd', ecp='def2-tzvpd')
+    # Match production atomic basis (including official BSE 4-prim Ba f-shell) and ECPs.
+    mol = molecule(g)
     cutensor.set_sycl_sgemm_mode(0)
     import cupy as cp
 
     unrestricted = mol.spin != 0 or broken
     ks = uks.UKS if unrestricted else rks.RKS
     mf = ks(mol, xc='wb97m-v').density_fit(auxbasis='def2-universal-jkfit')
+    mf.with_df.j_auxbasis = 'def2-universal-jfit'
     mf.with_df.cderi_dtype = mf.with_df.cderi_compute_dtype = np.float64
     mf.with_df.int3c2e_cutoff = 1.e-10
     mf.small_rho_cutoff = 0

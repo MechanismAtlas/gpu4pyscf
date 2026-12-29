@@ -1409,7 +1409,7 @@ def _mbis_density_on_grid(atom_grid_rij, shell_atom_indices, populations, widths
     prefactors = populations / (8.0 * np.pi * widths**3)
     return prefactors[:, None] * cp.exp(-shell_grid_rij / widths[:, None]) # Eq 7
 
-def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cycle = 800, damping = 0.1, compute_properties = True):
+def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cycle = 800, damping = 0.1, compute_properties = True, return_shells = False):
     """
         Implementation follows:
         Verstraelen, T., Vandenbrande, S., Heidar-Zadeh, F., Vanduyfhuys, L., Van Speybroeck, V., Waroquier, M., & Ayers, P. W. (2016).
@@ -1570,7 +1570,8 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
     prev_dp = np.inf
     for i_cycle in range(max_cycle):
         target_shell_populations, target_shell_widths = _em_targets(shell_populations, shell_widths)
-        assert bool(cp.all(target_shell_populations >= 0.0))
+        if not bool(cp.all(target_shell_populations >= 0.0)):
+            raise RuntimeError("MBIS encountered negative target shell population")
 
         new_shell_populations = damping * shell_populations + (1.0 - damping) * target_shell_populations
         new_shell_widths = damping * shell_widths + (1.0 - damping) * target_shell_widths
@@ -1650,7 +1651,11 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
         shell_populations = new_shell_populations
         shell_widths = new_shell_widths
 
-    assert converged, f"MBIS not converged in {max_cycle} iterations; last max_delta_rhoA0 = {max_delta_rhoA0:.3e} > conv_tol = {conv_tol:.3e}"
+    if not converged:
+        raise RuntimeError(
+            f"MBIS not converged in {max_cycle} iterations; "
+            f"last max_delta_rhoA0 = {max_delta_rhoA0:.3e} > conv_tol = {conv_tol:.3e}"
+        )
     log.info("MBIS converged!")
 
     if log.verbose >= logger.INFO:
@@ -1701,7 +1706,13 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
     atom_charges = cp.asarray(mol.atom_charges(), dtype=cp.float64)
     charges = atom_charges - partitioned_nelec
     _log_partition_properties(mol, log, charges, dipoles, quadrupoles, octupoles, r2_moment, r3_moment, r4_moment, "MBIS")
-    return charges.get(), dipoles.get(), quadrupoles.get(), octupoles.get(), r2_moment.get(), r3_moment.get(), r4_moment.get()
+    res = (
+        charges.get(), dipoles.get(), quadrupoles.get(), octupoles.get(),
+        r2_moment.get(), r3_moment.get(), r4_moment.get(),
+    )
+    if return_shells:
+        return res + (shell_populations.get(), shell_widths.get(), shell_atom_indices.copy())
+    return res
 
 
 def _log_partition_properties(mol, log, charges, dipoles, quadrupoles, octupoles, r2_moment, r3_moment, r4_moment, partition_name):

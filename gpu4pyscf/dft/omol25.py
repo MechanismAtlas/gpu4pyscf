@@ -282,6 +282,7 @@ def evaluate_omol25(
     return_ri_rho=None,
     verbose=0,
     _workspace=None,
+    _capture_ext_op=False,
 ):
     '''Evaluate OMol25-parity ωB97M-V energy and analytical QM (+ optional MM) gradients.
 
@@ -299,8 +300,9 @@ def evaluate_omol25(
         Gaussian smearing radii (in `mm_unit`, zeta_m = 1 / r_m^2) for MM
         charges. Recommended for periodic QM/MM with diffuse `def2-TZVPD`.
     mm_lattice : array-like of shape (3, 3), optional
-        Orthorhombic periodic lattice vectors (in `mm_unit`) for periodic
-        QM/MM Ewald embedding (`gpu4pyscf.qmmm.pbc`).
+        Periodic lattice vectors (rows a1, a2, a3 in `mm_unit`; orthorhombic
+        or general triclinic / rhombic dodecahedron) for periodic QM/MM Ewald
+        embedding (`gpu4pyscf.qmmm.pbc`).
     j_auxbasis : str or dict, optional
         Permanent auxiliary basis for Coulomb `J` fitting (e.g.
         `'def2-universal-jfit'` to match ORCA's `def2/J` in OMol25), while
@@ -477,7 +479,11 @@ def evaluate_omol25(
     mf.range_separated_mode = ('mix_outside_kernel' if separate_exchange
                                else 'mix_inside_kernel')
     automatic_cutoff = int3c2e_cutoff is None
-    relax_grid = grid_response and (compact or precise or spin_refine)
+    exact_nlc = (
+        (cderi_dtype == np.float64 and cderi_compute_dtype == np.float64)
+        or (grid_response and conv_tol is not None and conv_tol <= 1e-8)
+    )
+    relax_grid = grid_response and (compact or precise or spin_refine or exact_nlc)
     if automatic_cutoff:
         int3c2e_cutoff = 1.e-12 if relax_grid else (1.e-10 if (spin_refine or large_uks) else 1.e-8)
     mf.with_df.int3c2e_cutoff = int3c2e_cutoff
@@ -658,8 +664,11 @@ def evaluate_omol25(
                 )
     elif is_pbc:
         # Periodic cell with no explicit MM sites still requires QM-QM image Ewald.
-        # Place the zero-charge sentinel site away from all QM nuclei so r > 0.
-        dummy_pos = np.asarray(mol.atom_coords(unit='Ang'), dtype=np.float64).max(axis=0, keepdims=True) + 5.0
+        # Place the zero-charge sentinel site away from all QM nuclei using mm_unit consistently.
+        from pyscf.gto.mole import is_au as _is_au
+        _u = 'Bohr' if _is_au(mm_unit) else 'Ang'
+        _offset = 10.0 if _is_au(mm_unit) else 5.0
+        dummy_pos = np.asarray(mol.atom_coords(unit=_u), dtype=np.float64).max(axis=0, keepdims=True) + _offset
         mf = gpu_qmmm_pbc.add_mm_charges(
             mf,
             dummy_pos,
@@ -668,7 +677,7 @@ def evaluate_omol25(
             radii=None,
             rcut_ewald=rcut_ewald,
             rcut_hcore=rcut_hcore,
-            unit='Ang',
+            unit=mm_unit,
         )
 
     # The Coulomb operator for the nuclei uses the same point-charge
@@ -1006,7 +1015,7 @@ def evaluate_omol25(
                 nlc_ref.remember(st['cyc'], st['shell_input'], dm_cur)
         _reset_diis()
 
-    if do_nlc:
+    if do_nlc and not exact_nlc:
         def _cached_nlc_vxc(*args, **kwargs):
             if not st['fine']:
                 dm_arg = args[3]
@@ -1430,7 +1439,7 @@ def evaluate_omol25(
             return x
         mf.check_linear_dependency = _orthogonalize
 
-    if large or large_polish or precise or spin_refine or correction is not None:
+    if large or large_polish or precise or spin_refine or relax_grid or correction is not None:
         def _observe(env):
             st['last_gradient'] = float(env['norm_gorb'])
             if screen_charge or fit_response or screen_trial:
@@ -1460,7 +1469,7 @@ def evaluate_omol25(
                 return False
             if st.get('gram_step', 0) and st['fine_steps'] <= st['gram_step']:
                 return False
-            if (spin_refine or large_uks or relax_grid) and do_nlc and st['live_nlc_steps'] < 2:
+            if (spin_refine or large_uks or (relax_grid and not exact_nlc)) and do_nlc and st['live_nlc_steps'] < 2:
                 return False
             if large_polish:
                 if not st.get('polished'):
@@ -1826,6 +1835,7 @@ def evaluate_omol25(
         if converged and st.get('pulay') is not None:
             g.make_rdm1e = st.pop('pulay')
         g_qm = np.asarray(g.kernel(), dtype=np.float64)
+        g_nlc_explicit = getattr(g, '_last_nlc_grad_explicit', None)
         t_gqm = time.perf_counter() - t0
 
         if has_mm:
@@ -1866,6 +1876,7 @@ def evaluate_omol25(
                     e_final = e_final - enlc_scf + float(enlc_grad)
                     enlc_final = float(enlc_grad)
     else:
+        g_nlc_explicit = None
         ek_final = ek_scf
         enlc_final = enlc_scf
 
@@ -1909,13 +1920,30 @@ def evaluate_omol25(
                 s_val = 0.5 * mol.spin
                 observables['s2'] = float(s2)
                 observables['s2_dev'] = float(s2 - s_val * (s_val + 1.0))
-            except Exception:
-                pass
+            except Exception as exc:
+                observables['s2'] = None
+                observables['s2_dev'] = None
+                observables['s2_error'] = f'{type(exc).__name__}: {exc}'
+        if g_nlc_explicit is not None:
+            # Diagnostic only: deleting this explicit term from g_qm omits orbital/Pulay
+            # relaxation (-B_x * dx/dR) and is NOT a conservative second-functional gradient.
+            observables['grad_nlc_explicit_ao_grid'] = np.asarray(g_nlc_explicit, dtype=np.float64)
+            observables['grad_nlc_explicit_is_conservative'] = False
         if compute_forces and g_qm is not None and bool(np.all(np.isfinite(g_qm))):
             net_v = np.sum(g_qm, axis=0)
             if has_mm and g_mm is not None and bool(np.all(np.isfinite(g_mm))):
                 net_v = net_v + np.sum(g_mm, axis=0)
             observables['net_force_meV_A'] = float(np.linalg.norm(net_v)) * _HA_BOHR_TO_MEV_A
+        if has_mm and getattr(mf, 'mm_mol', None) is not None:
+            observables['mm_charge_model'] = str(mf.mm_mol.charge_model)
+            observables['q_qm_formal'] = float(mol.charge)
+            observables['q_mm_sum'] = float(np.sum(mf.mm_mol.atom_charges()))
+            observables['q_cell_sum'] = float(mol.charge + np.sum(mf.mm_mol.atom_charges()))
+            if mf.mm_mol.charge_model == 'gaussian':
+                zetas_bohr = np.asarray(mf.mm_mol.get_zetas(), dtype=np.float64)
+                observables['mm_width_convention'] = 'gaussian_a_zeta_inv_a2_erf_r_over_a'
+                observables['mm_zeta_bohr_inv2'] = zetas_bohr
+                observables['mm_a_angstrom'] = (1.0 / np.sqrt(zetas_bohr)) * 0.529177210903
         if is_pbc:
             dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm
             qm_ewald_pot = mf.get_qm_ewald_pot(mol, dm_tot, mf.qm_ewald_hess)
@@ -1929,22 +1957,53 @@ def evaluate_omol25(
                     + cp.sum(cp.asarray(qm_ewald_pot[2]) * Q_qm)
                 )
             )
+            ew_eta_b, ew_cut_b = mf.mm_mol.get_ewald_params()
+            cell_vol_b3 = abs(float(np.linalg.det(mf.mm_mol.lattice_vectors())))
+            observables['primary_conservative_target'] = 'periodic_total'
+            observables['e_total_periodic'] = float(e_final)
             observables['e_qm_img'] = e_qm_img
             observables['e_emb'] = float(e_final - e_qm_img)
+            observables['split_derivatives_conservative'] = False
+            observables['ewald_bg_convention'] = 'zero_mean_point_ewald'
+            observables['ewald_eta_bohr_inv'] = float(ew_eta_b)
+            observables['ewald_b_Ha_e2'] = float(np.pi / (ew_eta_b**2 * cell_vol_b3))
+            observables['ewald_cell_volume_bohr3'] = float(cell_vol_b3)
+            observables['ewald_mesh'] = tuple(int(x) for x in mf.mm_mol.mesh)
+            observables['rcut_ewald_bohr'] = float(ew_cut_b)
+            observables['rcut_hcore_bohr'] = float(mf.mm_mol.rcut_hcore)
+            observables['qm_multipoles_ao'] = (
+                q_qm.get() if hasattr(q_qm, 'get') else np.asarray(q_qm, dtype=np.float64),
+                d_qm.get() if hasattr(d_qm, 'get') else np.asarray(d_qm, dtype=np.float64),
+                Q_qm.get() if hasattr(Q_qm, 'get') else np.asarray(Q_qm, dtype=np.float64),
+            )
+            observables['qm_ewald_pot'] = tuple(
+                p.get() if hasattr(p, 'get') else np.asarray(p, dtype=np.float64)
+                for p in qm_ewald_pot
+            )
             if compute_forces and g_qm is not None:
                 g_qm_img = getattr(g, 'de_ewald_qm_img', None)
                 if g_qm_img is not None:
                     g_qm_img = np.asarray(g_qm_img, dtype=np.float64)
+                    # Diagnostic decomposition only: g_qm - g_qm_img omits orbital
+                    # response (-I_y * dy*/dR) and is NOT an exact derivative of e_emb.
                     observables['grad_qm_img'] = g_qm_img
                     observables['grad_qm_emb'] = np.asarray(g_qm - g_qm_img, dtype=np.float64)
             if mf.mm_ewald_pot is not None:
-                observables['mm_ewald_pot'] = tuple(
-                    p.get() if hasattr(p, 'get') else np.asarray(p)
+                p0, p1, p2 = (
+                    p.get() if hasattr(p, 'get') else np.asarray(p, dtype=np.float64)
                     for p in mf.mm_ewald_pot
                 )
+                observables['mm_ewald_pot'] = (p0, p1, p2)
+                observables['mm_ewald_pot_convention'] = 'phi_gradphi_hessphi_div3_au'
+                observables['phi_mm_far_au'] = p0
+                observables['E_mm_far_au'] = -p1
+                observables['gradE_mm_far_au'] = -3.0 * p2
         else:
+            observables['primary_conservative_target'] = 'embedded_total'
+            observables['e_total_periodic'] = float(e_final)
             observables['e_qm_img'] = 0.0
             observables['e_emb'] = float(e_final)
+            observables['split_derivatives_conservative'] = True
             if compute_forces and g_qm is not None:
                 observables['grad_qm_img'] = np.zeros_like(g_qm)
                 observables['grad_qm_emb'] = np.asarray(g_qm, dtype=np.float64)
@@ -1966,27 +2025,52 @@ def evaluate_omol25(
             from gpu4pyscf.qmmm import mbis as gpu_mbis
             dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm
             try:
-                q_m, d_m, Q_m, _, r2_m, r3_m, r4_m = gpu_mbis.mbis(
-                    mol, grids_fine, dm_tot, conv_tol=1e-6, max_cycle=1000, compute_properties=True
+                (
+                    q_m, d_m, Q_raw_m, oct_m, r2_m, r3_m, r4_m,
+                    sh_pops, sh_widths, sh_atm_idx,
+                ) = gpu_mbis.mbis(
+                    mol, grids_fine, dm_tot, conv_tol=1e-6, max_cycle=1000,
+                    compute_properties=True, return_shells=True,
                 )
                 z_eff = np.asarray(mol.atom_charges(), dtype=np.float64)
+                Q_raw_f64 = np.asarray(Q_raw_m, dtype=np.float64)
+                Q_tr = np.trace(Q_raw_f64, axis1=1, axis2=2)
+                Q_tl = 1.5 * Q_raw_f64 - 0.5 * Q_tr[:, None, None] * np.eye(3, dtype=np.float64)[None, :, :]
+                # Per-atom outermost (valence) shell width in Bohr.
+                val_w = np.zeros(mol.natm, dtype=np.float64)
+                sh_w_arr = np.asarray(sh_widths, dtype=np.float64)
+                sh_i_arr = np.asarray(sh_atm_idx, dtype=np.int32)
+                for a_idx in range(mol.natm):
+                    m_a = sh_w_arr[sh_i_arr == a_idx]
+                    val_w[a_idx] = float(m_a[-1]) if m_a.size > 0 else 0.0
                 observables['mbis_converged'] = True
-                observables['mbis_charges'] = np.asarray(q_m, dtype=np.float32)
-                observables['mbis_pop_e'] = np.asarray(z_eff - np.asarray(q_m, dtype=np.float64), dtype=np.float32)
-                observables['mbis_dipoles'] = np.asarray(d_m, dtype=np.float32)
-                observables['mbis_quadrupoles'] = np.asarray(Q_m, dtype=np.float32)
-                observables['mbis_r2_bohr2'] = np.asarray(r2_m, dtype=np.float32)
-                observables['mbis_m3_bohr3'] = np.asarray(r3_m, dtype=np.float32)
-                observables['mbis_r4_bohr4'] = np.asarray(r4_m, dtype=np.float32)
-            except (AssertionError, MemoryError, RuntimeError):
+                observables['mbis_charges'] = np.asarray(q_m, dtype=np.float64)
+                observables['mbis_pop_e'] = np.asarray(z_eff - np.asarray(q_m, dtype=np.float64), dtype=np.float64)
+                observables['mbis_dipoles'] = np.asarray(d_m, dtype=np.float64)
+                observables['mbis_quadrupoles_raw'] = Q_raw_f64
+                observables['mbis_quadrupoles'] = Q_tl
+                observables['mbis_quadrupole_convention'] = 'traceless_half_3M_minus_trI'
+                observables['mbis_octupoles'] = np.asarray(oct_m, dtype=np.float64)
+                observables['mbis_r2_bohr2'] = np.asarray(r2_m, dtype=np.float64)
+                observables['mbis_m3_bohr3'] = np.asarray(r3_m, dtype=np.float64)
+                observables['mbis_r4_bohr4'] = np.asarray(r4_m, dtype=np.float64)
+                observables['mbis_widths'] = val_w
+                observables['mbis_shell_populations'] = np.asarray(sh_pops, dtype=np.float64)
+                observables['mbis_shell_widths_bohr'] = sh_w_arr
+                observables['mbis_shell_atom_indices'] = sh_i_arr
+            except (AssertionError, MemoryError, RuntimeError) as exc:
                 observables['mbis_converged'] = False
+                observables['mbis_error'] = f'{type(exc).__name__}: {exc}'
                 observables['mbis_charges'] = None
                 observables['mbis_pop_e'] = None
                 observables['mbis_dipoles'] = None
+                observables['mbis_quadrupoles_raw'] = None
                 observables['mbis_quadrupoles'] = None
+                observables['mbis_octupoles'] = None
                 observables['mbis_r2_bohr2'] = None
                 observables['mbis_m3_bohr3'] = None
                 observables['mbis_r4_bohr4'] = None
+                observables['mbis_widths'] = None
         observables['obs_time_s'] = time.perf_counter() - t_obs0
 
     if retain and not warm and converged:
@@ -2021,11 +2105,59 @@ def evaluate_omol25(
         res['observables'] = observables
     if return_dm:
         res['dm'] = dm.get() if hasattr(dm, 'get') else np.asarray(dm)
+    if _capture_ext_op and converged:
+        dm_tot_h = (dm[0] + dm[1]) if dm.ndim == 3 else dm
+        dm_tot_h = dm_tot_h.get() if hasattr(dm_tot_h, 'get') else np.asarray(dm_tot_h, dtype=np.float64)
+        h1e_h = mf.get_hcore()
+        h1e_h = h1e_h.get() if hasattr(h1e_h, 'get') else np.asarray(h1e_h, dtype=np.float64)
+        mm_ew_h = None
+        qm_mp_h = None
+        if is_pbc:
+            if mf.mm_ewald_pot is not None:
+                mm_ew_h = tuple(
+                    p.get() if hasattr(p, 'get') else np.asarray(p, dtype=np.float64)
+                    for p in mf.mm_ewald_pot
+                )
+            dm_dev = (dm[0] + dm[1]) if dm.ndim == 3 else dm
+            q_qm_e = mf.get_qm_charges(dm_dev)
+            d_qm_e = mf.get_qm_dipoles(dm_dev)
+            Q_qm_e = mf.get_qm_quadrupoles(dm_dev)
+            qm_mp_h = (
+                q_qm_e.get() if hasattr(q_qm_e, 'get') else np.asarray(q_qm_e, dtype=np.float64),
+                d_qm_e.get() if hasattr(d_qm_e, 'get') else np.asarray(d_qm_e, dtype=np.float64),
+                Q_qm_e.get() if hasattr(Q_qm_e, 'get') else np.asarray(Q_qm_e, dtype=np.float64),
+            )
+        res['_ext_op'] = {
+            'dm_tot': np.asarray(dm_tot_h, dtype=np.float64),
+            'h1e': np.asarray(h1e_h, dtype=np.float64),
+            'e_nuc': float(mf.scf_summary.get('nuc', 0.0)),
+            'is_pbc': bool(is_pbc),
+            'mm_ewald_pot': mm_ew_h,
+            'qm_multipoles': qm_mp_h,
+            'energy': float(e_final),
+        }
     # The local DIIS subclass has a reference cycle through its methods.
     # Release the closed-over inputs now so the next independent frame
     # can use the same HBM budget even before cyclic collection runs.
     mf = st = mol = None
     return res
+
+
+def _frozen_work_between(op_density, op_target, op_ref):
+    """Evaluate W[D_density, v_target - v_ref] = Tr(D * (h1e_t - h1e_r)) + (e_nuc_t - e_nuc_r)
+    + <M(D), mm_ewald_pot_t - mm_ewald_pot_r> at fixed QM geometry."""
+    dm = op_density['dm_tot']
+    w = float(np.einsum('ij,ji->', dm, op_target['h1e'] - op_ref['h1e']))
+    w += float(op_target['e_nuc'] - op_ref['e_nuc'])
+    mp = op_density.get('qm_multipoles')
+    ew_t = op_target.get('mm_ewald_pot')
+    ew_r = op_ref.get('mm_ewald_pot')
+    if mp is not None and (ew_t is not None or ew_r is not None):
+        for idx in range(3):
+            pt = ew_t[idx] if ew_t is not None else 0.0
+            pr = ew_r[idx] if ew_r is not None else 0.0
+            w += float(np.sum((pt - pr) * mp[idx]))
+    return w
 
 
 def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
@@ -2035,22 +2167,11 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
     for vacuum. Coordinates may vary between entries. Results are in input
     order and have the same keys and units as :func:`evaluate_omol25`.
 
-    On SYCL, closed-shell non-periodic point-charge calculations can reuse
-    the first converged density, integration grids, overlap factorization
-    and density-fitting tensors. Large systems can also use the linearized
-    exchange and grid changes to predict the first few potential builds.
-    Eligible series also contract exchange on the current occupied
-    orbitals and complete the virtual block from a full reference.
-    For supported layouts, the semilocal calculation applies the change
-    in the signed grid coefficients to the current occupied orbitals.
-    It recomputes the density, energy and force at every full integration.
-    Later fields use the reference stored for this geometry only.
-    On a single tile, eligible fixed grids use the same spatial grouping
-    as an independent evaluation. This keeps every point and signed weight.
-    Two full builds are required after prediction before convergence.
-    Every environment gets a fresh QM/MM
-    wrapper, nuclear energy and SCF solution. The cache is local to this
-    call. Other cases use independent evaluations with the same options.
+    When `return_observables=True` (or `compute_frozen_work=True`), also computes
+    the frozen-density cross-evaluations W[D_0, v_k - v_0] and W[D_k, v_k - v_0]
+    against the first converged reference environment, verifying the variational
+    polarization bracket W[D_k, dv] <= E_k - E_0 <= W[D_0, dv] whenever both
+    environments share the same internal operator (vacuum vs. periodic).
     """
     from gpu4pyscf.dft._omol25_scf import FixedGeometry
 
@@ -2058,9 +2179,15 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
     workspace = None
     if (len(envs) > 1 and getattr(cp, '__gpu4pyscf_cupy_facade__', False)
             and mol.spin == 0 and not kwargs.get('unrestricted_singlet', False)
-            and str(kwargs.get('xc', 'wb97m-v')).lower() == 'wb97m-v'):
+            and str(kwargs.get('xc', 'wb97m-v')).lower() == 'wb97m-v'
+            and kwargs.get('cderi_dtype', 'auto') == 'auto'
+            and kwargs.get('coarse_grid_level', 0) is not None):
         workspace = FixedGeometry()
+    compute_frozen_work = kwargs.pop(
+        'compute_frozen_work', bool(kwargs.get('return_observables', False))
+    )
     results = []
+    ext_ops = []
     default_radii = kwargs.pop('mm_radii', None)
     for i, env in enumerate(envs):
         call_kw = kwargs
@@ -2082,7 +2209,34 @@ def evaluate_omol25_counterfactuals(mol, mm_envs, mm_unit='Ang', **kwargs):
             raise ValueError('Provide both MM coordinates and charges, or None for vacuum')
         if workspace is not None:
             workspace.retain = i + 1 < len(envs)
-        result = evaluate_omol25(mol, coords, charges, mm_unit=mm_unit,
-                                 mm_radii=radii, _workspace=workspace, **call_kw)
+        result = evaluate_omol25(
+            mol, coords, charges, mm_unit=mm_unit, mm_radii=radii,
+            _workspace=workspace, _capture_ext_op=compute_frozen_work, **call_kw
+        )
+        ext_ops.append(result.pop('_ext_op', None))
         results.append(result)
+
+    if compute_frozen_work and len(results) > 0:
+        ref_idx = next((idx for idx, op in enumerate(ext_ops) if op is not None), None)
+        if ref_idx is not None:
+            op0 = ext_ops[ref_idx]
+            for k, (res_k, op_k) in enumerate(zip(results, ext_ops)):
+                if op_k is None:
+                    continue
+                obs = res_k.setdefault('observables', {})
+                w_fwd = _frozen_work_between(op0, op_k, op0)
+                w_rev = _frozen_work_between(op_k, op_k, op0)
+                de = float(op_k['energy'] - op0['energy'])
+                same_op = bool(op_k['is_pbc'] == op0['is_pbc'])
+                obs['frozen_work_ref_idx'] = int(ref_idx)
+                obs['frozen_work_same_internal_op'] = same_op
+                obs['frozen_work_fwd_Ha'] = w_fwd
+                obs['frozen_work_rev_Ha'] = w_rev
+                obs['delta_e_vs_ref_Ha'] = de
+                obs['polarization_relax_Ha'] = float(de - w_fwd)
+                if same_op:
+                    tol = 1e-5
+                    obs['variational_bracket_ok'] = bool((w_rev - tol) <= de <= (w_fwd + tol))
+                else:
+                    obs['variational_bracket_ok'] = None
     return results

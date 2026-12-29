@@ -83,8 +83,10 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         if rcut_hcore is None:
             rcut_hcore = min_height * 0.5
             logger.warn(self, "Setting rcut_hcore to be half minimum cell height")
-        # rcut_ewald has to be < min cell height cuz my get_lattice_Ls only considers nearest cell
-        assert rcut_ewald < min_height, "Only rcut_ewald < min cell height implemented"
+        if rcut_ewald <= 0.0:
+            raise ValueError(f"rcut_ewald must be strictly positive, got {rcut_ewald}")
+        if rcut_hcore <= 0.0:
+            raise ValueError(f"rcut_hcore must be strictly positive, got {rcut_hcore}")
         self.rcut_ewald = rcut_ewald
         self.rcut_hcore = rcut_hcore
 
@@ -124,11 +126,27 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
 
         self._built = True
 
-    def get_lattice_Ls(self):
-        Ts = lib.cartesian_prod((numpy.arange(-1, 2),
-                                 numpy.arange(-1, 2),
-                                 numpy.arange(-1, 2)))
-        Lall = numpy.dot(Ts, self.lattice_vectors())
+    def get_lattice_Ls(self, rcut=None):
+        a = numpy.asarray(self.lattice_vectors(), dtype=numpy.float64)
+        vol = abs(float(numpy.linalg.det(a)))
+        heights = numpy.array([
+            vol / numpy.linalg.norm(numpy.cross(a[1], a[2])),
+            vol / numpy.linalg.norm(numpy.cross(a[2], a[0])),
+            vol / numpy.linalg.norm(numpy.cross(a[0], a[1])),
+        ], dtype=numpy.float64)
+        if rcut is None:
+            ew_cut = float(self.get_ewald_params()[1])
+            rcut_hc = float(getattr(self, 'rcut_hcore', 0.0))
+            rcut = max(ew_cut, rcut_hc)
+        # Sources are reimaged into [-0.5, 0.5) fractional around qm_center, so
+        # |f_k| <= 0.5; |n_k| <= ceil(rcut / h_k + 0.5) covers every image within rcut.
+        nmax = numpy.maximum(numpy.ceil(float(rcut) / heights + 0.5).astype(int), 1)
+        Ts = lib.cartesian_prod((
+            numpy.arange(-int(nmax[0]), int(nmax[0]) + 1),
+            numpy.arange(-int(nmax[1]), int(nmax[1]) + 1),
+            numpy.arange(-int(nmax[2]), int(nmax[2]) + 1),
+        ))
+        Lall = numpy.dot(Ts, a)
         return Lall
 
     def get_ewald_params(self, precision=None, rcut=None):
@@ -164,8 +182,27 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
 
         logger.debug(self, f"Ewald exponent {ew_eta}")
 
-        # TODO Lall should respect ew_rcut
-        Lall = cp.asarray(self.get_lattice_Ls())
+        a_host = numpy.asarray(self.lattice_vectors(), dtype=numpy.float64)
+        vol = abs(float(numpy.linalg.det(a_host)))
+        ew_bg = float(numpy.pi / (ew_eta**2 * vol))
+        qm_center = cp.mean(coords1, axis=0)
+        rmax_qm_val = float(cp.max(cp.linalg.norm(coords1 - qm_center[None, :], axis=-1)))
+
+        # Reimage external MM sources into [-0.5, 0.5) fractional cell around qm_center
+        # so unwrapped input coordinates yield exact periodic-invariant potentials.
+        if charges2 is not None:
+            a_dev = cp.asarray(a_host, dtype=cp.float64)
+            inv_a = cp.linalg.inv(a_dev)
+            delta2 = coords2 - qm_center[None, :]
+            frac2 = delta2 @ inv_a
+            coords2 = qm_center[None, :] + (frac2 - cp.rint(frac2)) @ a_dev
+
+        r_bound = max(float(ew_cut), float(self.rcut_hcore)) + rmax_qm_val
+        if charges2 is not None and self.charge_model == 'gaussian':
+            min_expnt_h = float(cp.min(cp.asarray(zetas2)))
+            max_ewrcut_h = float(pbc.gto.cell._estimate_rcut(min_expnt_h, 0, 1., self.precision))
+            r_bound = max(r_bound, max_ewrcut_h + rmax_qm_val)
+        Lall = cp.asarray(self.get_lattice_Ls(rcut=r_bound))
 
         all_coords2 = (coords2[None,:,:] - Lall[:,None,:]).reshape(-1,3)
         all_coords2 = cp.asarray(all_coords2)
@@ -173,7 +210,7 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
             all_charges2 = cp.hstack([charges2] * len(Lall))
         else:
             all_charges2 = None
-        dist2 = all_coords2 - cp.mean(coords1, axis=0)[None]
+        dist2 = all_coords2 - qm_center[None]
         dist2 = contract('jx,jx->j', dist2, dist2)
 
         if all_charges2 is not None:
@@ -367,9 +404,14 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         temp = tempGcR2 = tempGsR2 = temp1 = temp2 = None
 
         if charges2 is not None:
-            return ewovrl0 + ewg0, ewovrl1 + ewg1, ewovrl2 + ewg2
+            # Zero-mean point-Ewald background convention: subtract b * M where
+            # b = pi / (eta^2 * V), eliminating splitting-parameter (eta) dependence
+            # on charged QM-MM cross energies and aligning with classical MM -b M^2 / 2.
+            return (ewovrl0 + ewg0) - ew_bg * cp.sum(charges2), ewovrl1 + ewg1, ewovrl2 + ewg2
         else:
-            return ewovrl00 + ewself00 + ewg00, \
+            # Subtract b = pi / (eta^2 * V) from the QM-QM monopole Ewald matrix so
+            # QM-image energy includes -b Q^2 / 2 and is strictly eta-independent.
+            return (ewovrl00 + ewself00 + ewg00) - ew_bg, \
                    ewovrl01 + ewself01 + ewg01, \
                    ewovrl11 + ewself11 + ewg11, \
                    ewovrl02 + ewself02 + ewg02
@@ -417,6 +459,10 @@ def create_mm_mol(atoms_or_coords, a, charges=None, radii=None,
         zeta = None
     else:
         radii = numpy.asarray(radii, dtype=float).ravel()
+        if not numpy.all(numpy.isfinite(radii)) or numpy.any(radii <= 0.0):
+            raise ValueError(
+                "Gaussian MM radii must be finite and strictly positive; pass radii=None for point charges."
+            )
         if not is_au(unit):
             radii = radii / param.BOHR
         zeta = 1 / radii**2

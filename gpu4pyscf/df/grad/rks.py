@@ -101,9 +101,13 @@ def energy_ee(ks_grad, mol=None, dm=None, verbose=None):
                 dm, j_factor=0, k_factor=1, hermi=1, omega=omega, lr_factor=alpha,
                 sr_factor=hyb, verbose=log)
         enlc1_per_atom, enlc1_grid = rks_grad._get_denlc(ks_grad, mol, dm)
-        exc1 += enlc1_per_atom * 2
+        nlc_explicit = enlc1_per_atom * 2
         if ks_grad.grid_response:
-            exc1 += enlc1_grid
+            nlc_explicit = nlc_explicit + enlc1_grid
+        ks_grad._last_nlc_grad_explicit = (
+            nlc_explicit.get() if hasattr(nlc_explicit, 'get') else np.asarray(nlc_explicit, dtype=np.float64)
+        )
+        exc1 += nlc_explicit
         if early:
             # Preserve the original order of the four force contributions.
             exc1 += ej
