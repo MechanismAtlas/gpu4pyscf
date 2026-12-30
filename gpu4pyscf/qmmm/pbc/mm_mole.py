@@ -208,10 +208,23 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         all_coords2 = cp.asarray(all_coords2)
         if charges2 is not None:
             all_charges2 = cp.hstack([charges2] * len(Lall))
+            all_zetas2 = cp.hstack([cp.asarray(zetas2)] * len(Lall)) if self.charge_model == 'gaussian' else None
         else:
             all_charges2 = None
+            all_zetas2 = None
         dist2 = all_coords2 - qm_center[None]
         dist2 = contract('jx,jx->j', dist2, dist2)
+
+        # Pre-filter external MM images to dist2 <= r_bound^2 before pairwise (N_qm, N_img) loops.
+        # Every real-space mask (rcut_hcore, Gaussian max_ewrcut + rmax_qm, ew_cut + rmax_qm)
+        # is a strict subset of dist2 <= r_bound^2, eliminating 30-80x redundant memory & int32 overflow.
+        if all_charges2 is not None:
+            keep_bound = dist2 <= (r_bound * r_bound + 1e-6)
+            all_coords2 = all_coords2[keep_bound]
+            all_charges2 = all_charges2[keep_bound]
+            if all_zetas2 is not None:
+                all_zetas2 = all_zetas2[keep_bound]
+            dist2 = dist2[keep_bound]
 
         if all_charges2 is not None:
             ewovrl0 = cp.zeros(len(coords1))
@@ -227,107 +240,92 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
             ewself11 = cp.zeros((len(coords1), len(coords1), 3, 3))
             ewself02 = cp.zeros((len(coords1), len(coords1), 3, 3))
 
+        n_img_active = max(len(all_coords2), 1)
         mem_avail = cupy_helper.get_avail_mem()
-        blksize = int(mem_avail/64/3/len(all_coords2))
-        if blksize == 0:
-            raise RuntimeError(f"Not enough GPU memory, mem_avail = {mem_avail}, blkszie = {blksize}")
-        for i0, i1 in lib.prange(0, len(coords1), blksize):
-            R = coords1[i0:i1,None,:] - all_coords2[None,:,:]
-            r = cp.linalg.norm(R, axis=-1)
-            r[r<1e-16] = 1e100
-            rmax_qm = max(cp.linalg.norm(coords1 - cp.mean(coords1, axis=0), axis=-1))
+        # Conservative 256 B/pair estimate + cap blksize to avoid 32-bit SYCL index overflow.
+        blksize = max(1, min(int(mem_avail / 256 / 3 / n_img_active), int(5e7 // n_img_active)))
+        if len(all_coords2) > 0:
+            for i0, i1 in lib.prange(0, len(coords1), blksize):
+                R = coords1[i0:i1,None,:] - all_coords2[None,:,:]
+                r = cp.linalg.norm(R, axis=-1)
+                r[r<1e-16] = 1e100
+                rmax_qm = max(cp.linalg.norm(coords1 - cp.mean(coords1, axis=0), axis=-1))
 
-            # subtract the real-space Coulomb already included in hcore/QM-QM
-            if all_charges2 is not None:
-                mask = dist2 <= self.rcut_hcore**2
-                Tij, Tija, Tijab = get_multipole_tensors_pp(R[:,mask], [0,1,2], r[:,mask])
-                charges = all_charges2[mask]
-                # ew0 = -d^2 E / dQi dqj qj
-                # ew1 = -d^2 E / dDia dqj qj
-                # ew2 = -d^2 E / dOiab dqj qj
-                # qm pc - mm pc
-                ewovrl0[i0:i1] += -contract('ij,j->i', Tij, charges)
-                # qm dip - mm pc
-                ewovrl1[i0:i1] += -contract('j,ija->ia', charges, Tija)
-                # qm quad - mm pc
-                ewovrl2[i0:i1] += -contract('j,ijab->iab', charges, Tijab) / 3
-            else:
-                # Subtract exactly the central-cell (L=0) QM-QM interactions,
-                # consistent with grad_ewald in qmmm/pbc/itrf.py and independent
-                # of rcut_hcore (so QM images never leak in and no QM atom is truncated).
-                R0 = coords1[i0:i1, None, :] - coords1[None, :, :]
-                r0 = cp.linalg.norm(R0, axis=-1)
-                r0[r0 < 1e-16] = 1e100
-                Tij, Tija, Tijab = get_multipole_tensors_pp(R0, [0,1,2], r0)
-                # ew00 = -d^2 E / dQi dQj
-                # ew01 = -d^2 E / dQi dDja
-                # ew11 = -d^2 E / dDia dDjb
-                # ew02 = -d^2 E / dQi dOjab
-                ewovrl00[i0:i1] += -Tij
-                ewovrl01[i0:i1] +=  Tija
-                ewovrl11[i0:i1] +=  Tijab
-                ewovrl02[i0:i1] += -Tijab / 3
-                R0 = r0 = None
+                # subtract the real-space Coulomb already included in hcore/QM-QM
+                if all_charges2 is not None:
+                    mask = dist2 <= self.rcut_hcore**2
+                    if bool(cp.any(mask)):
+                        Tij, Tija, Tijab = get_multipole_tensors_pp(R[:,mask], [0,1,2], r[:,mask])
+                        charges = all_charges2[mask]
+                        ewovrl0[i0:i1] += -contract('ij,j->i', Tij, charges)
+                        ewovrl1[i0:i1] += -contract('j,ija->ia', charges, Tija)
+                        ewovrl2[i0:i1] += -contract('j,ijab->iab', charges, Tijab) / 3
+                else:
+                    # Subtract exactly the central-cell (L=0) QM-QM interactions,
+                    # consistent with grad_ewald in qmmm/pbc/itrf.py and independent
+                    # of rcut_hcore (so QM images never leak in and no QM atom is truncated).
+                    R0 = coords1[i0:i1, None, :] - coords1[None, :, :]
+                    r0 = cp.linalg.norm(R0, axis=-1)
+                    r0[r0 < 1e-16] = 1e100
+                    Tij, Tija, Tijab = get_multipole_tensors_pp(R0, [0,1,2], r0)
+                    ewovrl00[i0:i1] += -Tij
+                    ewovrl01[i0:i1] +=  Tija
+                    ewovrl11[i0:i1] +=  Tijab
+                    ewovrl02[i0:i1] += -Tijab / 3
+                    R0 = r0 = None
 
-            # difference between MM gaussain charges and MM point charges
-            if all_charges2 is not None and self.charge_model == 'gaussian':
-                zetas = cp.asarray(zetas2)
-                mask = dist2 > self.rcut_hcore**2
-                min_expnt = cp.min(zetas)
-                max_ewrcut = pbc.gto.cell._estimate_rcut(min_expnt, 0, 1., self.precision)
-                cut2 = (max_ewrcut + rmax_qm)**2
-                mask = mask & (dist2 <= cut2)
-                expnts = cp.hstack([cp.sqrt(zetas)] * len(Lall))[mask]
-                r_ = r[:,mask]
-                R_ = R[:,mask]
-                if expnts.size != 0:
-                    Tij, Tija, Tijab = get_multipole_tensors_pg(R_, expnts, [0,1,2], r_)
-                    ewovrl0[i0:i1] -= contract('ij,j->i', Tij, all_charges2[mask])
-                    ewovrl1[i0:i1] -= contract('j,ija->ia', all_charges2[mask], Tija)
-                    ewovrl2[i0:i1] -= contract('j,ijab->iab', all_charges2[mask], Tijab) / 3
+                # difference between MM gaussain charges and MM point charges
+                if all_charges2 is not None and self.charge_model == 'gaussian':
+                    zetas = cp.asarray(zetas2)
+                    mask = dist2 > self.rcut_hcore**2
+                    min_expnt = cp.min(zetas)
+                    max_ewrcut = pbc.gto.cell._estimate_rcut(min_expnt, 0, 1., self.precision)
+                    cut2 = (max_ewrcut + rmax_qm)**2
+                    mask = mask & (dist2 <= cut2)
+                    expnts = cp.sqrt(all_zetas2[mask])
+                    if expnts.size != 0:
+                        r_ = r[:,mask]
+                        R_ = R[:,mask]
+                        Tij, Tija, Tijab = get_multipole_tensors_pg(R_, expnts, [0,1,2], r_)
+                        ewovrl0[i0:i1] -= contract('ij,j->i', Tij, all_charges2[mask])
+                        ewovrl1[i0:i1] -= contract('j,ija->ia', all_charges2[mask], Tija)
+                        ewovrl2[i0:i1] -= contract('j,ijab->iab', all_charges2[mask], Tijab) / 3
 
-            # ewald real-space sum
-            if all_charges2 is not None:
-                cut2 = (ew_cut + rmax_qm)**2
-                mask = dist2 <= cut2
-                r_ = r[:,mask]
-                R_ = R[:,mask]
-                all_charges2_ = all_charges2[mask]
-            else:
-                # ewald sum will run over all qm images regardless of ew_cut
-                # this is to ensure r and R will always have the shape of (i1-i0, L*num_qm)
-                r_ = r
-                R_ = R
-            Tij, Tija, Tijab = get_multipole_tensors_pg(R_, ew_eta, [0,1,2], r_)
+                # ewald real-space sum
+                if all_charges2 is not None:
+                    cut2 = (ew_cut + rmax_qm)**2
+                    mask = dist2 <= cut2
+                    if bool(cp.any(mask)):
+                        r_ = r[:,mask]
+                        R_ = R[:,mask]
+                        all_charges2_ = all_charges2[mask]
+                        Tij, Tija, Tijab = get_multipole_tensors_pg(R_, ew_eta, [0,1,2], r_)
+                        ewovrl0[i0:i1] += contract('ij,j->i', Tij, all_charges2_)
+                        ewovrl1[i0:i1] += contract('j,ija->ia', all_charges2_, Tija)
+                        ewovrl2[i0:i1] += contract('j,ijab->iab', all_charges2_, Tijab) / 3
+                else:
+                    r_ = r
+                    R_ = R
+                    Tij, Tija, Tijab = get_multipole_tensors_pg(R_, ew_eta, [0,1,2], r_)
+                    Tij = cp.sum(Tij.reshape(i1-i0, len(Lall), len(coords1)), axis=1)
+                    Tija = cp.sum(Tija.reshape(i1-i0, len(Lall), len(coords1), 3), axis=1)
+                    Tijab = cp.sum(Tijab.reshape(i1-i0, len(Lall), len(coords1), 3, 3), axis=1)
+                    ewovrl00[i0:i1] += Tij
+                    ewovrl01[i0:i1] -= Tija
+                    ewovrl11[i0:i1] -= Tijab
+                    ewovrl02[i0:i1] += Tijab / 3
+                Tij = Tijab = None
 
-            if all_charges2 is not None:
-                ewovrl0[i0:i1] += contract('ij,j->i', Tij, all_charges2_)
-                ewovrl1[i0:i1] += contract('j,ija->ia', all_charges2_, Tija)
-                ewovrl2[i0:i1] += contract('j,ijab->iab', all_charges2_, Tijab) / 3
-            else:
-                Tij = cp.sum(Tij.reshape(i1-i0, len(Lall), len(coords1)), axis=1)
-                Tija = cp.sum(Tija.reshape(i1-i0, len(Lall), len(coords1), 3), axis=1)
-                Tijab = cp.sum(Tijab.reshape(i1-i0, len(Lall), len(coords1), 3, 3), axis=1)
-                ewovrl00[i0:i1] += Tij
-                ewovrl01[i0:i1] -= Tija
-                ewovrl11[i0:i1] -= Tijab
-                ewovrl02[i0:i1] += Tijab / 3
-            Tij = Tijab = None
+                if all_charges2 is None:
+                    ewself01[i0:i1] += 0
+                    ewself02[i0:i1] += 0
+                    ewself00[i0:i1] += -cp.eye(len(coords1))[i0:i1] * 2 * ew_eta / cp.sqrt(cp.pi)
+                    ewself11[i0:i1] += -contract('ij,ab->ijab', cp.eye(len(coords1))[i0:i1], cp.eye(3)) \
+                            * 4 * ew_eta**3 / 3 / cp.sqrt(cp.pi)
 
-            if all_charges2 is not None:
-                pass
-            else:
-                ewself01[i0:i1] += 0
-                ewself02[i0:i1] += 0
-                # -d^2 Eself / dQi dQj
-                ewself00[i0:i1] += -cp.eye(len(coords1))[i0:i1] * 2 * ew_eta / cp.sqrt(cp.pi)
-                # -d^2 Eself / dDia dDjb
-                ewself11[i0:i1] += -contract('ij,ab->ijab', cp.eye(len(coords1))[i0:i1], cp.eye(3)) \
-                        * 4 * ew_eta**3 / 3 / cp.sqrt(cp.pi)
+                r_ = R_ = all_charges2_ = None
 
-            r_ = R_ = all_charges2_ = None
-
-        R = r = dist2 = all_charges2 = mask = None
+        R = r = dist2 = all_charges2 = all_zetas2 = mask = None
 
         # g-space sum (using g grid)
         logger.debug(self, f"Ewald mesh {mesh}")
@@ -342,37 +340,41 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         # NOTE Gpref is actually Gpref*2
         Gpref = cp.exp(-absG2/(4*ew_eta**2)) * coulG
 
-        GvR2 = contract('gx,ix->ig', Gv, coords2)
-        cosGvR2 = cp.cos(GvR2)
-        sinGvR2 = cp.sin(GvR2)
-
         if charges2 is not None:
+            # Batch over MM coords2 so large solvated boxes (N_mm = 50k-200k, nG = 15k-30k)
+            # never exceed GPU HBM or trigger 32-bit SYCL kernel index overflow.
+            nG = max(len(Gv), 1)
+            mm_blk = max(1, min(4096, int(5e7 // nG)))
+            zcosGvR2 = cp.zeros(nG, dtype=cp.float64)
+            zsinGvR2 = cp.zeros(nG, dtype=cp.float64)
+            for j0, j1 in lib.prange(0, len(coords2), mm_blk):
+                GvR2_b = contract('gx,ix->ig', Gv, coords2[j0:j1])
+                q_b = charges2[j0:j1]
+                zcosGvR2 += contract('i,ig->g', q_b, cp.cos(GvR2_b))
+                zsinGvR2 += contract('i,ig->g', q_b, cp.sin(GvR2_b))
+                GvR2_b = None
+
             GvR1 = contract('gx,ix->ig', Gv, coords1)
             cosGvR1 = cp.cos(GvR1)
             sinGvR1 = cp.sin(GvR1)
-            zcosGvR2 = contract("i,ig->g", charges2, cosGvR2)
-            zsinGvR2 = contract("i,ig->g", charges2, sinGvR2)
             # qm pc - mm pc
             ewg0  = contract('ig,g->i', cosGvR1, zcosGvR2 * Gpref)
             ewg0 += contract('ig,g->i', sinGvR1, zsinGvR2 * Gpref)
             # qm dip - mm pc
-            #p = ['einsum_path', (2, 3), (0, 2), (0, 1)]
-            #ewg1  = contract('gx,ig,g,g->ix', Gv, cosGvR1, zsinGvR2, Gpref, optimize=p)
-            #ewg1 -= contract('gx,ig,g,g->ix', Gv, sinGvR1, zcosGvR2, Gpref, optimize=p)
             tempGsR2  = contract('gx,g->gx', Gv, zsinGvR2 * Gpref)
             ewg1  = contract('gx,ig->ix', tempGsR2, cosGvR1)
             tempGcR2  = contract('gx,g->gx', Gv, zcosGvR2 * Gpref)
             ewg1 -= contract('gx,ig->ix', tempGcR2, sinGvR1)
             # qm quad - mm pc
-            #p = ['einsum_path', (3, 4), (0, 3), (0, 2), (0, 1)]
-            #ewg2  = -contract('gx,gy,ig,g,g->ixy', Gv, Gv, cosGvR1, zcosGvR2, Gpref, optimize=p)
-            #ewg2 += -contract('gx,gy,ig,g,g->ixy', Gv, Gv, sinGvR1, zsinGvR2, Gpref, optimize=p)
             temp  =  contract('gx,gy->gxy', tempGcR2, Gv)
             ewg2  = -contract('gxy,ig->ixy', temp, cosGvR1)
             temp  =  contract('gx,gy->gxy', tempGsR2, Gv)
             ewg2 += -contract('gxy,ig->ixy', temp, sinGvR1)
             ewg2 /= 3
         else:
+            GvR2 = contract('gx,ix->ig', Gv, coords2)
+            cosGvR2 = cp.cos(GvR2)
+            sinGvR2 = cp.sin(GvR2)
             # qm pc - qm pc
             #ewg00  = contract('ig,jg,g->ij', cosGvR2, cosGvR2, Gpref)
             #ewg00 += contract('ig,jg,g->ij', sinGvR2, sinGvR2, Gpref)

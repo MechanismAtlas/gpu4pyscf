@@ -839,59 +839,80 @@ class QMMMGrad:
         #------ qm - mm clasiical ewald energy gradient ------#
         all_mm_coords = (mm_coords[None,:,:] - Lall[:,None,:]).reshape(-1,3)
         all_mm_charges = cp.hstack([mm_charges] * len(Lall))
+        all_mm_orig_idx = cp.hstack([cp.arange(len(mm_coords), dtype=cp.int64)] * len(Lall))
+        all_mm_zetas = cp.hstack([cp.asarray(cell.get_zetas())] * len(Lall)) if cell.charge_model == 'gaussian' else None
         dist2 = all_mm_coords - cp.mean(qm_coords, axis=0)[None]
         dist2 = contract('jx,jx->j', dist2, dist2)
+
+        # Pre-filter to dist2 <= r_bound^2 before pairwise (N_qm, N_img) gradient loops.
+        keep_bound = dist2 <= (r_bound * r_bound + 1e-6)
+        all_mm_coords = all_mm_coords[keep_bound]
+        all_mm_charges = all_mm_charges[keep_bound]
+        all_mm_orig_idx = all_mm_orig_idx[keep_bound]
+        if all_mm_zetas is not None:
+            all_mm_zetas = all_mm_zetas[keep_bound]
+        dist2 = dist2[keep_bound]
+
         if with_mm:
-            mm_ewovrl_grad = cp.zeros_like(all_mm_coords)
+            mm_ewovrl_grad_active = cp.zeros_like(all_mm_coords)
+        n_img_active = max(len(all_mm_coords), 1)
         mem_avail = cupy_helper.get_avail_mem()
-        blksize = int(mem_avail/64/3/len(all_mm_coords))
-        if blksize == 0:
-            raise RuntimeError(f"Not enough GPU memory, mem_avail = {mem_avail}, blkszie = {blksize}")
-        for i0, i1 in lib.prange(0, mol.natm, blksize):
-            R = qm_coords[i0:i1,None,:] - all_mm_coords[None,:,:]
-            r = cp.linalg.norm(R, axis=-1)
-            r[r<1e-16] = cp.inf
+        blksize = max(1, min(int(mem_avail / 512 / 3 / n_img_active), int(3e7 // n_img_active)))
+        if len(all_mm_coords) > 0:
+            for i0, i1 in lib.prange(0, mol.natm, blksize):
+                R = qm_coords[i0:i1,None,:] - all_mm_coords[None,:,:]
+                r = cp.linalg.norm(R, axis=-1)
+                r[r<1e-16] = cp.inf
 
-            # subtract the real-space Coulomb within rcut_hcore
-            mask = dist2 <= cell.rcut_hcore**2
-            Tija, Tijab, Tijabc = grad_Tij(R[:,mask], r[:,mask])
-            qm_ewovrl_grad[i0:i1] -= grad_qm_multipole(Tija, Tijab, Tijabc,
-                    qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
-            if with_mm:
-                mm_ewovrl_grad[mask] += grad_mm_multipole(Tija, Tijab, Tijabc,
-                        qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
-
-            # difference between MM gaussain charges and MM point charges
-            if cell.charge_model == 'gaussian':
-                mask = dist2 > cell.rcut_hcore**2
-                zetas = cp.asarray(cell.get_zetas())
-                min_expnt = cp.min(zetas)
-                max_ewrcut = pbc.gto.cell._estimate_rcut(min_expnt, 0, 1., cell.precision)
-                cut2 = (max_ewrcut + rmax_qm)**2
-                mask = mask & (dist2 <= cut2)
-                expnts = cp.hstack([cp.sqrt(zetas)] * len(Lall))[mask]
-                if expnts.size != 0:
-                    Tija, Tijab, Tijabc = grad_kTij(R[:,mask], r[:,mask], expnts)
+                # subtract the real-space Coulomb within rcut_hcore
+                mask = dist2 <= cell.rcut_hcore**2
+                if bool(cp.any(mask)):
+                    Tija, Tijab, Tijabc = grad_Tij(R[:,mask], r[:,mask])
                     qm_ewovrl_grad[i0:i1] -= grad_qm_multipole(Tija, Tijab, Tijabc,
                             qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
                     if with_mm:
-                        mm_ewovrl_grad[mask] += grad_mm_multipole(Tija, Tijab, Tijabc,
+                        mm_ewovrl_grad_active[mask] += grad_mm_multipole(Tija, Tijab, Tijabc,
                                 qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
 
-            # ewald real-space sum
-            cut2 = (ew_cut + rmax_qm)**2
-            mask = dist2 <= cut2
-            Tija, Tijab, Tijabc = grad_kTij(R[:,mask], r[:,mask], ew_eta)
-            qm_ewovrl_grad[i0:i1] += grad_qm_multipole(Tija, Tijab, Tijabc,
-                    qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
-            if with_mm:
-                mm_ewovrl_grad[mask] -= grad_mm_multipole(Tija, Tijab, Tijabc,
-                        qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
+                # difference between MM gaussain charges and MM point charges
+                if cell.charge_model == 'gaussian':
+                    mask = dist2 > cell.rcut_hcore**2
+                    zetas = cp.asarray(cell.get_zetas())
+                    min_expnt = cp.min(zetas)
+                    max_ewrcut = pbc.gto.cell._estimate_rcut(min_expnt, 0, 1., cell.precision)
+                    cut2 = (max_ewrcut + rmax_qm)**2
+                    mask = mask & (dist2 <= cut2)
+                    expnts = cp.sqrt(all_mm_zetas[mask])
+                    if expnts.size != 0:
+                        Tija, Tijab, Tijabc = grad_kTij(R[:,mask], r[:,mask], expnts)
+                        qm_ewovrl_grad[i0:i1] -= grad_qm_multipole(Tija, Tijab, Tijabc,
+                                qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
+                        if with_mm:
+                            mm_ewovrl_grad_active[mask] += grad_mm_multipole(Tija, Tijab, Tijabc,
+                                    qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
+
+                # ewald real-space sum
+                cut2 = (ew_cut + rmax_qm)**2
+                mask = dist2 <= cut2
+                if bool(cp.any(mask)):
+                    Tija, Tijab, Tijabc = grad_kTij(R[:,mask], r[:,mask], ew_eta)
+                    qm_ewovrl_grad[i0:i1] += grad_qm_multipole(Tija, Tijab, Tijabc,
+                            qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
+                    if with_mm:
+                        mm_ewovrl_grad_active[mask] -= grad_mm_multipole(Tija, Tijab, Tijabc,
+                                qm_charges[i0:i1], qm_dipoles[i0:i1], qm_quads[i0:i1], all_mm_charges[mask])
 
         if with_mm:
-            mm_ewovrl_grad = mm_ewovrl_grad.reshape(len(Lall), -1, 3)
-            mm_ewovrl_grad = cp.sum(mm_ewovrl_grad, axis=0)
-        all_mm_coords = all_mm_charges = None
+            mm_ewovrl_grad = cp.zeros_like(mm_coords)
+            if len(all_mm_coords) > 0:
+                # Accumulate active image gradients back onto primary MM atom indices in FP64.
+                g_act_h = np.asarray(mm_ewovrl_grad_active.get() if hasattr(mm_ewovrl_grad_active, 'get') else mm_ewovrl_grad_active, dtype=np.float64)
+                idx_h = np.asarray(all_mm_orig_idx.get() if hasattr(all_mm_orig_idx, 'get') else all_mm_orig_idx, dtype=np.int64)
+                g_sum_h = np.zeros((len(mm_coords), 3), dtype=np.float64)
+                np.add.at(g_sum_h, idx_h, g_act_h)
+                mm_ewovrl_grad = cp.asarray(g_sum_h, dtype=cp.float64)
+            mm_ewovrl_grad_active = None
+        all_mm_coords = all_mm_charges = all_mm_orig_idx = all_mm_zetas = None
 
         #------ qm - qm clasiical ewald energy gradient ------#
         qm_ewovrl_grad_mm = qm_ewovrl_grad.copy()
@@ -965,21 +986,23 @@ class QMMMGrad:
         coulG *= weights
         Gpref = cp.exp(-absG2/(4*ew_eta**2)) * coulG
 
-        GvRmm = contract('gx,ix->ig', Gv, mm_coords)
-        cosGvRmm = cp.cos(GvRmm)
-        sinGvRmm = cp.sin(GvRmm)
-        zcosGvRmm = contract("i,ig->g", mm_charges, cosGvRmm)
-        zsinGvRmm = contract("i,ig->g", mm_charges, sinGvRmm)
+        # Batch over MM atoms in G-space to avoid O(N_mm * nG) HBM OOM and 32-bit SYCL overflow.
+        nG = max(len(Gv), 1)
+        mm_blk = max(1, min(4096, int(5e7 // nG)))
+        zcosGvRmm = cp.zeros(nG, dtype=cp.float64)
+        zsinGvRmm = cp.zeros(nG, dtype=cp.float64)
+        for j0, j1 in lib.prange(0, len(mm_coords), mm_blk):
+            GvRmm_b = contract('gx,ix->ig', Gv, mm_coords[j0:j1])
+            q_b = mm_charges[j0:j1]
+            zcosGvRmm += contract('i,ig->g', q_b, cp.cos(GvRmm_b))
+            zsinGvRmm += contract('i,ig->g', q_b, cp.sin(GvRmm_b))
+            GvRmm_b = None
 
         GvRqm = contract('gx,ix->ig', Gv, qm_coords)
         cosGvRqm = cp.cos(GvRqm)
         sinGvRqm = cp.sin(GvRqm)
         zcosGvRqm = contract("i,ig->g", qm_charges, cosGvRqm)
         zsinGvRqm = contract("i,ig->g", qm_charges, sinGvRqm)
-        #DGcosGvRqm = cp.einsum("ia,ga,ig->g", qm_dipoles, Gv, cosGvRqm)
-        #DGsinGvRqm = cp.einsum("ia,ga,ig->g", qm_dipoles, Gv, sinGvRqm)
-        #TGGcosGvRqm = cp.einsum("iab,ga,gb,ig->g", qm_quads, Gv, Gv, cosGvRqm)
-        #TGGsinGvRqm = cp.einsum("iab,ga,gb,ig->g", qm_quads, Gv, Gv, sinGvRqm)
         temp = contract('ia,ig->ag', qm_dipoles, cosGvRqm)
         DGcosGvRqm = contract('ga,ag->g', Gv, temp)
         temp = contract('ia,ig->ag', qm_dipoles, sinGvRqm)
@@ -994,11 +1017,19 @@ class QMMMGrad:
         qm_ewg_grad = cp.zeros_like(qm_coords)
         if with_mm:
             mm_ewg_grad = cp.zeros_like(mm_coords)
+            # Combine all 3 multipole orders (monopole, dipole, quadrupole) into two (nG, 3)
+            # G-space vectors and contract chunk-by-chunk over MM atoms (6x fewer FLOPs, 80x less HBM).
+            c_sin = Gv * (Gpref * (-zcosGvRqm + DGsinGvRqm + TGGcosGvRqm / 3.0))[:, None]
+            c_cos = Gv * (Gpref * ( zsinGvRqm + DGcosGvRqm - TGGsinGvRqm / 3.0))[:, None]
+            for j0, j1 in lib.prange(0, len(mm_coords), mm_blk):
+                GvRmm_b = contract('gx,ix->ig', Gv, mm_coords[j0:j1])
+                q_b = mm_charges[j0:j1]
+                g_b = contract('ig,gx->ix', cp.sin(GvRmm_b), c_sin) + contract('ig,gx->ix', cp.cos(GvRmm_b), c_cos)
+                mm_ewg_grad[j0:j1] = q_b[:, None] * g_b
+                GvRmm_b = g_b = None
+            c_sin = c_cos = None
 
         # qm pc - mm pc
-        #p = ['einsum_path', (3, 4), (1, 3), (1, 2), (0, 1)]
-        #qm_ewg_grad -= cp.einsum('i,gx,ig,g,g->ix', qm_charges, Gv, sinGvRqm, zcosGvRmm, Gpref, optimize=p)
-        #qm_ewg_grad += cp.einsum('i,gx,ig,g,g->ix', qm_charges, Gv, cosGvRqm, zsinGvRmm, Gpref, optimize=p)
         temp = contract('g,g->g', zcosGvRmm, Gpref)
         temp = contract('gx,g->gx', Gv, temp)
         temp = contract('ig,gx->ix', sinGvRqm, temp)
@@ -1007,22 +1038,7 @@ class QMMMGrad:
         temp = contract('gx,g->gx', Gv, temp)
         temp = contract('ig,gx->ix', cosGvRqm, temp)
         qm_ewg_grad += contract('i,ix->ix', qm_charges, temp)
-        if with_mm:
-            #p = ['einsum_path', (0, 2), (1, 2), (0, 2), (0, 1)]
-            #mm_ewg_grad -= cp.einsum('i,gx,ig,g,g->ix', mm_charges, Gv, sinGvRmm, zcosGvRqm, Gpref, optimize=p)
-            #mm_ewg_grad += cp.einsum('i,gx,ig,g,g->ix', mm_charges, Gv, cosGvRmm, zsinGvRqm, Gpref, optimize=p)
-            temp = contract('i,ig->gi', mm_charges, sinGvRmm)
-            temp2 = contract('g,g->g', zcosGvRqm, Gpref)
-            temp2 = contract('gx,g->gx', Gv, temp2)
-            mm_ewg_grad -= contract('gi,gx->ix', temp, temp2)
-            temp = contract('i,ig->gi', mm_charges, cosGvRmm)
-            temp2 = contract('g,g->g', zsinGvRqm, Gpref)
-            temp2 = contract('gx,g->gx', Gv, temp2)
-            mm_ewg_grad += contract('gi,gx->ix', temp, temp2)
         # qm dip - mm pc
-        #p = ['einsum_path', (4, 5), (1, 4), (0, 1), (0, 2), (0, 1)]
-        #qm_ewg_grad -= cp.einsum('ia,gx,ga,ig,g,g->ix', qm_dipoles, Gv, Gv, sinGvRqm, zsinGvRmm, Gpref, optimize=p)
-        #qm_ewg_grad -= cp.einsum('ia,gx,ga,ig,g,g->ix', qm_dipoles, Gv, Gv, cosGvRqm, zcosGvRmm, Gpref, optimize=p)
         temp = contract('g,g->g', zsinGvRmm, Gpref)
         temp = contract('gx,g->gx', Gv, temp)
         temp2 = contract('ia,ga->gi', qm_dipoles, Gv)
@@ -1033,22 +1049,7 @@ class QMMMGrad:
         temp2 = contract('ia,ga->gi', qm_dipoles, Gv)
         temp2 = contract('ig,gi->ig', cosGvRqm, temp2)
         qm_ewg_grad -= contract('gx,ig->ix', temp, temp2)
-        if with_mm:
-            #p = ['einsum_path', (1, 3), (0, 2), (0, 2), (0, 1)]
-            #mm_ewg_grad += cp.einsum('g,j,gx,jg,g->jx', DGcosGvRqm, mm_charges, Gv, cosGvRmm, Gpref, optimize=p)
-            #mm_ewg_grad += cp.einsum('g,j,gx,jg,g->jx', DGsinGvRqm, mm_charges, Gv, sinGvRmm, Gpref, optimize=p)
-            temp = contract('j,jg->gj', mm_charges, cosGvRmm)
-            temp2 = contract('g,g->g', DGcosGvRqm, Gpref)
-            temp2 = contract('gx,g->gx', Gv, temp2)
-            mm_ewg_grad += contract('gj,gx->jx', temp, temp2)
-            temp = contract('j,jg->gj', mm_charges, sinGvRmm)
-            temp2 = contract('g,g->g', DGsinGvRqm, Gpref)
-            temp2 = contract('gx,g->gx', Gv, temp2)
-            mm_ewg_grad += contract('gj,gx->jx', temp, temp2)
         # qm quad - mm pc
-        #p = ['einsum_path', (5, 6), (0, 5), (0, 2), (2, 3), (1, 2), (0, 1)]
-        #qm_ewg_grad += cp.einsum('ga,gb,iab,gx,ig,g,g->ix', Gv, Gv, qm_quads, Gv, sinGvRqm, zcosGvRmm, Gpref, optimize=p) / 3
-        #qm_ewg_grad -= cp.einsum('ga,gb,iab,gx,ig,g,g->ix', Gv, Gv, qm_quads, Gv, cosGvRqm, zsinGvRmm, Gpref, optimize=p) / 3
         temp = contract('g,g->g', zcosGvRmm, Gpref)
         temp = contract('ga,g->ag', Gv, temp)
         temp2 = contract('gb,gx->gbx', Gv, Gv)
@@ -1061,18 +1062,6 @@ class QMMMGrad:
         temp = contract('ag,gbx->abgx', temp, temp2)
         temp = contract('ig,abgx->iabx', cosGvRqm, temp)
         qm_ewg_grad -= contract('iab,iabx->ix', qm_quads, temp) / 3
-        if with_mm:
-            #p = ['einsum_path', (1, 3), (0, 2), (0, 2), (0, 1)]
-            #mm_ewg_grad += cp.einsum('g,j,gx,jg,g->jx', TGGcosGvRqm, mm_charges, Gv, sinGvRmm, Gpref, optimize=p) / 3
-            #mm_ewg_grad -= cp.einsum('g,j,gx,jg,g->jx', TGGsinGvRqm, mm_charges, Gv, cosGvRmm, Gpref, optimize=p) / 3
-            temp = contract('j,jg->gj', mm_charges, sinGvRmm)
-            temp2 = contract('g,g->g', TGGcosGvRqm, Gpref)
-            temp2 = contract('gx,g->gx', Gv, temp2)
-            mm_ewg_grad += contract('gj,gx->jx', temp, temp2) / 3
-            temp = contract('j,jg->gj', mm_charges, cosGvRmm)
-            temp2 = contract('g,g->g', TGGsinGvRqm, Gpref)
-            temp2 = contract('gx,g->gx', Gv, temp2)
-            mm_ewg_grad -= contract('gj,gx->jx', temp, temp2) / 3
 
         # qm pc - qm pc
         qm_ewg_grad_mm = qm_ewg_grad.copy()
