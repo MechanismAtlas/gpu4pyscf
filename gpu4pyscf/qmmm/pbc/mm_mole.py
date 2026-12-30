@@ -220,11 +220,11 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
         # is a strict subset of dist2 <= r_bound^2, eliminating 30-80x redundant memory & int32 overflow.
         if all_charges2 is not None:
             keep_bound = dist2 <= (r_bound * r_bound + 1e-6)
-            all_coords2 = all_coords2[keep_bound]
-            all_charges2 = all_charges2[keep_bound]
+            all_coords2 = cp.ascontiguousarray(all_coords2[keep_bound])
+            all_charges2 = cp.ascontiguousarray(all_charges2[keep_bound])
             if all_zetas2 is not None:
-                all_zetas2 = all_zetas2[keep_bound]
-            dist2 = dist2[keep_bound]
+                all_zetas2 = cp.ascontiguousarray(all_zetas2[keep_bound])
+            dist2 = cp.ascontiguousarray(dist2[keep_bound])
 
         if all_charges2 is not None:
             ewovrl0 = cp.zeros(len(coords1))
@@ -348,11 +348,19 @@ class Cell(qmmm.mm_mole.Mole, pbc.gto.Cell):
             zcosGvR2 = cp.zeros(nG, dtype=cp.float64)
             zsinGvR2 = cp.zeros(nG, dtype=cp.float64)
             for j0, j1 in lib.prange(0, len(coords2), mm_blk):
-                GvR2_b = contract('gx,ix->ig', Gv, coords2[j0:j1])
-                q_b = charges2[j0:j1]
-                zcosGvR2 += contract('i,ig->g', q_b, cp.cos(GvR2_b))
-                zsinGvR2 += contract('i,ig->g', q_b, cp.sin(GvR2_b))
-                GvR2_b = None
+                coords_b = cp.ascontiguousarray(coords2[j0:j1].copy())
+                q_b = cp.ascontiguousarray(charges2[j0:j1].copy())
+                GvR2_b = contract('gx,ix->ig', Gv, coords_b)
+                cos_b = cp.cos(GvR2_b)
+                sin_b = cp.sin(GvR2_b)
+                zc_b = contract('i,ig->g', q_b, cos_b)
+                zs_b = contract('i,ig->g', q_b, sin_b)
+                zcosGvR2 += zc_b
+                zsinGvR2 += zs_b
+                # Ensure async SYCL GEMMs finish before releasing temporary USM buffers.
+                if hasattr(cp, 'cuda'):
+                    cp.cuda.get_current_stream().synchronize()
+                coords_b = q_b = GvR2_b = cos_b = sin_b = zc_b = zs_b = None
 
             GvR1 = contract('gx,ix->ig', Gv, coords1)
             cosGvR1 = cp.cos(GvR1)

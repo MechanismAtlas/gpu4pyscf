@@ -846,12 +846,12 @@ class QMMMGrad:
 
         # Pre-filter to dist2 <= r_bound^2 before pairwise (N_qm, N_img) gradient loops.
         keep_bound = dist2 <= (r_bound * r_bound + 1e-6)
-        all_mm_coords = all_mm_coords[keep_bound]
-        all_mm_charges = all_mm_charges[keep_bound]
-        all_mm_orig_idx = all_mm_orig_idx[keep_bound]
+        all_mm_coords = cp.ascontiguousarray(all_mm_coords[keep_bound])
+        all_mm_charges = cp.ascontiguousarray(all_mm_charges[keep_bound])
+        all_mm_orig_idx = cp.ascontiguousarray(all_mm_orig_idx[keep_bound])
         if all_mm_zetas is not None:
-            all_mm_zetas = all_mm_zetas[keep_bound]
-        dist2 = dist2[keep_bound]
+            all_mm_zetas = cp.ascontiguousarray(all_mm_zetas[keep_bound])
+        dist2 = cp.ascontiguousarray(dist2[keep_bound])
 
         if with_mm:
             mm_ewovrl_grad_active = cp.zeros_like(all_mm_coords)
@@ -992,11 +992,18 @@ class QMMMGrad:
         zcosGvRmm = cp.zeros(nG, dtype=cp.float64)
         zsinGvRmm = cp.zeros(nG, dtype=cp.float64)
         for j0, j1 in lib.prange(0, len(mm_coords), mm_blk):
-            GvRmm_b = contract('gx,ix->ig', Gv, mm_coords[j0:j1])
-            q_b = mm_charges[j0:j1]
-            zcosGvRmm += contract('i,ig->g', q_b, cp.cos(GvRmm_b))
-            zsinGvRmm += contract('i,ig->g', q_b, cp.sin(GvRmm_b))
-            GvRmm_b = None
+            coords_b = cp.ascontiguousarray(mm_coords[j0:j1].copy())
+            q_b = cp.ascontiguousarray(mm_charges[j0:j1].copy())
+            GvRmm_b = contract('gx,ix->ig', Gv, coords_b)
+            cos_b = cp.cos(GvRmm_b)
+            sin_b = cp.sin(GvRmm_b)
+            zc_b = contract('i,ig->g', q_b, cos_b)
+            zs_b = contract('i,ig->g', q_b, sin_b)
+            zcosGvRmm += zc_b
+            zsinGvRmm += zs_b
+            if hasattr(cp, 'cuda'):
+                cp.cuda.get_current_stream().synchronize()
+            coords_b = q_b = GvRmm_b = cos_b = sin_b = zc_b = zs_b = None
 
         GvRqm = contract('gx,ix->ig', Gv, qm_coords)
         cosGvRqm = cp.cos(GvRqm)
@@ -1022,11 +1029,17 @@ class QMMMGrad:
             c_sin = Gv * (Gpref * (-zcosGvRqm + DGsinGvRqm + TGGcosGvRqm / 3.0))[:, None]
             c_cos = Gv * (Gpref * ( zsinGvRqm + DGcosGvRqm - TGGsinGvRqm / 3.0))[:, None]
             for j0, j1 in lib.prange(0, len(mm_coords), mm_blk):
-                GvRmm_b = contract('gx,ix->ig', Gv, mm_coords[j0:j1])
-                q_b = mm_charges[j0:j1]
-                g_b = contract('ig,gx->ix', cp.sin(GvRmm_b), c_sin) + contract('ig,gx->ix', cp.cos(GvRmm_b), c_cos)
-                mm_ewg_grad[j0:j1] = q_b[:, None] * g_b
-                GvRmm_b = g_b = None
+                coords_b = cp.ascontiguousarray(mm_coords[j0:j1].copy())
+                q_b = cp.ascontiguousarray(mm_charges[j0:j1].copy())
+                GvRmm_b = contract('gx,ix->ig', Gv, coords_b)
+                sin_b = cp.sin(GvRmm_b)
+                cos_b = cp.cos(GvRmm_b)
+                gs_b = contract('ig,gx->ix', sin_b, c_sin)
+                gc_b = contract('ig,gx->ix', cos_b, c_cos)
+                mm_ewg_grad[j0:j1] = q_b[:, None] * (gs_b + gc_b)
+                if hasattr(cp, 'cuda'):
+                    cp.cuda.get_current_stream().synchronize()
+                coords_b = q_b = GvRmm_b = sin_b = cos_b = gs_b = gc_b = None
             c_sin = c_cos = None
 
         # qm pc - mm pc
