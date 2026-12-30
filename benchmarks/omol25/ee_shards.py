@@ -75,6 +75,19 @@ def compute_ee_content_digest(record_input: dict[str, Any]) -> str:
     return h.hexdigest()
 
 
+def _def2_ecp_core_electrons(z_qm: Any) -> int:
+    """Exact def2-TZVPD ECP core electron count (Z=37..54: 28, 55..57: 46, 72..83: 60)."""
+    core = 0
+    for zi in np.asarray(z_qm, dtype=np.int64).ravel().tolist():
+        if 37 <= zi <= 54:
+            core += 28
+        elif 55 <= zi <= 57:
+            core += 46
+        elif 72 <= zi <= 83:
+            core += 60
+    return core
+
+
 class EEShardWriter:
     """Collects validated EE records and atomically publishes one shard + manifest + quarantine."""
 
@@ -136,6 +149,7 @@ class EEShardWriter:
 
         natm = in_qc['metrics']['n_atoms']
         nelec = in_qc['metrics']['nelec']
+        nelec_val = nelec - _def2_ecp_core_electrons(in_with_hash['z_qm']) if nelec >= 0 else -1
         is_pbc = bool(in_with_hash['is_pbc'])
         has_mm = in_with_hash.get('r_mm_ang') is not None and len(in_with_hash.get('q_mm', [])) > 0
         n_mm = 0
@@ -174,7 +188,7 @@ class EEShardWriter:
 
         res_qc = _qc.validate_omol25_result(
             dft_result,
-            nelectron=nelec if nelec >= 0 else None,
+            nelectron=nelec_val if nelec_val >= 0 else None,
             charge=int(in_with_hash['charge']) if _qc._is_strict_int(in_with_hash['charge']) else None,
             is_pbc=is_pbc,
             has_mm=has_mm,
@@ -202,7 +216,7 @@ class EEShardWriter:
                 failures.append(f'fp64_sentinel:{sentinel_qc.get("reason", "failed")}')
 
         if failures:
-            return self._record_quarantine(rid, failures, digest)
+            return self._record_quarantine(rid, failures, digest, sentinel_qc=sentinel_qc)
 
         # Promote record into typed shard arrays (lossless FP64 for pilot).
         idx = len(self._records_meta)
@@ -264,13 +278,21 @@ class EEShardWriter:
         self._seen_ids.add(rid)
         return {'promoted': True, 'record_id': rid, 'content_sha256': digest, 'failures': []}
 
-    def _record_quarantine(self, rid: str, failures: list[str], digest: str | None) -> dict[str, Any]:
-        entry = {
+    def _record_quarantine(
+        self,
+        rid: str,
+        failures: list[str],
+        digest: str | None,
+        sentinel_qc: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
             'record_id': rid,
             'content_sha256': digest,
             'qc_status': 'QUARANTINED',
             'failures': list(failures),
         }
+        if sentinel_qc is not None:
+            entry['sentinel_qc'] = sentinel_qc
         self._quarantined.append(entry)
         return {'promoted': False, 'record_id': rid, 'content_sha256': digest, 'failures': list(failures)}
 
