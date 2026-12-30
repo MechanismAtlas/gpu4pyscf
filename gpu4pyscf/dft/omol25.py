@@ -254,6 +254,7 @@ def evaluate_omol25(
     mm_lattice=None,
     rcut_ewald=None,
     rcut_hcore=None,
+    ewald_charge_partition='mulliken',
     xc='wb97m-v',
     auxbasis='def2-universal-jkfit',
     j_auxbasis=None,
@@ -632,6 +633,7 @@ def evaluate_omol25(
                     rcut_ewald=rcut_ewald,
                     rcut_hcore=rcut_hcore,
                     unit=mm_unit,
+                    ewald_charge_partition=ewald_charge_partition,
                 )
             else:
                 mf = gpu_qmmm.add_mm_charges(
@@ -661,6 +663,7 @@ def evaluate_omol25(
                     rcut_ewald=rcut_ewald,
                     rcut_hcore=rcut_hcore,
                     unit=mm_unit,
+                    ewald_charge_partition=ewald_charge_partition,
                 )
     elif is_pbc:
         # Periodic cell with no explicit MM sites still requires QM-QM image Ewald.
@@ -678,6 +681,7 @@ def evaluate_omol25(
             rcut_ewald=rcut_ewald,
             rcut_hcore=rcut_hcore,
             unit=mm_unit,
+            ewald_charge_partition=ewald_charge_partition,
         )
 
     # The Coulomb operator for the nuclei uses the same point-charge
@@ -1965,6 +1969,7 @@ def evaluate_omol25(
             observables['e_emb'] = float(e_final - e_qm_img)
             observables['split_derivatives_conservative'] = False
             observables['ewald_bg_convention'] = 'zero_mean_point_ewald'
+            observables['ewald_charge_partition'] = str(ewald_charge_partition)
             observables['ewald_eta_bohr_inv'] = float(ew_eta_b)
             observables['ewald_b_Ha_e2'] = float(np.pi / (ew_eta_b**2 * cell_vol_b3))
             observables['ewald_cell_volume_bohr3'] = float(cell_vol_b3)
