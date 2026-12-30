@@ -492,7 +492,7 @@ def evaluate_omol25(
         # On medium diffuse systems and large open-shell UKS metalloenzymes,
         # storing factors in FP32 prevents the int16 quantization floor from
         # corrupting near-nullspace modes during final FP64 polish.
-        single = mol.nao < 1200 or compact or precise or spin_refine or large_polish
+        single = mol.nao < 1200 or compact or precise or spin_refine or (large_polish and mol.nao < 3072)
         eff_cderi_dtype = np.float32 if single else np.int16
     else:
         eff_cderi_dtype = cderi_dtype
@@ -554,8 +554,7 @@ def evaluate_omol25(
     # lag on diffuse anionic atoms. Run full-speed large=True iterations down
     # to |g| < 3e-3, then polish only the final ~2 cycles in FP64 exchange
     # compute + live VV10 (keeping int16 CDERI in 1 tile, no CDERI rebuild).
-    large_poly = (large and abs(mol.charge) >= 3 and conv_tol_grad is None
-                  and cderi_dtype == 'auto')
+    large_poly = (large and conv_tol_grad is None and cderi_dtype == 'auto')
     if compact or precise:
         capture_threshold = 4.5e-4 if precise else min(1.6e-3, 5.*eff_conv_tol_grad)
     else:
@@ -2034,7 +2033,7 @@ def evaluate_omol25(
                     q_m, d_m, Q_raw_m, oct_m, r2_m, r3_m, r4_m,
                     sh_pops, sh_widths, sh_atm_idx,
                 ) = gpu_mbis.mbis(
-                    mol, grids_fine, dm_tot, conv_tol=1e-6, max_cycle=1000,
+                    mol, grids_fine, dm_tot, conv_tol=1e-6, max_cycle=2000,
                     compute_properties=True, return_shells=True,
                 )
                 z_eff = np.asarray(mol.atom_charges(), dtype=np.float64)
