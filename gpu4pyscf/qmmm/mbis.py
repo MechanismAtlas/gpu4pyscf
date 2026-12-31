@@ -1527,8 +1527,9 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
             )
             t_pops += s_rho @ ip
             t_r += (s_rho * rij_s) @ ip
-        zero_m = t_pops <= 1e-14
+        zero_m = t_pops <= 1e-10
         t_widths = cp.where(zero_m, widths, t_r / (3.0 * cp.maximum(t_pops, 1e-30)))
+        t_widths = cp.clip(t_widths, 1e-4, 50.0)
         return t_pops, t_widths
 
     def _max_delta_rho_atom(p_old, w_old, p_new, w_new):
@@ -1555,10 +1556,10 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
 
     # Safeguarded Anderson/DIIS acceleration in log-parameter space (m=6) on
     # active shells (pop > 1e-3), keeping strictly monotonic EM on depleted
-    # outer shells (e.g. metal 4s/5s/6s or diffuse anions). Small molecules
-    # (1 < natm < 32) run pure EM for the first 120 cycles to stay bit-faithful
-    # to EM reference trajectories; single ions (Li+/Be2+) and enzymes (natm>=32)
-    # engage Anderson at cycle 4. Eq. 20 is always verified after a pure EM step.
+    # outer shells (e.g. metal 3s/4s/5s/6s or diffuse anions). Eq. 20 is
+    # always evaluated on the exact pure-EM map `(x -> T_EM(x))` so Anderson
+    # iterations never mask convergence and depleted-shell width drift never
+    # blocks the convergence check.
     hist_x = []
     hist_r = []
     prev_mask = None
@@ -1573,31 +1574,40 @@ def mbis(mol, grids, dm, initial_guess = "paper_guess", conv_tol = 1e-8, max_cyc
         if not bool(cp.all(target_shell_populations >= 0.0)):
             raise RuntimeError("MBIS encountered negative target shell population")
 
-        new_shell_populations = damping * shell_populations + (1.0 - damping) * target_shell_populations
-        new_shell_widths = damping * shell_widths + (1.0 - damping) * target_shell_widths
-
-        dp_max = float(cp.max(cp.abs(new_shell_populations - shell_populations)))
-        dw_max = float(cp.max(cp.abs(new_shell_widths - shell_widths)))
-        if not prev_was_anderson and dp_max < 5e-3 and dw_max < 5e-3:
+        # Exact pure-EM residual check (never skipped by Anderson or depleted-shell dw).
+        em_dp_max = float(cp.max(cp.abs(target_shell_populations - shell_populations)))
+        em_dw_eff = float(cp.max(
+            cp.abs(target_shell_widths - shell_widths)
+            * cp.minimum(cp.maximum(target_shell_populations, shell_populations), 1.0)
+        ))
+        if (em_dp_max < 5e-3 and em_dw_eff < 5e-3) or (i_cycle > 0 and i_cycle % 50 == 0):
             max_delta_rhoA0 = _max_delta_rho_atom(
-                shell_populations, shell_widths, new_shell_populations, new_shell_widths
+                shell_populations, shell_widths, target_shell_populations, target_shell_widths
             )
             log.info(f"MBIS i_cycle = {i_cycle:4d} max_delta_rhoA0 = {max_delta_rhoA0:.6e}")
             if max_delta_rhoA0 < conv_tol:
-                shell_populations = new_shell_populations
-                shell_widths = new_shell_widths
+                shell_populations = target_shell_populations
+                shell_widths = target_shell_widths
                 converged = True
                 break
+
+        eff_damping = damping
+        if eff_damping == 0.0 and i_cycle >= 300 and prev_was_anderson and em_dp_max > 1.5 * prev_dp:
+            eff_damping = 0.25
+        new_shell_populations = eff_damping * shell_populations + (1.0 - eff_damping) * target_shell_populations
+        new_shell_widths = eff_damping * shell_widths + (1.0 - eff_damping) * target_shell_widths
+
+        dp_max = float(cp.max(cp.abs(new_shell_populations - shell_populations)))
 
         used_anderson = False
         pops_old_h = shell_populations.get()
         widths_old_h = shell_widths.get()
         pops_new_h = new_shell_populations.get()
         widths_new_h = new_shell_widths.get()
-        active_mask = (pops_old_h > 1e-5) & (pops_new_h > 1e-5) & (widths_old_h > 1e-6) & (widths_new_h > 1e-6)
+        active_mask = (pops_old_h > 1e-3) & (pops_new_h > 1e-3) & (widths_old_h > 1e-4) & (widths_new_h > 1e-4)
         allow_aa = (
             aa_start <= i_cycle < max_cycle - 40
-            and dp_max > 2e-6
+            and dp_max > 1e-7
             and bool(np.any(active_mask))
         )
         if allow_aa:

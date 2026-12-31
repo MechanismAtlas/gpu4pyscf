@@ -2025,6 +2025,29 @@ def evaluate_omol25(
             )
             if ri_aux is not None and len(c_rho) == ri_aux.nao:
                 observables['ri_rho_nelec'] = ri_rho_nelec(ri_aux, c_rho)
+        if is_uks and dm is not None and dm.ndim == 3 and converged:
+            # Per-atom Becke spin population s_i = int w_i(r) (rho_a(r) - rho_b(r)) dr (< 5 ms).
+            try:
+                from gpu4pyscf.dft import numint as _ni_mod
+                _ni_spin = _ni_mod.NumInt()
+                rho_a = _ni_spin.get_rho(mol, dm[0], grids_fine)
+                rho_b = _ni_spin.get_rho(mol, dm[1], grids_fine)
+                w_spin = cp.asarray(grids_fine.weights, dtype=cp.float64) * (rho_a - rho_b)
+                w_spin_h = np.asarray(w_spin.get() if hasattr(w_spin, 'get') else w_spin, dtype=np.float64)
+                atm_idx_h = np.asarray(
+                    grids_fine.atm_idx.get() if hasattr(grids_fine.atm_idx, 'get') else grids_fine.atm_idx,
+                    dtype=np.int64,
+                )
+                valid_g = (atm_idx_h >= 0) & (atm_idx_h < mol.natm)
+                observables['becke_spin_pop'] = np.bincount(
+                    atm_idx_h[valid_g], weights=w_spin_h[valid_g], minlength=mol.natm
+                ).astype(np.float64)
+            except Exception as exc:
+                observables['becke_spin_pop_error'] = f'{type(exc).__name__}: {exc}'
+        elif not is_uks:
+            observables['becke_spin_pop'] = np.zeros(mol.natm, dtype=np.float64)
+        observables['grids_level'] = int(fine_grid_level)
+        observables['nlcgrids_level'] = int(nlc_grid_level)
         if want_mbis:
             from gpu4pyscf.qmmm import mbis as gpu_mbis
             dm_tot = (dm[0] + dm[1]) if dm.ndim == 3 else dm

@@ -22,7 +22,8 @@ _QC_SPEC = importlib.util.spec_from_file_location('_omol25_qc_ee', _QC_PATH)
 _qc = importlib.util.module_from_spec(_QC_SPEC)
 _QC_SPEC.loader.exec_module(_qc)
 
-EE_SHARD_SCHEMA_VERSION = 'aether.ee-shard/1'
+EE_SHARD_SCHEMA_VERSION = 'aether.ee-shard/2'
+SUPPORTED_EE_SHARD_SCHEMAS = ('aether.ee-shard/1', 'aether.ee-shard/2')
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -232,10 +233,13 @@ class EEShardWriter:
                 self._arrays[p + 'a_mm_ang'] = np.asarray(in_with_hash['a_mm_ang'], dtype=np.float64)
         if is_pbc:
             self._arrays[p + 'lattice_ang'] = np.asarray(in_with_hash['lattice_ang'], dtype=np.float64)
+        if in_with_hash.get('fragment_id') is not None:
+            self._arrays[p + 'fragment_id'] = np.asarray(in_with_hash['fragment_id'], dtype=np.int32)
 
         obs = dft_result.get('observables') or {}
         for arr_key in (
-            'ri_rho_coeff', 'mbis_charges', 'mbis_pop_e', 'mbis_dipoles',
+            'ri_rho_coeff', 'becke_spin_pop',
+            'mbis_charges', 'mbis_pop_e', 'mbis_dipoles',
             'mbis_quadrupoles', 'mbis_quadrupoles_raw', 'mbis_r2_bohr2',
             'mbis_m3_bohr3', 'mbis_r4_bohr4', 'mbis_widths',
             'grad_qm_emb', 'grad_qm_img', 'grad_nlc_explicit_ao_grid',
@@ -243,6 +247,21 @@ class EEShardWriter:
         ):
             if arr_key in obs and obs[arr_key] is not None:
                 self._arrays[p + arr_key] = np.asarray(obs[arr_key], dtype=np.float64)
+
+        def _opt_float(src: dict[str, Any], key: str) -> float | None:
+            v = src.get(key)
+            if v is None:
+                return None
+            fv = float(v)
+            return fv if np.isfinite(fv) else None
+
+        def _opt_int(src: dict[str, Any], key: str) -> int | None:
+            v = src.get(key)
+            return int(v) if v is not None else None
+
+        def _opt_bool(src: dict[str, Any], key: str) -> bool | None:
+            v = src.get(key)
+            return bool(v) if v is not None else None
 
         meta_row = {
             'row_in_shard': idx,
@@ -267,8 +286,30 @@ class EEShardWriter:
             'e_emb_ha': float(obs.get('e_emb', dft_result['energy'])),
             'e_vv10_ha': float(obs.get('e_vv10', 0.0)),
             'ewald_bg_convention': str(obs.get('ewald_bg_convention', 'none')),
+            'ewald_charge_partition': str(obs.get('ewald_charge_partition', 'none')),
+            'ewald_eta_bohr_inv': _opt_float(obs, 'ewald_eta_bohr_inv'),
+            'ewald_b_Ha_e2': _opt_float(obs, 'ewald_b_Ha_e2'),
+            'rcut_hcore_bohr': _opt_float(obs, 'rcut_hcore_bohr'),
             'mm_width_convention': str(obs.get('mm_width_convention', in_with_hash.get('mm_width_convention', 'none'))),
             'mbis_quadrupole_convention': str(obs.get('mbis_quadrupole_convention', 'none')),
+            'ri_rho_auxbasis': str(obs['ri_rho_auxbasis']) if obs.get('ri_rho_auxbasis') is not None else None,
+            'ri_rho_nelec': _opt_float(obs, 'ri_rho_nelec'),
+            'grids_level': _opt_int(obs, 'grids_level'),
+            'nlcgrids_level': _opt_int(obs, 'nlcgrids_level'),
+            's2': _opt_float(obs, 's2'),
+            's2_dev': _opt_float(obs, 's2_dev'),
+            'homo_Ha': _opt_float(obs, 'homo_Ha'),
+            'lumo_Ha': _opt_float(obs, 'lumo_Ha'),
+            'ovlp_min_eig': _opt_float(obs, 'ovlp_min_eig'),
+            'ovlp_n_removed': _opt_int(obs, 'ovlp_n_removed'),
+            'frozen_work_fwd_Ha': _opt_float(obs, 'frozen_work_fwd_Ha'),
+            'frozen_work_rev_Ha': _opt_float(obs, 'frozen_work_rev_Ha'),
+            'polarization_relax_Ha': _opt_float(obs, 'polarization_relax_Ha'),
+            'variational_bracket_ok': _opt_bool(obs, 'variational_bracket_ok'),
+            'frozen_work_same_internal_op': _opt_bool(obs, 'frozen_work_same_internal_op'),
+            'boundary_meta': in_with_hash.get('boundary_meta'),
+            'fragment_meta': in_with_hash.get('fragment_meta'),
+            'classical_tier_meta': in_with_hash.get('classical_tier_meta'),
             'warnings': list(res_qc['warnings']),
             'sentinel_qc': sentinel_qc,
             'qc_status': 'PASS',
@@ -345,7 +386,7 @@ def read_ee_shard(manifest_path: str | Path) -> tuple[dict[str, Any], list[dict[
     """Fail-closed readback loader verifying payload digest, schema, shapes, and finiteness."""
     mpath = Path(manifest_path)
     manifest = json.loads(mpath.read_text(encoding='utf-8'))
-    if manifest.get('schema_version') != EE_SHARD_SCHEMA_VERSION:
+    if manifest.get('schema_version') not in SUPPORTED_EE_SHARD_SCHEMAS:
         raise ValueError(f'Unsupported EE shard schema: {manifest.get("schema_version")}')
     npz_path = mpath.parent / manifest['payload_file']
     if not npz_path.exists():

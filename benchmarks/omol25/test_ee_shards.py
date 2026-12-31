@@ -32,6 +32,10 @@ def _valid_record():
         'a_mm_ang': [0.66, 0.31],
         'mm_width_convention': 'gaussian_a_zeta_inv_a2_erf_r_over_a',
         'ewald_bg_convention': 'zero_mean_point_ewald',
+        'fragment_id': np.array([0, 0, 0], dtype=np.int32),
+        'boundary_meta': {'n_links': 0, 'n_virtual_sites': 0, 'links': [], 'virtual_sites': []},
+        'fragment_meta': {'n_fragments': 1, 'fragment_atom_counts': [3]},
+        'classical_tier_meta': {'tier_label': 'tier_S', 'n_promoted_waters': 0, 'e_lj_cross_promoted_water_ha': 0.0},
     }
     q_tl = np.zeros((3, 3, 3), dtype=np.float64)
     q_tl[:, 0, 0] = 0.2
@@ -63,6 +67,22 @@ def _valid_record():
             'gradE_mm_far_au': np.zeros((3, 3, 3)),
             'ri_rho_coeff': np.ones(12, dtype=np.float64) * 0.1,
             'ri_rho_nelec': 10.0002,
+            'ri_rho_auxbasis': 'def2-universal-jfit',
+            'becke_spin_pop': np.zeros(3, dtype=np.float64),
+            'grids_level': 4,
+            'nlcgrids_level': 1,
+            'ewald_charge_partition': 'becke',
+            'ewald_eta_bohr_inv': 0.18,
+            'ewald_b_Ha_e2': 0.0012,
+            'rcut_hcore_bohr': 18.0,
+            's2': 0.0,
+            's2_dev': 0.0,
+            'lumo_Ha': 0.05,
+            'frozen_work_fwd_Ha': -0.012,
+            'frozen_work_rev_Ha': -0.018,
+            'polarization_relax_Ha': -0.003,
+            'variational_bracket_ok': True,
+            'frozen_work_same_internal_op': True,
             'mbis_converged': True,
             'mbis_charges': np.array([-0.8, 0.4, 0.4]),
             'mbis_pop_e': np.array([8.8, 0.6, 0.6]),
@@ -161,13 +181,27 @@ class FailClosedQCAndEEShardTest(unittest.TestCase):
             paths = writer.finalize()
             self.assertIn('quarantine', paths)
             manifest, loaded = ee.read_ee_shard(paths['manifest'])
+            self.assertEqual(manifest['schema_version'], 'aether.ee-shard/2')
             self.assertEqual(manifest['n_promoted'], 1)
             self.assertEqual(manifest['n_quarantined'], 1 + len(corruptions))
             self.assertEqual(len(loaded), 1)
-            self.assertEqual(loaded[0]['meta']['primary_conservative_target'], 'periodic_total')
-            self.assertFalse(loaded[0]['meta']['split_derivatives_conservative'])
-            np.testing.assert_allclose(loaded[0]['arrays']['grad_qm_ha_bohr'], res['grad_qm'])
-            np.testing.assert_allclose(loaded[0]['arrays']['grad_mm_ha_bohr'], res['grad_mm'])
+            m0 = loaded[0]['meta']
+            a0 = loaded[0]['arrays']
+            self.assertEqual(m0['primary_conservative_target'], 'periodic_total')
+            self.assertFalse(m0['split_derivatives_conservative'])
+            self.assertEqual(m0['ri_rho_auxbasis'], 'def2-universal-jfit')
+            self.assertEqual(m0['grids_level'], 4)
+            self.assertEqual(m0['nlcgrids_level'], 1)
+            self.assertAlmostEqual(m0['frozen_work_fwd_Ha'], -0.012)
+            self.assertAlmostEqual(m0['polarization_relax_Ha'], -0.003)
+            self.assertTrue(m0['variational_bracket_ok'])
+            self.assertEqual(m0['boundary_meta']['n_links'], 0)
+            self.assertEqual(m0['fragment_meta']['n_fragments'], 1)
+            self.assertEqual(m0['classical_tier_meta']['tier_label'], 'tier_S')
+            np.testing.assert_allclose(a0['grad_qm_ha_bohr'], res['grad_qm'])
+            np.testing.assert_allclose(a0['grad_mm_ha_bohr'], res['grad_mm'])
+            np.testing.assert_allclose(a0['becke_spin_pop'], np.zeros(3))
+            np.testing.assert_array_equal(a0['fragment_id'], np.array([0, 0, 0], dtype=np.int32))
 
             # Torn / corrupted payload file detected by readback SHA-256 check
             with paths['npz'].open('ab') as fp:
